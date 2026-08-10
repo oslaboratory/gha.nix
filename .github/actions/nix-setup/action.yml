@@ -1,10 +1,5 @@
 name: nix-setup
-description: Install Nix (with recursive-nix) and configure the cachix binary cache.
-
-inputs:
-  cachix-auth-token:
-    description: Auth token used to push store paths to the cachix cache.
-    required: false
+description: Install Nix (with recursive-nix) and configure the GitHub Actions-backed binary cache.
 
 runs:
   using: composite
@@ -14,10 +9,6 @@ runs:
         extra-conf: |
           experimental-features = nix-command flakes recursive-nix
           extra-system-features = recursive-nix
-    - uses: cachix/cachix-action@v17
-      with:
-        name: osventuresllc
-        authToken: ${{ inputs.cachix-auth-token }}
     # Build our magic-nix-cache fork as an xz-compressed nix-store closure, which
     # is the format `source-binary` expects (the action pipes it through
     # `xz -d | nix-store --import`); a raw ELF path fails "File format not recognized".
@@ -25,7 +16,7 @@ runs:
         out=$(nix build github:0x77dev/magic-nix-cache/0df8b4c417eed7e8ff4825bc4fa3f68a6db705a7#magic-nix-cache --no-link --print-out-paths)
         nix-store --export $(nix-store -qR "$out") | xz -T0 >/tmp/magic-nix-cache.closure.xz
       shell: bash
-    # GitHub Actions-backed cache for paths not in cachix (free, no secrets).
+    # GitHub Actions-backed cache for paths not in cache.nixos.org (free, no secrets).
     # FlakeHub off => caching uses the Actions cache API (ACTIONS_RUNTIME_TOKEN),
     # not OIDC, so jobs without `id-token: write` still cache fine. Running our
     # fork via source-binary with strict mode, so a cache error (e.g. the 405)

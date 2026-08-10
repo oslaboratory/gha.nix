@@ -40,13 +40,11 @@ jobs:
         uses: actions/checkout@v6
       - &nix-setup
         uses: ./.github/actions/nix-setup
-        with:
-          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
       - id: prepare
         run: |
           # Cache-aware checks matrix: nix-eval-jobs evaluates every canonical
           # check and (--check-cache-status) tags each with `isCached`, true when
-          # its output is already in a substituter (cachix, configured by
+          # its output is already in a substituter (the GHA cache, configured by
           # nix-setup just above). We drop those so we don't spin up a runner to
           # re-realize an output that already exists. Keep `isCached != true`
           # (not `== false`) so eval-error lines, which carry no `isCached`, stay
@@ -70,7 +68,7 @@ jobs:
           # candidate matrix WITH the passthru flags (pgo, security.{sbom,provenance})
           # the per-package jobs need -- flags nix-eval-jobs does not surface. We then
           # separately ask nix-eval-jobs --check-cache-status (per system) which package
-          # outputs are already in a substituter (cachix, configured by nix-setup above)
+          # outputs are already in a substituter (the GHA cache, configured by nix-setup above)
           # and drop those entries entirely. A cache hit means the artifact is
           # byte-identical to the run that built it, so its supply-chain
           # (SBOM/provenance/attestation/dependency-snapshot) was already produced
@@ -314,7 +312,7 @@ jobs:
   # publish only from a commit whose checks and packages were all green.
   #
   # Render the docs from the flake and stage them as the Pages artifact. Built on
-  # the same arm Depot runner as the `checks` job so it reuses their cachix cache
+  # the same arm Depot runner as the `checks` job so it shares their GHA cache
   # (the `docs` derivation is shared with `checks.aarch64-linux.docs`).
   pages-build:
     needs: gate
