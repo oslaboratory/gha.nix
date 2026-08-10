@@ -23,6 +23,14 @@
 
           pname = "gha-cache";
           inherit (workspace.package) version;
+
+          # reqwest's rustls backend loads trust roots from the system store at
+          # client construction (correct at runtime: runners and GHES carry
+          # their own bundles). The build sandbox has no such store, so tests
+          # that merely CONSTRUCT a client would fail; rustls-native-certs
+          # honors SSL_CERT_FILE, and cacert is a fixed input, so hermeticity
+          # is preserved.
+          SSL_CERT_FILE = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
         };
       };
     };

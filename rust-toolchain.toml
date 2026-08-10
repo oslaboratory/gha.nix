@@ -3,7 +3,6 @@ channel = "stable"
 components = [
   "rustfmt",
   "rust-src",
-  "rust-docs",
   "rust-analyzer",
   "clippy",
   "cargo",

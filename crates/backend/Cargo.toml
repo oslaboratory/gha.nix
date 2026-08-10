@@ -1,0 +1,30 @@
+[package]
+name = "gha-cache-backend"
+version.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# Named so block ids and chunk buffers can use the exact types already in the
+# dependency graph (reqwest/hyper pull both in); zero new compile units.
+bytes = "1"
+data-encoding = { workspace = true }
+gha-cache-nar = { workspace = true }
+reqwest = { workspace = true }
+rand = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tokio = { workspace = true, features = ["sync", "time", "rt", "io-util"] }
+tracing = { workspace = true }
+
+[dev-dependencies]
+http-body-util = { workspace = true }
+# Test-only: poison-free locks for the in-process mock cache service
+# (project rule rs-parking-lot; not a workspace dep by design).
+parking_lot = "0.12"
+hyper = { workspace = true, features = ["http1", "server"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+tokio = { workspace = true, features = ["full"] }

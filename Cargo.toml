@@ -13,12 +13,35 @@ edition = "2024"
 version = "0.1.0"
 
 [workspace.dependencies]
-clap = "4"
 anyhow = "1"
-arbitrary = "1.4.2"
+clap = "4"
+data-encoding = "2"
+ed25519-dalek = "2"
+http-body-util = "0.1"
+hyper = "1"
+hyper-util = "0.1"
 # libFuzzer bindings for the `fuzz` crate's targets.
 libfuzzer-sys = "0.4.12"
+rand = "0.9"
+# rustls-only TLS; the default-features cut drops native-tls and HTTP/2,
+# neither needed by the Azure Blob endpoints. Trust roots come from the
+# runner system store; the nix build sandbox supplies them via SSL_CERT_FILE
+# from cacert (see nix/lib/rust/source.nix).
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+zstd = "0.13"
+# Raw io_uring bindings for the optional Linux file-read fast path. Runtime
+# probing selects a blocking pread fallback when unavailable.
+io-uring = "0.7"
+gha-cache-backend = { path = "crates/backend" }
 gha-cache-cli = { path = "crates/cli" }
+gha-cache-daemon = { path = "crates/daemon" }
+gha-cache-nar = { path = "crates/nar" }
 
 [workspace.lints.clippy]
 # Broad, opinionated groups sit at the lowest priority so more specific entries

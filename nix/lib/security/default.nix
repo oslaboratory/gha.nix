@@ -37,7 +37,7 @@
       #
       #   packages.<name>.security.sbom          (hermetic: nix/ + extras)
       #   packages.<name>.security.provenance     (hermetic: SLSA v1.0; Linux only)
-      #   packages.<name>.security.{vulns,outdated,graph,repology}  (apps)
+      #   packages.<name>.security.{vulns,outdated,graph,repology,sarif}  (apps)
       #
       # `provenance` is Linux-only for the same reason the SBOM's nix-closure
       # layer is (see sbom.nix): `provenance ${package.drvPath}` reads the
@@ -62,9 +62,12 @@
           package,
           extraSbomDirs ? { },
         }:
-        (mkScanners { inherit pname package; })
-        // {
+        let
           sbom = mkSbom { inherit pname package extraSbomDirs; };
+        in
+        (mkScanners { inherit pname package sbom; })
+        // {
+          inherit sbom;
         }
         // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
           provenance = mkProvenance { inherit pname package; };

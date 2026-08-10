@@ -1,0 +1,41 @@
+name: cache-daemon
+description: >-
+  Start the gha-cache daemon (Nix binary-cache bridge over the GitHub Actions
+  cache service) and drain its upload queue in the post step. Must be a node
+  action: only node steps receive ACTIONS_RUNTIME_TOKEN/ACTIONS_RESULTS_URL.
+  dist/index.js is a hand-authored trampoline; all logic is in the Rust
+  binary's action-start/action-stop commands.
+
+inputs:
+  daemon-path:
+    description: >-
+      Nix store path of the gha-cache-cli package; the daemon binary is
+      <daemon-path>/bin/gha-cache.
+    required: true
+  strict:
+    description: Fail the job on cache setup or drain failures.
+    default: "true"
+  sign-key:
+    description: Optional path to an ed25519 secret key for narinfo signing.
+    default: ""
+  startup-budget-ms:
+    description: >-
+      Bring-up budget in milliseconds, measured from the composite
+      wrapper's pre-installer mark (GHA_CACHE_T_START) to full daemon
+      configuration. Always reported via a workflow notice and a step
+      summary row; only enforced when enforce-budget is true.
+    default: "10000"
+  enforce-budget:
+    description: >-
+      Fail the step when the measured bring-up total exceeds
+      startup-budget-ms. Flake (dogfood build) mode is never enforced.
+    default: "false"
+  state-file:
+    description: Daemon state file path (port, token, pid).
+    default: "/etc/nix/gha-cache/state.json"
+
+runs:
+  using: node24
+  main: dist/index.js
+  post: dist/index.js
+  post-if: always()

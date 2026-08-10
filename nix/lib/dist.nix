@@ -1,0 +1,253 @@
+# OCI distribution: artifacts and the publish apps that ship them. Everything
+# derives from the single canonical closure root (gha-cache-cli) so the
+# runnable image, the importable closure, and the pushed manifests can never
+# drift apart. The delivery workflow only runs `nix run .#publish-oci` /
+# `.#publish-oci-index`; every store path, tool, and artifact name below is
+# resolved by Nix, never reconstructed in YAML.
+{
+  perSystem =
+    { config, pkgs, ... }:
+    let
+      inherit (pkgs) lib;
+      inherit (pkgs.stdenv.hostPlatform) isLinux system;
+
+      # What actually ships per platform. Linux gets the static (musl) build:
+      # measured 1 store path / 2.98 MB xz / ~0.1 s import against 7 paths /
+      # 12.9 MB / ~0.44 s for the dynamic closure, and runner bring-up is
+      # budgeted in seconds. Darwin has no static build and keeps the
+      # canonical dynamic closure.
+      shipped = if isLinux then config.packages.gha-cache-cli-static else config.packages.gha-cache-cli;
+
+      # The OCI platform string this system's manifest is published under.
+      # publish-oci takes the platform as an argument (fixed CLI contract) but
+      # refuses a value that contradicts what it was built to ship, so a
+      # workflow matrix mixup fails loudly instead of pushing a mislabeled
+      # manifest.
+      ociPlatform =
+        {
+          x86_64-linux = "linux/amd64";
+          aarch64-linux = "linux/arm64";
+          aarch64-darwin = "darwin/arm64";
+        }
+        .${system};
+
+      # Per-platform manifest assembly + push. Each platform manifest is a
+      # runnable image (docker run -> gha-cache entrypoint) whose last layer
+      # additionally carries the xz'd `nix-store --export` of the full shipped
+      # closure, wrapped in a deterministic tar: every layer in a runnable
+      # manifest must be an unpackable tar matching a config diff_id, so a raw
+      # export stream under a custom mediaType would break `docker pull`. The
+      # layer descriptor is annotated (dev.lab.nix-closure=1) so the setup
+      # action can locate it in the manifest and fetch THAT BLOB ALONE by
+      # digest (registries serve blobs individually), then import db-correctly
+      # and signature-preservingly via `tar -xO nix-closure.xz | xz -d |
+      # nix-store --import`; OCI layers are never untarred into the store. The
+      # closure export overlaps the rootfs store paths (~2x blob bytes) -- the
+      # accepted cost of shipping a single artifact per platform.
+      # aarch64-darwin has no Linux rootfs to run, so its manifest is
+      # synthesized from scratch: same annotated closure layer, config
+      # os=darwin -- not runnable, but served from the same `latest` index.
+      # Neither oras, regctl, nor skopeo can append an annotated layer to an
+      # existing image in one command (verified: regctl `image mod
+      # --layer-add` recompresses to gzip with a docker mediaType and cannot
+      # annotate the layer; skopeo has no layer editing; oras cannot modify
+      # existing manifests), so the manifest is assembled explicitly with
+      # regctl blob/manifest commands + jq. Cross compilation is not
+      # configured, so each system builds natively on its own Depot runner.
+      publish-oci = pkgs.writeShellApplication {
+        name = "publish-oci";
+        runtimeInputs = [
+          pkgs.nix # nix-store --export (client of the host daemon)
+          pkgs.xz
+          pkgs.gnutar # deterministic ustar flags on Linux AND macOS
+          pkgs.coreutils # sha256sum, stat -c, wc, cut, mktemp
+          pkgs.jq
+          pkgs.regctl
+        ];
+        text = ''
+          usage() {
+            echo "usage: publish-oci <image-repo> <tag> <platform>" >&2
+            echo "  e.g. publish-oci ghcr.io/oslaboratory/gha.nix/cache ${system} ${ociPlatform}" >&2
+            echo "  GHA_CACHE_PUBLISH_DRY_RUN=1 stops before the registry push and" >&2
+            echo "  prints the digest it would have pushed (layout kept on disk)." >&2
+          }
+          if [ "$#" -ne 3 ]; then
+            usage
+            exit 64
+          fi
+          repo=$1
+          tag=$2
+          platform=$3
+          if [ "$platform" != "${ociPlatform}" ]; then
+            echo "publish-oci: this build ships ${ociPlatform} (system ${system}); got '$platform'" >&2
+            exit 64
+          fi
+          dry_run=''${GHA_CACHE_PUBLISH_DRY_RUN:-0}
+
+          workdir=$(mktemp -d)
+          if [ "$dry_run" = 1 ]; then
+            # Keep the layout for inspection (regctl manifest get ocidir://...).
+            echo "publish-oci: dry run; OCI layout kept at $workdir" >&2
+          else
+            trap 'rm -rf "$workdir"' EXIT
+          fi
+          cd "$workdir"
+
+          # closureInfo pinned the exact closure of the shipped package at
+          # build time, so the export ships precisely the attested closure
+          # instead of re-deriving it with `nix-store -qR` at push time.
+          # `nix-store --export` re-sorts its arguments topologically
+          # (verified), so the sorted store-paths list still yields a
+          # root-last stream, which the import side (actions/nix-setup)
+          # relies on to find the package root. The layer tar is
+          # bit-deterministic: ustar, sorted names, uid/gid 0, epoch mtime.
+          mapfile -t closure_paths <"${config.packages.cache-closure-info}/store-paths"
+          nix-store --export "''${closure_paths[@]}" | xz -T0 >nix-closure.xz
+          tar --format=ustar --sort=name --owner=0 --group=0 --numeric-owner --mtime=@0 \
+            -cf closure-layer.tar nix-closure.xz
+
+          # The closure layer stays uncompressed, so its blob digest doubles
+          # as the rootfs diff_id and a consumer needs no gunzip step.
+          layer_digest="sha256:$(sha256sum closure-layer.tar | cut -d' ' -f1)"
+          layer_size=$(stat -c%s closure-layer.tar)
+
+          ${
+            if isLinux then
+              ''
+                # Runnable rootfs from the deterministic streamLayeredImage
+                # (epoch timestamps, sorted tars), converted to OCI media types
+                # inside a local layout.
+                ${config.packages.cache-image-stream} >image.tar
+                regctl image import ocidir://build:base image.tar >/dev/null
+                regctl image mod ocidir://build:base --to-oci --replace >/dev/null
+                manifest=$(regctl manifest get ocidir://build:base --format raw-body)
+                image_config=$(regctl blob get ocidir://build "$(jq -r .config.digest <<<"$manifest")")
+              ''
+            else
+              ''
+                # No Linux rootfs on darwin: synthesize the config and an empty
+                # manifest skeleton; the closure layer appended below is the
+                # only layer. The entrypoint is descriptive metadata (nothing
+                # runs darwin containers) recording the in-closure binary path.
+                image_config=$(jq -nc --arg entry "${lib.getExe' shipped "gha-cache"}" '{
+                  architecture: "arm64", os: "darwin", created: "1970-01-01T00:00:00Z",
+                  config: { Entrypoint: [$entry] },
+                  rootfs: { type: "layers", diff_ids: [] }, history: []
+                }')
+                manifest='{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{},"layers":[]}'
+              ''
+          }
+          # Put the closure blob only after `image mod` above: mod
+          # garbage-collects blobs the layout does not reference yet and
+          # would silently drop it (verified).
+          regctl blob put ocidir://build <closure-layer.tar >/dev/null
+          # Append the closure layer to config and manifest. jq -c plus
+          # printf %s keep the config blob bytes, its digest, and the
+          # manifest size field in exact agreement (a stray newline breaks
+          # docker pull).
+          image_config=$(jq -c --arg d "$layer_digest" '
+            .rootfs.diff_ids += [$d]
+            | .history += [{ created: "1970-01-01T00:00:00Z", created_by: "nix-closure layer (publish-oci)" }]
+          ' <<<"$image_config")
+          config_digest=$(printf %s "$image_config" | regctl blob put ocidir://build)
+          jq -c \
+            --arg cd "$config_digest" --argjson cs "$(printf %s "$image_config" | wc -c)" \
+            --arg ld "$layer_digest" --argjson ls "$layer_size" '
+            .config = { mediaType: "application/vnd.oci.image.config.v1+json", digest: $cd, size: $cs }
+            | .layers += [{
+                mediaType: "application/vnd.oci.image.layer.v1.tar", digest: $ld, size: $ls,
+                annotations: { "dev.lab.nix-closure": "1", "org.opencontainers.image.title": "nix-closure.xz" }
+              }]
+          ' <<<"$manifest" \
+            | regctl manifest put ocidir://build:final \
+                --content-type application/vnd.oci.image.manifest.v1+json >/dev/null
+
+          # The local and pushed digests are the same bytes; resolving it here
+          # lets the dry run report exactly what a real run would push.
+          digest=$(regctl manifest head ocidir://build:final)
+          if [ "$dry_run" = 1 ]; then
+            echo "publish-oci: dry run; would push $digest to $repo:$tag" >&2
+            echo "$digest"
+            exit 0
+          fi
+
+          : "''${GITHUB_ACTOR:?publish-oci: GITHUB_ACTOR is required to push}"
+          : "''${GITHUB_TOKEN:?publish-oci: GITHUB_TOKEN is required to push}"
+          regctl registry login "''${repo%%/*}" -u "$GITHUB_ACTOR" --pass-stdin <<<"$GITHUB_TOKEN" >&2
+          regctl image copy ocidir://build:final "$repo:$tag" >/dev/null
+          # Read the digest back from the registry: proof the push landed, and
+          # the exact subject the workflow attests.
+          regctl manifest head "$repo:$tag"
+        '';
+      };
+
+      # Fan-in: one multi-arch index over the per-platform manifests pushed by
+      # publish-oci. oras reads each entry's platform (linux/amd64,
+      # linux/arm64, darwin/arm64) back from the manifest configs. Consumers
+      # resolve the tag (or digest-pin the index; renovate auto-bumps pinned
+      # digests) and pick their platform entry.
+      publish-oci-index = pkgs.writeShellApplication {
+        name = "publish-oci-index";
+        runtimeInputs = [
+          pkgs.oras
+          pkgs.jq
+        ];
+        text = ''
+          if [ "$#" -lt 3 ]; then
+            echo "usage: publish-oci-index <image-repo> <tag> <digest>..." >&2
+            exit 64
+          fi
+          repo=$1
+          tag=$2
+          shift 2
+          : "''${GITHUB_ACTOR:?publish-oci-index: GITHUB_ACTOR is required to push}"
+          : "''${GITHUB_TOKEN:?publish-oci-index: GITHUB_TOKEN is required to push}"
+          oras login "''${repo%%/*}" -u "$GITHUB_ACTOR" --password-stdin <<<"$GITHUB_TOKEN" >&2
+          # The created annotation is pinned so the index bytes (and digest)
+          # are a pure function of the platform manifest digests.
+          oras manifest index create "$repo:$tag" "$@" \
+            --annotation org.opencontainers.image.created=1970-01-01T00:00:00Z >&2
+          oras manifest fetch --descriptor "$repo:$tag" | jq -r .digest
+        '';
+      };
+    in
+    {
+      packages = {
+        # The exact shipped closure as a store-path list. publish-oci exports
+        # precisely these paths (`nix-store --export` needs a live daemon,
+        # which the build sandbox lacks, so the export itself runs at push
+        # time) instead of re-deriving the set with `nix-store -qR` against a
+        # mutable out-link.
+        cache-closure-info = pkgs.closureInfo { rootPaths = [ shipped ]; };
+      }
+      # The runnable image is Linux-only: a darwin store closure has no Linux
+      # rootfs to execute.
+      // lib.optionalAttrs isLinux {
+        # Deterministic by dockerTools defaults: created/mtime pinned to the
+        # epoch, uid/gid 0, sorted layer tars, architecture inferred from the
+        # host platform. Never set `created = "now"` -- it would break
+        # byte-reproducibility of the image.
+        cache-image-stream = pkgs.dockerTools.streamLayeredImage {
+          name = "ghcr.io/oslaboratory/gha.nix/cache";
+          tag = "latest";
+          contents = [
+            shipped
+            # Outbound TLS (GHA cache service, ghcr.io) needs a trust root.
+            pkgs.dockerTools.caCertificates
+          ];
+          config.Entrypoint = [ (lib.getExe' shipped "gha-cache") ];
+        };
+      };
+
+      apps = {
+        publish-oci = {
+          type = "app";
+          program = lib.getExe publish-oci;
+        };
+        publish-oci-index = {
+          type = "app";
+          program = lib.getExe publish-oci-index;
+        };
+      };
+    };
+}

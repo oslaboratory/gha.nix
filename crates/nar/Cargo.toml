@@ -1,0 +1,14 @@
+[package]
+name = "gha-cache-nar"
+version.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+data-encoding = { workspace = true }
+ed25519-dalek = { workspace = true }
+
+[dev-dependencies]
+sha2 = { workspace = true }
