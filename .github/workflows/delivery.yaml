@@ -1,0 +1,366 @@
+name: delivery
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+# Default to read-only; jobs opt into the extra scopes they actually need.
+permissions:
+  contents: read
+
+concurrency:
+  group: delivery-${{ github.ref }}
+  cancel-in-progress: true
+
+# Every run step executes inside the flake devshell, so CI shares the exact
+# pinned toolchain (grype, syft, gh, cargo, ...) as local development.
+defaults:
+  run:
+    shell: nix develop --command bash -eo pipefail {0}
+
+jobs:
+  # Inference stage: enumerate what to run straight from the flake, so new
+  # crates/checks are picked up automatically with no hand-kept lists.
+  #   - checks:   every `checks.<system>.<name>`, run once on canonical
+  #               aarch64-linux (checks are platform-independent here).
+  #   - packages: deliverable packages (expose a main program), built and
+  #               shipped per system on each platform's Depot runner.
+  prepare:
+    runs-on: depot-ubuntu-24.04-arm-64
+    outputs:
+      checks: ${{ steps.prepare.outputs.checks }}
+      packages: ${{ steps.prepare.outputs.packages }}
+      checks_any: ${{ steps.prepare.outputs.checks_any }}
+      packages_any: ${{ steps.prepare.outputs.packages_any }}
+    steps:
+      - &checkout
+        uses: actions/checkout@v6
+      - &nix-setup
+        uses: ./.github/actions/nix-setup
+        with:
+          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
+      - id: prepare
+        run: |
+          # Cache-aware checks matrix: nix-eval-jobs evaluates every canonical
+          # check and (--check-cache-status) tags each with `isCached`, true when
+          # its output is already in a substituter (cachix, configured by
+          # nix-setup just above). We drop those so we don't spin up a runner to
+          # re-realize an output that already exists. Keep `isCached != true`
+          # (not `== false`) so eval-error lines, which carry no `isCached`, stay
+          # in the matrix and surface their failure instead of being skipped.
+          checks_json=$(nix-eval-jobs --flake '.#checks.aarch64-linux' --check-cache-status \
+            | jq -sc '{
+                include: [
+                  .[]
+                  | select(.isCached != true)
+                  | {
+                      runner: "depot-ubuntu-24.04-arm-64",
+                      attr: ("checks.aarch64-linux." + .attr),
+                    }
+                ]
+              }')
+          echo "checks=$checks_json" >>"$GITHUB_OUTPUT"
+          # Boolean mirror of the matrix above so the `checks` job can cleanly
+          # skip (not fail) when the cache emptied the include list.
+          printf 'checks_any=%s\n' "$(jq -e '(.include | length) > 0' <<<"$checks_json" >/dev/null && echo true || echo false)" >>"$GITHUB_OUTPUT"
+          # Cache-aware packages matrix. The builtins eval below produces the full
+          # candidate matrix WITH the passthru flags (pgo, security.{sbom,provenance})
+          # the per-package jobs need -- flags nix-eval-jobs does not surface. We then
+          # separately ask nix-eval-jobs --check-cache-status (per system) which package
+          # outputs are already in a substituter (cachix, configured by nix-setup above)
+          # and drop those entries entirely. A cache hit means the artifact is
+          # byte-identical to the run that built it, so its supply-chain
+          # (SBOM/provenance/attestation/dependency-snapshot) was already produced
+          # there; re-running the whole job is redundant. From this aarch64-linux runner
+          # we can still evaluate + cache-query other systems' outputs (no building).
+          # Use `isCached == true` for the cached set so eval-error lines (which carry no
+          # `isCached`) are NOT treated as cached and stay in the matrix to surface.
+          all=$(nix eval --impure --json --expr '
+            let
+              flake = builtins.getFlake (toString ./.);
+              runners = {
+                "x86_64-linux" = "depot-ubuntu-24.04-64";
+                "aarch64-linux" = "depot-ubuntu-24.04-arm-64";
+                "aarch64-darwin" = "depot-macos-latest";
+              };
+              isDrv = x: builtins.isAttrs x && (x.type or "") == "derivation";
+              forSys =
+                sys:
+                let
+                  pkgs = flake.packages.${sys} or { };
+                  hasBin = name: (pkgs.${name}.meta.mainProgram or null) != null;
+                  secOf = name: pkgs.${name}.passthru.security or { };
+                in
+                map (name: {
+                  inherit name;
+                  system = sys;
+                  runner = runners.${sys};
+                  pgo = isDrv (pkgs.${name}.passthru.pgo or null);
+                  security = {
+                    sbom = isDrv ((secOf name).sbom or null);
+                    provenance = isDrv ((secOf name).provenance or null);
+                  };
+                }) (builtins.filter hasBin (builtins.attrNames pkgs));
+            in
+            { include = builtins.concatMap forSys (builtins.attrNames (flake.packages or { })); }
+          ')
+          systems=$(nix eval --impure --json --expr \
+            'builtins.attrNames (builtins.getFlake (toString ./.)).packages' | jq -r '.[]')
+          cached=$(
+            for sys in $systems; do
+              nix-eval-jobs --flake ".#packages.$sys" --check-cache-status \
+                | jq -rc --arg sys "$sys" 'select(.isCached == true) | "\($sys)/\(.attr)"'
+            done | jq -Rsc 'split("\n") | map(select(length > 0))'
+          )
+          packages_json=$(jq -nc --argjson all "$all" --argjson cached "$cached" '
+            { include: [ $all.include[] | select((.system + "/" + .name) as $k | ($cached | index($k)) | not) ] }
+          ')
+          echo "packages=$packages_json" >>"$GITHUB_OUTPUT"
+          # Boolean mirror of the matrix above so the `packages` job can cleanly
+          # skip (not fail) when the cache emptied the include list.
+          printf 'packages_any=%s\n' "$(jq -e '(.include | length) > 0' <<<"$packages_json" >/dev/null && echo true || echo false)" >>"$GITHUB_OUTPUT"
+
+  # All flake checks (clippy, test, coverage, fuzz, fmt, ...), one job per
+  # check, run once on canonical aarch64-linux (the arm Depot runner).
+  checks:
+    needs: prepare
+    # Skip cleanly (result: skipped, which the gate tolerates) when the cache
+    # collapsed the matrix to an empty include; an empty matrix would otherwise
+    # fail the job instead of skipping it.
+    if: needs.prepare.outputs.checks_any == 'true'
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      code-quality: write # coverage upload (only the coverage entry uses it)
+      pull-requests: read # push-event PR lookup by the upload action
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.prepare.outputs.checks) }}
+    steps:
+      - *checkout
+      - *nix-setup
+      # A check passes iff its derivation builds: the tool (clippy, test,
+      # ...) runs inside the build, exactly as `nix flake check` realises it.
+      - name: ${{ matrix.attr }}
+        run: nix build ".#${{ matrix.attr }}" --out-link result-check --print-build-logs
+      # Some checks (e.g. coverage) emit reports into their output; publish them
+      # when present. Checks that produce nothing are silently skipped.
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.attr }}
+          path: result-check/
+          if-no-files-found: ignore
+      # The coverage check already produced cobertura.xml above; upload it to
+      # GitHub Code Quality from here instead of rebuilding it in a separate job.
+      - name: Upload coverage to GitHub Code Quality
+        if: matrix.attr == 'checks.aarch64-linux.coverage' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        uses: actions/upload-code-coverage@v1
+        with:
+          file: result-check/cobertura.xml
+          language: Rust
+          label: code-coverage/llvm-cov
+
+  # One job per shippable package per system: build it and produce its full
+  # supply-chain (SBOM, provenance, vuln scan, dependency snapshot, signed
+  # attestation) together. Build and security live in the same place, per
+  # package. Each supply-chain step only runs when the package actually exposes
+  # that attr. Platform-independent steps (cargo vuln scan + dependency
+  # snapshot) are gated to a single canonical system to avoid duplicates.
+  packages:
+    needs: prepare
+    # Skip cleanly (result: skipped, which the gate tolerates) when the cache
+    # collapsed the matrix to an empty include; an empty matrix would otherwise
+    # fail the job instead of skipping it.
+    if: needs.prepare.outputs.packages_any == 'true'
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: write # dependency-graph snapshot submission
+      id-token: write # OIDC for signed attestations
+      attestations: write # actions/attest-build-provenance
+      security-events: write # code-scanning SARIF upload
+      actions: read # codeql-action reads workflow-run metadata
+    env:
+      GITHUB_TOKEN: ${{ github.token }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.prepare.outputs.packages) }}
+    steps:
+      - *checkout
+      - *nix-setup
+
+      # Ship the package as a portable, self-contained nix-store closure export
+      # (`nix-store --export` of the full reference graph, xz-compressed) instead
+      # of the raw `result` symlink dir. A consumer re-imports it byte-identically
+      # via `xz -d | nix-store --import`, the same format produced in nix-setup.
+      # The `result-pkg` symlink is kept around for the attestation step below.
+      - name: Build ${{ matrix.name }}
+        run: |
+          nix build ".#packages.${{ matrix.system }}.${{ matrix.name }}" --out-link result-pkg
+          nix-store --export $(nix-store -qR result-pkg) | xz -T0 >"${{ matrix.name }}-${{ matrix.system }}.closure.xz"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.name }}-${{ matrix.system }}
+          path: ${{ matrix.name }}-${{ matrix.system }}.closure.xz
+
+      - name: Build ${{ matrix.name }} (PGO)
+        if: matrix.pgo
+        run: |
+          nix build ".#packages.${{ matrix.system }}.${{ matrix.name }}.pgo" --out-link result-pgo
+          nix-store --export $(nix-store -qR result-pgo) | xz -T0 >"${{ matrix.name }}-pgo-${{ matrix.system }}.closure.xz"
+      - if: matrix.pgo
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.name }}-pgo-${{ matrix.system }}
+          path: ${{ matrix.name }}-pgo-${{ matrix.system }}.closure.xz
+
+      # The SBOM bundles a nix closure SBOM (platform-specific), so build and
+      # upload it per system.
+      - name: Build ${{ matrix.name }} SBOM
+        if: matrix.security.sbom
+        run: nix build ".#packages.${{ matrix.system }}.${{ matrix.name }}.security.sbom" --out-link result-sbom
+      - if: matrix.security.sbom
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.name }}-sbom-${{ matrix.system }}
+          path: result-sbom/
+
+      - name: Build ${{ matrix.name }} provenance
+        if: matrix.security.provenance
+        run: nix build ".#packages.${{ matrix.system }}.${{ matrix.name }}.security.provenance" --out-link result-prov
+      - if: matrix.security.provenance
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.name }}-provenance-${{ matrix.system }}
+          path: result-prov/provenance.json
+
+      # Scan every platform's SBOM; the SARIF category is system-qualified so
+      # the matrix uploads don't clobber each other in code scanning.
+      - name: Vulnerability scan ${{ matrix.name }} (SARIF)
+        if: matrix.security.sbom
+        run: grype "sbom:result-sbom/cargo/${{ matrix.name }}.cdx.json" -o sarif > grype.sarif
+      - if: matrix.security.sbom
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.name }}-sarif-${{ matrix.system }}
+          path: grype.sarif
+      - if: matrix.security.sbom
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: grype.sarif
+          category: grype-${{ matrix.name }}-${{ matrix.system }}
+
+      # Dependency graph submission only makes sense for real refs, so skip PRs.
+      # Submit per system with a system-qualified correlator so the snapshots
+      # don't overwrite each other. syft leaves job/ref/sha empty, so inject the
+      # API-required fields from the workflow env before POSTing.
+      - name: Submit ${{ matrix.name }} dependency snapshot
+        if: matrix.security.sbom && github.event_name != 'pull_request'
+        run: |
+          syft convert "result-sbom/cargo/${{ matrix.name }}.cdx.json" -o github-json=snapshot.json
+          jq \
+            --arg sha "$GITHUB_SHA" \
+            --arg ref "$GITHUB_REF" \
+            --arg id "$GITHUB_RUN_ID" \
+            --arg correlator "$GITHUB_JOB-${{ matrix.name }}-${{ matrix.system }}" \
+            '.sha = $sha | .ref = $ref | .job.id = $id | .job.correlator = $correlator' \
+            snapshot.json > submission.json
+          gh api --method POST "repos/$GITHUB_REPOSITORY/dependency-graph/snapshots" --input submission.json
+
+      - name: Attest ${{ matrix.name }} build provenance
+        uses: actions/attest-build-provenance@v4
+        with:
+          # Attest every executable installed by the package (glob expanded by
+          # the action), so multi-binary packages are fully covered.
+          subject-path: result-pkg/bin/*
+
+      - name: Attest ${{ matrix.name }} (PGO) build provenance
+        if: matrix.pgo
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: result-pgo/bin/*
+
+  # Single fixed status check that aggregates the dynamic check/package matrices.
+  # The matrix job names vary per run, so branch protection (and Renovate's
+  # CI-gated automerge) should require *this* job instead.
+  gate:
+    if: always()
+    needs: [checks, packages]
+    runs-on: depot-ubuntu-22.04 # smallest runner; just inspects job results
+    steps:
+      # No checkout/nix here, so override the default nix-develop shell.
+      - name: Require all matrix jobs to have succeeded
+        shell: bash
+        run: |
+          # `checks` reports `skipped` when every check was cache-present and the
+          # matrix collapsed to zero jobs; that's a pass. Only a real failure or
+          # cancellation should fail the gate.
+          for r in "${{ needs.checks.result }}" "${{ needs.packages.result }}"; do
+            case "$r" in
+              success | skipped) ;;
+              *)
+                echo "::error::dependency result: $r"
+                exit 1
+                ;;
+            esac
+          done
+
+  # Publish the rendered rustdoc site (the flake's `docs` output) to GitHub Pages.
+  # The Pages site is configured with the GitHub Actions build type and PRIVATE
+  # visibility (access limited to users with repo read access), so this only ever
+  # serves people who can already see the source. Gated to `needs: gate` so docs
+  # publish only from a commit whose checks and packages were all green.
+  #
+  # Render the docs from the flake and stage them as the Pages artifact. Built on
+  # the same arm Depot runner as the `checks` job so it reuses their cachix cache
+  # (the `docs` derivation is shared with `checks.aarch64-linux.docs`).
+  pages-build:
+    needs: gate
+    # Only build for publication on real pushes to the default branch; skipped on
+    # pull_request (and tag) runs so docs are never published from an unmerged ref.
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: depot-ubuntu-24.04-arm-64
+    steps:
+      - *checkout
+      - *nix-setup
+      - name: Build docs site
+        run: nix build .#docs --out-link result-docs --print-build-logs
+      - name: Assemble publish directory
+        run: |
+          # Dereference the read-only /nix/store symlink into a writable dir. The
+          # tree is rustdoc's output as-is: its generated multi-crate index.html
+          # at the root plus the per-crate dirs - nothing is added or rewritten.
+          cp -rL result-docs _site
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: _site
+
+  # Deploy the uploaded artifact. Just calls the Pages service, so it needs no
+  # checkout, Nix, or build tooling - the smallest runner suffices (and with only
+  # a `uses:` step it never invokes the workflow's default nix-develop shell).
+  pages-deploy:
+    needs: pages-build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: depot-ubuntu-22.04
+    # Token scopes the Pages deployment needs, scoped to THIS job alone so the
+    # workflow's top-level `contents: read` default is never broadened: `pages:
+    # write` to publish and `id-token: write` for the OIDC token `deploy-pages`
+    # exchanges with the Pages service. `contents: read` mirrors the default.
+    permissions:
+      pages: write
+      id-token: write
+      contents: read
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    # Serialize Pages deployments with a job-level group so it doesn't ride the
+    # workflow-level CI concurrency (which cancels-in-progress): let a running
+    # deployment finish so the live site is never left half-published.
+    concurrency:
+      group: pages
+      cancel-in-progress: false
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v5

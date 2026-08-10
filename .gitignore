@@ -1,0 +1,9 @@
+result
+result-*
+.direnv
+.pre-commit-config.yaml
+.DS_Store
+target
+corpus
+artifacts
+coverage

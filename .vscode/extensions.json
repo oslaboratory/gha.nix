@@ -1,0 +1,8 @@
+{
+  "recommendations": [
+    "tekumara.typos-vscode",
+    "rust-lang.rust-analyzer",
+    "mkhl.direnv",
+    "editorconfig.editorconfig"
+  ]
+}

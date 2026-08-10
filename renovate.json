@@ -1,0 +1,46 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "config:recommended",
+    ":dependencyDashboard",
+    ":semanticCommits",
+    "helpers:pinGitHubActionDigests",
+    "group:allNonMajor",
+    "schedule:weekly"
+  ],
+  "timezone": "America/New_York",
+  "dependencyDashboard": true,
+  "prConcurrentLimit": 5,
+  "prHourlyLimit": 2,
+  "rangeStrategy": "bump",
+  "minimumReleaseAge": "3 days",
+  "internalChecksFilter": "strict",
+  "prCreation": "not-pending",
+  "platformAutomerge": true,
+  "nix": {
+    "enabled": true
+  },
+  "lockFileMaintenance": {
+    "enabled": true,
+    "schedule": ["before 4am on monday"],
+    "automerge": true
+  },
+  "packageRules": [
+    {
+      "description": "Group lock-file updates.",
+      "matchUpdateTypes": ["lockFileMaintenance"],
+      "groupName": "lock files"
+    },
+    {
+      "description": "Automerge non-major updates.",
+      "matchUpdateTypes": ["minor", "patch", "pin", "digest"],
+      "automerge": true
+    },
+    {
+      "description": "Automerge majors with a longer soak.",
+      "matchUpdateTypes": ["major"],
+      "automerge": true,
+      "minimumReleaseAge": "7 days"
+    }
+  ]
+}

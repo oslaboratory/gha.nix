@@ -1,0 +1,47 @@
+[workspace]
+members = ["crates/*", "fuzz"]
+# The fuzz crate is a member so it shares this lockfile, but it is excluded from
+# `default-members` so every stable cargo invocation (build, clippy, test, the
+# Nix package/dep builds) skips it automatically. Its libFuzzer targets only
+# build under `cargo fuzz` (nightly + sanitizer); the `fuzz` Nix check selects
+# it explicitly.
+default-members = ["crates/*"]
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+
+[workspace.dependencies]
+clap = "4"
+anyhow = "1"
+arbitrary = "1.4.2"
+# libFuzzer bindings for the `fuzz` crate's targets.
+libfuzzer-sys = "0.4.12"
+gha-cache-cli = { path = "crates/cli" }
+
+[workspace.lints.clippy]
+# Broad, opinionated groups sit at the lowest priority so more specific entries
+# win. `clippy::all` includes the `correctness` lints (deny-by-default in
+# clippy); since the group sets them to `warn`, we re-assert `correctness` at a
+# higher priority to keep genuine bugs a hard error even in local dev.
+all = { level = "warn", priority = -2 }
+pedantic = { level = "warn", priority = -2 }
+correctness = { level = "deny", priority = -1 }
+
+[profile.release]
+# Whole-program optimization for the distributed `gha-cache` binary.
+# `lto = "fat"` typically buys ~10-20% runtime and a smaller binary;
+# `codegen-units = 1` lets the optimizer see each crate as a whole. Both change
+# only codegen (never behavior) and add no dependencies. Cost: slower
+# release/link times -- and, because `fuzz` is a workspace member, slower
+# `cargo fuzz` builds (scope these via a custom profile if that nightly check
+# regresses). See the Rust Performance Book, "Build Configuration".
+#
+# Deliberately left opt-in (behavior change / extra deps / portability):
+#   panic = "abort"        # +speed/-size, but interacts with cargo-fuzz & unwinding
+#   strip = "symbols"      # smaller binary, worse backtraces (and fuzz symbolization)
+#   an alternative allocator (mimalloc/jemalloc -- needs a #[global_allocator] in the CLI)
+#   RUSTFLAGS="-C target-cpu=native"  # local builds only; never the portable Nix artifacts
+codegen-units = 1
+lto = "fat"

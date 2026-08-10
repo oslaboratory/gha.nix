@@ -1,0 +1,15 @@
+[package]
+name = "gha-cache-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "gha-cache"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+clap = { workspace = true, features = ["derive"] }
