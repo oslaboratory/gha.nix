@@ -109,6 +109,7 @@
           pkgs.regctl
         ];
         text = ''
+          # Boundary: functional core = derivations (cache-image-oci, cache-closure-meta); imperative shell = store export + registry I/O (host store DB, secrets, network).
           ${writeDockerAuth}
           usage() {
             echo "usage: publish-oci <image-repo> <tag> <platform>" >&2
@@ -151,28 +152,22 @@
           tar --format=ustar --sort=name --owner=0 --group=0 --numeric-owner --mtime=@0 \
             -cf closure-layer.tar nix-closure.xz
           # Blob-derived closure identity, stamped on the closure layer
-          # descriptor below. Content-purity rule: every annotation value is
-          # a pure function of the exported blob bytes -- the root store
-          # path, its NAR hash, the closure path count, and the total
-          # uncompressed NAR size are all fully determined by the store
-          # contents the export just read. drvPath is deliberately excluded:
-          # derivations are input-addressed, so identical output bytes could
-          # carry different drv digests and break content-pure manifests
-          # (same rule that bans revision/wallclock in ociMetadata above).
-          # `.[]` iterates both `nix path-info --json` shapes uniformly:
-          # array of objects (nix <= 2.18) and object keyed by store path
-          # (nix >= 2.19) -- elements and values respectively.
-          closure_root=${shipped}
-          root_nar_hash=$(nix path-info --json "$closure_root" | jq -r '[.[].narHash] | first')
-          case "$root_nar_hash" in
-            sha256-*) ;;
-            *)
-              echo "publish-oci: unexpected narHash '$root_nar_hash' for $closure_root (want SRI sha256-)" >&2
-              exit 1
-              ;;
-          esac
-          closure_path_count=''${#closure_paths[@]}
-          closure_nar_size=$(nix path-info --json "''${closure_paths[@]}" | jq -r '[.[].narSize] | add')
+          # descriptor below. Computed at BUILD time by cache-closure-meta
+          # from the same closureInfo data the export reads, instead of
+          # querying the host store at push time. Content-purity rule:
+          # every annotation value is a pure function of the exported blob
+          # bytes -- the root store path, its NAR hash, the closure path
+          # count, and the total uncompressed NAR size are all fully
+          # determined by the store contents the export just read. drvPath
+          # is deliberately excluded: derivations are input-addressed, so
+          # identical output bytes could carry different drv digests and
+          # break content-pure manifests (same rule that bans
+          # revision/wallclock in ociMetadata above).
+          closure_meta=${config.packages.cache-closure-meta}/meta.json
+          closure_root=$(jq -r .root "$closure_meta")
+          root_nar_hash=$(jq -r .rootNarHash "$closure_meta")
+          closure_path_count=$(jq -r .pathCount "$closure_meta")
+          closure_nar_size=$(jq -r .narSizeTotal "$closure_meta")
 
           # The closure layer stays uncompressed, so its blob digest doubles
           # as the rootfs diff_id and a consumer needs no gunzip step.
@@ -182,12 +177,11 @@
           ${
             if isLinux then
               ''
-                # Runnable rootfs from the deterministic streamLayeredImage
-                # (epoch timestamps, sorted tars), converted to OCI media types
-                # inside a local layout.
-                ${config.packages.cache-image-stream} >image.tar
-                regctl image import ocidir://build:base image.tar >/dev/null
-                regctl image mod ocidir://build:base --to-oci --replace >/dev/null
+                # Runnable rootfs layout, already converted to OCI media
+                # types at BUILD time (cache-image-oci). Copied because
+                # regctl writes the closure blob into it below and the
+                # store is read-only.
+                cp -r --no-preserve=mode ${config.packages.cache-image-oci} build
                 manifest=$(regctl manifest get ocidir://build:base --format raw-body)
                 image_config=$(regctl blob get ocidir://build "$(jq -r .config.digest <<<"$manifest")")
               ''
@@ -205,7 +199,8 @@
                 manifest='{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{},"layers":[]}'
               ''
           }
-          # Put the closure blob only after `image mod` above: mod
+          # The closure blob goes only into this push-time copy of the
+          # layout: the build-time OCI conversion in cache-image-oci
           # garbage-collects blobs the layout does not reference yet and
           # would silently drop it (verified).
           regctl blob put ocidir://build <closure-layer.tar >/dev/null
@@ -308,6 +303,61 @@
         # time) instead of re-deriving the set with `nix-store -qR` against a
         # mutable out-link.
         cache-closure-info = pkgs.closureInfo { rootPaths = [ shipped ]; };
+        # Push-time identity queries, moved to build time: parse the
+        # closureInfo registration once in the sandbox instead of querying
+        # the host store twice at push time. Registration records are
+        # (path, narHash, narSize, deriver, nRefs, refs...) lines; narHash
+        # arrives as sha256:<nix-base32> and `nix hash convert` (offline,
+        # pure computation) renders the SRI form the closure-layer
+        # annotations carry. The sha256- shape guard lives here so an
+        # unexpected hash shape fails the build, not the publish.
+        cache-closure-meta =
+          pkgs.runCommand "cache-closure-meta"
+            {
+              nativeBuildInputs = [
+                pkgs.nix
+                pkgs.jq
+              ];
+            }
+            ''
+              # nix only computes a hash here (no store access), but it
+              # resolves cache/config dirs under $HOME and the sandbox
+              # HOME is not writable.
+              export HOME="$TMPDIR"
+              info=${config.packages.cache-closure-info}
+              root=${shipped}
+              # Structural walk of the record stream: a plain grep for the
+              # root path could match a *references* line of another record.
+              root_hash=$(awk -v root="$root" '
+                skip > 0 { skip--; next }
+                field == 0 { path = $0; field = 1; next }
+                field == 1 { if (path == root) { print $0; exit }; field = 2; next }
+                field == 2 { field = 3; next }
+                field == 3 { field = 4; next }
+                field == 4 { skip = $0 + 0; field = 0 }
+              ' "$info/registration")
+              if [ -z "$root_hash" ]; then
+                echo "cache-closure-meta: root $root not found in registration" >&2
+                exit 1
+              fi
+              root_nar_hash=$(nix --extra-experimental-features nix-command \
+                hash convert --hash-algo sha256 --to sri "$root_hash")
+              case "$root_nar_hash" in
+                sha256-*) ;;
+                *)
+                  echo "cache-closure-meta: unexpected narHash '$root_nar_hash' for $root (want SRI sha256-)" >&2
+                  exit 1
+                  ;;
+              esac
+              mkdir "$out"
+              jq -n \
+                --arg root "$root" \
+                --arg rnh "$root_nar_hash" \
+                --argjson pc "$(wc -l <"$info/store-paths")" \
+                --argjson ns "$(cat "$info/total-nar-size")" \
+                '{ root: $root, rootNarHash: $rnh, pathCount: $pc, narSizeTotal: $ns }' \
+                >"$out/meta.json"
+            '';
       }
       # The runnable image is Linux-only: a darwin store closure has no Linux
       # rootfs to execute.
@@ -326,6 +376,23 @@
           ];
           config.Entrypoint = [ (lib.getExe' shipped "gha-cache") ];
         };
+        # The stream/import/convert dance publish-oci used to run at push
+        # time, moved to build time: the OCI layout is a pure function of
+        # the streamed image and regctl works entirely ocidir-local, no
+        # network. publish-oci copies the layout (it must write the closure
+        # blob into it) and picks up at manifest assembly.
+        cache-image-oci = pkgs.runCommand "cache-image-oci" { nativeBuildInputs = [ pkgs.regctl ]; } ''
+          # regctl resolves its config under $HOME; the sandbox HOME is
+          # not writable.
+          export HOME="$TMPDIR"
+          ${config.packages.cache-image-stream} >image.tar
+          regctl image import ocidir://build:base image.tar >/dev/null
+          # Convert docker media types to OCI in place. This also
+          # garbage-collects unreferenced blobs, which is why the closure
+          # blob is only ever added to publish-oci's push-time copy.
+          regctl image mod ocidir://build:base --to-oci --replace >/dev/null
+          mv build "$out"
+        '';
       };
 
       apps = {
