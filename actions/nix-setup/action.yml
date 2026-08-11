@@ -87,7 +87,7 @@ runs:
         esac
         repo="${IMAGE%%@*}"; repo="${repo%:*}"
         work="$RUNNER_TEMP/gha-cache-prefetch"
-        mkdir -p "$work/image"
+        mkdir -p "$work"
         echo "GHA_CACHE_PREFETCH_DIR=$work" >>"$GITHUB_ENV"
         # Detached so the step exits immediately; all fds redirected or
         # the runner would hold the step open on the inherited pipes.

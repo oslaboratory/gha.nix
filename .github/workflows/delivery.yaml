@@ -313,7 +313,7 @@ jobs:
           # `checks` reports `skipped` when every check was cache-present and the
           # matrix collapsed to zero jobs; that's a pass. Only a real failure or
           # cancellation should fail the gate.
-          for r in "${{ needs.checks.result }}" "${{ needs.packages.result }}"; do
+          for r in "${{ needs.checks.result }}" "${{ needs.packages.result }}" "${{ needs.github-runner.result }}"; do
             case "$r" in
               success | skipped) ;;
               *)
