@@ -124,10 +124,10 @@ runs:
       env:
         FLAKE: ${{ inputs.flake }}
       run: node "$GITHUB_ACTION_PATH/actions/nix-setup/import.mjs"
-    # Self-repository uses: resolves inside the repository this action lives
-    # in, at the same commit the caller pinned. A `./` reference resolves
-    # against the caller's workspace and breaks remote consumers.
-    - uses: $/actions/cache-daemon
+    # The child is an ABI-only Node trampoline. Pin it immutably because current
+    # Depot runners predate GitHub's `$/` self-repository syntax; bump this SHA
+    # only when actions/cache-daemon itself changes.
+    - uses: oslaboratory/gha.nix/actions/cache-daemon@7cd4052085864f2bb5281bd1300ad1e557d299c1
       with:
         daemon-path: ${{ steps.import.outputs.daemon-path }}
         strict: ${{ inputs.strict }}
