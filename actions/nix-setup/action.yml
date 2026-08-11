@@ -86,100 +86,19 @@ runs:
           Darwin/arm64) platform=darwin/arm64 ;;
           *) echo "::error::unsupported runner platform: $(uname -s)/$(uname -m)"; exit 1 ;;
         esac
-        repo="${IMAGE%%@*}"; repo="${repo%:*}"
         work="$RUNNER_TEMP/gha-cache-prefetch"
         mkdir -p "$work"
         echo "GHA_CACHE_PREFETCH_DIR=$work" >>"$GITHUB_ENV"
         # Detached so the step exits immediately; all fds redirected or
         # the runner would hold the step open on the inherited pipes.
+        # Everything HTTP/JSON lives in prefetch.mjs next to this file;
+        # the wrapper only owns clocks, spawning, and the fail status.
         {
           (
             set -euo pipefail
             echo "GHA_CACHE_T_FETCH_START=$(now_ms)" >>"$work/times.env"
-            name="${repo#ghcr.io/}"
-            case "$IMAGE" in
-              *@*) ref="${IMAGE##*@}" ;;
-              *) ref="${IMAGE##*:}"; [ "$ref" != "$IMAGE" ] || ref=latest ;;
-            esac
-            # Pull-scope registry token. A token-endpoint failure is a
-            # tooling failure: always fatal, never a bootstrap signal.
-            token=$(curl -fsSL -u "$GITHUB_ACTOR:$GH_TOKEN" \
-              "https://ghcr.io/token?service=ghcr.io&scope=repository:${name}:pull" \
-              | jq -r .token)
-            [ -n "$token" ] && [ "$token" != null ] || {
-              echo "ghcr.io token endpoint returned no token" >&2
-              exit 1
-            }
-            # A missing artifact is the only tolerated resolve outcome, and
-            # only when a bootstrap flake is available: it means nothing has
-            # been published yet. Missing is classified structurally by the
-            # HTTP status code -- 404, or 403 which ghcr.io returns for a
-            # never-published private package -- never by grepping error
-            # text. Every other failure (verification, corrupt layer,
-            # network, tooling) is fatal -- never silently rebuilt around.
-            code=$(curl -sS -o "$work/index.json" -w '%{http_code}' \
-              -H "Authorization: Bearer $token" \
-              -H 'Accept: application/vnd.oci.image.index.v1+json' \
-              "https://ghcr.io/v2/${name}/manifests/${ref}") || code=000
-            case "$code" in
-              200) ;;
-              403|404)
-                cat "$work/index.json" >&2 || true
-                if [ -n "$FLAKE" ]; then
-                  echo bootstrap >"$work/status"
-                  exit 0
-                fi
-                exit 1
-                ;;
-              *)
-                cat "$work/index.json" >&2 || true
-                echo "ghcr.io manifest resolve failed with HTTP $code" >&2
-                exit 1
-                ;;
-            esac
-            os=${platform%%/*}; arch=${platform##*/}
-            digest=$(jq -r --arg os "$os" --arg arch "$arch" \
-              '.manifests[] | select(.platform.os==$os and .platform.architecture==$arch) | .digest' \
-              "$work/index.json")
-            [ -n "$digest" ] || {
-              echo "index $ref has no manifest for platform $platform" >&2
-              exit 1
-            }
-            echo "GHA_CACHE_T_RESOLVE_DONE=$(now_ms)" >>"$work/times.env"
-            gh attestation verify "oci://$repo@$digest" --repo oslaboratory/gha.nix
-            echo "GHA_CACHE_T_VERIFY_DONE=$(now_ms)" >>"$work/times.env"
-            # One manifest per platform; the closure travels as the layer
-            # annotated build.lab.nix-closure=1. Fetch that blob alone --
-            # never the runnable image's rootfs layers.
-            # Transitional: also accept the old dev.lab.nix-closure name; drop
-            # it after the first publish carrying build.lab lands.
-            layer_json=$(curl -fsSL -H "Authorization: Bearer $token" \
-              -H 'Accept: application/vnd.oci.image.manifest.v1+json' \
-              "https://ghcr.io/v2/${name}/manifests/${digest}" \
-              | jq -c '[.layers[] | select(.annotations["build.lab.nix-closure"] == "1" or .annotations["dev.lab.nix-closure"] == "1")] | first // empty')
-            layer=$(jq -r .digest <<<"$layer_json")
-            [ -n "$layer" ] || {
-              echo "manifest $digest has no layer annotated build.lab.nix-closure=1" >&2
-              exit 1
-            }
-            # Blob-derived identity annotations from the layer descriptor
-            # (build.lab.nix-closure.*), exported as shell-safe KEY='VALUE'
-            # lines for the import step to verify against. Absent
-            # annotations (artifacts published before they existed) produce
-            # no line, so verification skips silently there.
-            jq -r '.annotations as $a
-              | [ ["CLOSURE_ROOT",     "build.lab.nix-closure.root"],
-                  ["CLOSURE_NAR_HASH", "build.lab.nix-closure.root.nar-hash"],
-                  ["CLOSURE_PATHS",    "build.lab.nix-closure.paths"],
-                  ["CLOSURE_NAR_SIZE", "build.lab.nix-closure.nar-size"] ][]
-              | select($a[.[1]] != null)
-              | .[0] + "=" + ($a[.[1]] | @sh)' \
-              <<<"$layer_json" >"$work/closure-meta.env"
-            # curl drops the Authorization header on ghcr.io's cross-host
-            # redirect to the signed CDN URL, which is exactly right.
-            curl -fsSL -H "Authorization: Bearer $token" \
-              "https://ghcr.io/v2/${name}/blobs/${layer}" -o "$work/closure.tar"
-            echo "GHA_CACHE_T_DOWNLOAD_DONE=$(now_ms)" >>"$work/times.env"
+            PLATFORM="$platform" WORK="$work" \
+              node "$GITHUB_ACTION_PATH/prefetch.mjs"
           ) >"$work/log" 2>&1 \
             && { [ -s "$work/status" ] || echo ok >"$work/status"; } \
             || echo fail >"$work/status"
