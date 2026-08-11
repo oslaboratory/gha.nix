@@ -34,7 +34,8 @@ jobs:
   #   - packages: deliverable packages (expose a main program), built and
   #               shipped per system on each platform's Depot runner.
   prepare:
-    runs-on: depot-ubuntu-24.04-arm-64
+    # -4: eval-only (nix eval + substituter cache queries, no builds).
+    runs-on: depot-ubuntu-24.04-4
     outputs:
       checks: ${{ steps.prepare.outputs.checks }}
       packages: ${{ steps.prepare.outputs.packages }}
@@ -64,13 +65,15 @@ jobs:
           # re-realize an output that already exists. Keep `isCached != true`
           # (not `== false`) so eval-error lines, which carry no `isCached`, stay
           # in the matrix and surface their failure instead of being skipped.
+          # Runner arm-8: checks run against a warm cache (substitution-bound,
+          # not compile-bound); bump to arm-16 if coverage times regress.
           checks_json=$(nix-eval-jobs --flake '.#checks.aarch64-linux' --check-cache-status \
             | jq -sc '{
                 include: [
                   .[]
                   | select(.isCached != true)
                   | {
-                      runner: "depot-ubuntu-24.04-arm-64",
+                      runner: "depot-ubuntu-24.04-arm-8",
                       attr: ("checks.aarch64-linux." + .attr),
                     }
                 ]
@@ -87,16 +90,17 @@ jobs:
           # and drop those entries entirely. A cache hit means the artifact is
           # byte-identical to the run that built it, so its supply-chain
           # (SBOM/provenance/attestation/dependency-snapshot) was already produced
-          # there; re-running the whole job is redundant. From this aarch64-linux runner
-          # we can still evaluate + cache-query other systems' outputs (no building).
+          # there; re-running the whole job is redundant. From this runner we can
+          # still evaluate + cache-query other systems' outputs (no building).
           # Use `isCached == true` for the cached set so eval-error lines (which carry no
           # `isCached`) are NOT treated as cached and stay in the matrix to surface.
           all=$(nix eval --impure --json --expr '
             let
               flake = builtins.getFlake (toString ./.);
               runners = {
-                "x86_64-linux" = "depot-ubuntu-24.04-64";
-                "aarch64-linux" = "depot-ubuntu-24.04-arm-64";
+                # -8: warm-cache builds are substitution-bound, not compile-bound.
+                "x86_64-linux" = "depot-ubuntu-24.04-8";
+                "aarch64-linux" = "depot-ubuntu-24.04-arm-8";
                 "aarch64-darwin" = "depot-macos-latest";
               };
               isDrv = x: builtins.isAttrs x && (x.type or "") == "derivation";
@@ -135,7 +139,7 @@ jobs:
           # skip (not fail) when the cache emptied the include list.
           printf 'packages_any=%s\n' "$(jq -e '(.include | length) > 0' <<<"$packages_json" >/dev/null && echo true || echo false)" >>"$GITHUB_OUTPUT"
 
-  # All flake checks (clippy, test, coverage, fuzz, fmt, ...), one job per
+  # All flake checks (clippy, test, coverage, fmt, ...), one job per
   # check, run once on canonical aarch64-linux (the arm Depot runner).
   checks:
     needs: prepare
@@ -304,7 +308,6 @@ jobs:
       - name: Probe cache daemon
         run: gha-cache status
 
-
   # Single fixed status check that aggregates the dynamic check/package matrices.
   # The matrix job names vary per run, so branch protection (and Renovate's
   # CI-gated automerge) should require *this* job instead.
@@ -360,10 +363,10 @@ jobs:
       matrix:
         include:
           - system: x86_64-linux
-            runner: depot-ubuntu-24.04-64
+            runner: depot-ubuntu-24.04-4 # IO-bound: closure import + registry push
             platform: linux/amd64
           - system: aarch64-linux
-            runner: depot-ubuntu-24.04-arm-64
+            runner: depot-ubuntu-24.04-arm-4 # IO-bound: closure import + registry push
             platform: linux/arm64
           - system: aarch64-darwin
             runner: depot-macos-latest
@@ -409,7 +412,7 @@ jobs:
   # renovate auto-bumps pinned digests) and pick their platform entry.
   publish-index:
     needs: publish
-    runs-on: depot-ubuntu-24.04-arm-64
+    runs-on: depot-ubuntu-24.04-arm-4 # IO-bound: index assembly + push only
     permissions:
       contents: read
       packages: write # ghcr.io index push

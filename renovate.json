@@ -4,42 +4,44 @@
     "config:recommended",
     ":dependencyDashboard",
     ":semanticCommits",
-    "helpers:pinGitHubActionDigests",
-    "group:allNonMajor",
-    "schedule:weekly"
+    "helpers:pinGitHubActionDigests"
   ],
   "timezone": "America/New_York",
+  "schedule": ["after 10pm", "before 5am"],
   "dependencyDashboard": true,
-  "prConcurrentLimit": 5,
-  "prHourlyLimit": 2,
   "rangeStrategy": "bump",
   "minimumReleaseAge": "3 days",
   "internalChecksFilter": "strict",
-  "prCreation": "not-pending",
+  "automerge": true,
+  "automergeType": "pr",
   "platformAutomerge": true,
+  "osvVulnerabilityAlerts": true,
+  "vulnerabilityAlerts": {
+    "description": "Security updates bypass the nightly window and ship immediately.",
+    "schedule": ["at any time"],
+    "automerge": true
+  },
   "nix": {
     "enabled": true
   },
   "lockFileMaintenance": {
     "enabled": true,
-    "schedule": ["before 4am on monday"],
-    "automerge": true
+    "schedule": ["after 10pm", "before 5am"]
   },
   "packageRules": [
     {
-      "description": "Group lock-file updates.",
+      "description": "One nightly PR carrying every update type across all managers.",
+      "matchPackageNames": ["*"],
+      "groupName": "all dependencies"
+    },
+    {
+      "description": "Lock-file maintenance rides the same nightly group.",
       "matchUpdateTypes": ["lockFileMaintenance"],
-      "groupName": "lock files"
+      "groupName": "all dependencies"
     },
     {
-      "description": "Automerge non-major updates.",
-      "matchUpdateTypes": ["minor", "patch", "pin", "digest"],
-      "automerge": true
-    },
-    {
-      "description": "Automerge majors with a longer soak.",
+      "description": "Majors soak longer before joining the nightly PR.",
       "matchUpdateTypes": ["major"],
-      "automerge": true,
       "minimumReleaseAge": "7 days"
     }
   ]
