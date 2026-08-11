@@ -5,18 +5,35 @@
 // TypeScript, no build step -- node builtins only, on the node >= 20 that
 // every fleet image ships.
 //
-// The wrapper in action.yml spawns us detached and owns the `fail` status
-// (written when we exit nonzero); we write `bootstrap` and `ok` ourselves.
+// One file, three modes, so the action step body is a single node
+// invocation:
+//   launch (default)  the foreground step body: clocks, platform, work
+//                     dir, then spawns `wait` detached and exits
+//   wait              detached supervisor: runs `run` with the log file as
+//                     its stdio and owns the `fail` status. fail is written
+//                     by whoever WAITS -- the same contract the old bash
+//                     wrapper had -- so a crashed worker fails the import
+//                     step fast instead of stalling it to its 120 s
+//                     deadline.
+//   run               the worker; writes `bootstrap` and `ok` itself
 // Everything lands under $WORK:
-//   status            ok | bootstrap (fail is the wrapper's)
-//   log               stdout+stderr, redirected by the wrapper
+//   status            ok | bootstrap (fail is the waiter's)
+//   log               stdout+stderr of `run`, redirected by `wait`
 //   closure.tar       the annotated closure layer blob
 //   closure-meta.env  shell-safe KEY='VALUE' identity annotations
-//   times.env         GHA_CACHE_T_*=epoch-ms marks (T_FETCH_START is the
-//                     wrapper's, written before we start)
+//   times.env         GHA_CACHE_T_*=epoch-ms marks (T_FETCH_START is
+//                     launch's, written before the worker starts)
 
-import { appendFileSync, createWriteStream, writeFileSync } from "node:fs";
-import { spawnSync } from "node:child_process";
+import {
+  appendFileSync,
+  closeSync,
+  createWriteStream,
+  mkdirSync,
+  openSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 
@@ -25,13 +42,130 @@ const fatal = (msg) => {
   process.exit(1);
 };
 
-const [major] = process.versions.node.split(".").map(Number);
-if (major < 20) {
-  fatal(`prefetch.mjs needs node >= 20 for stable fetch, found ${process.versions.node}`);
+const [major, minor] = process.versions.node.split(".").map(Number);
+if (major < 20 || (major === 20 && minor < 11)) {
+  fatal(`prefetch.mjs needs node >= 20.11, found ${process.versions.node}`);
 }
 
-const { IMAGE, FLAKE, GH_TOKEN, GITHUB_ACTOR, PLATFORM, WORK } = process.env;
-for (const [key, value] of Object.entries({ IMAGE, GH_TOKEN, GITHUB_ACTOR, PLATFORM, WORK })) {
+const self = import.meta.filename;
+const mode = process.argv[2] ?? "launch";
+
+const SHA = /^[0-9a-f]{40}$/iu;
+const REPOSITORY = /^[a-z0-9_.-]+\/[a-z0-9_.-]+$/iu;
+
+const resolveSource = async (env) => {
+  const repository = env.ACTION_REPOSITORY || env.CALLER_REPOSITORY || "";
+  if (!REPOSITORY.test(repository)) fatal(`invalid action repository: ${repository || "<empty>"}`);
+  if (env.IMAGE) {
+    if (/[\r\n]/u.test(env.IMAGE)) fatal("image reference contains a newline");
+    return { image: env.IMAGE, repository, sha: "" };
+  }
+
+  const ref = env.ACTION_REF || env.CALLER_SHA;
+  if (!ref) fatal("missing action ref and caller SHA");
+  let sha = ref.toLowerCase();
+  if (!SHA.test(sha)) {
+    const api = (env.GITHUB_API_URL || "https://api.github.com").replace(/\/+$/u, "");
+    const url = `${api}/repos/${repository}/commits/${encodeURIComponent(ref)}`;
+    const request = (token) =>
+      fetch(url, {
+        headers: {
+          Accept: "application/vnd.github+json",
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          "X-GitHub-Api-Version": "2022-11-28",
+        },
+      }).catch((e) => fatal(`action ref resolution failed: ${e}`));
+    let result = await request(env.GH_TOKEN);
+    if (env.GH_TOKEN && [401, 403, 404].includes(result.status)) result = await request();
+    if (!result.ok) {
+      fatal(
+        `action ref resolution returned HTTP ${result.status}; pin the action by commit SHA or make ${repository} publicly readable`,
+      );
+    }
+    ({ sha } = await result.json());
+    if (!SHA.test(sha)) fatal("action ref resolution returned an invalid commit SHA");
+  }
+
+  return { image: `ghcr.io/${repository.toLowerCase()}/cache:sha-${sha}`, repository, sha };
+};
+
+if (mode === "launch") {
+  const { GITHUB_ENV, RUNNER_TEMP } = process.env;
+  for (const [key, value] of Object.entries({ GITHUB_ENV, RUNNER_TEMP })) {
+    if (!value) fatal(`missing required environment variable ${key}`);
+  }
+  // Date.now() is already epoch-ms on both Linux and macOS runners (the
+  // bash predecessor needed perl Time::HiRes for this: BSD date has no %N
+  // and bash 3.2 no EPOCHREALTIME). action-start reads the same clock.
+  appendFileSync(GITHUB_ENV, `GHA_CACHE_T_START=${Date.now()}\n`);
+  const source = await resolveSource(process.env);
+  appendFileSync(GITHUB_ENV, `GHA_CACHE_IMAGE=${source.image}\n`);
+  const platform = {
+    "linux/x64": "linux/amd64",
+    "linux/arm64": "linux/arm64",
+    "darwin/arm64": "darwin/arm64",
+  }[`${process.platform}/${process.arch}`];
+  if (!platform) fatal(`unsupported runner platform: ${process.platform}/${process.arch}`);
+  const work = `${RUNNER_TEMP}/gha-cache-prefetch`;
+  mkdirSync(work, { recursive: true });
+  appendFileSync(GITHUB_ENV, `GHA_CACHE_PREFETCH_DIR=${work}\n`);
+  appendFileSync(`${work}/times.env`, `GHA_CACHE_T_FETCH_START=${Date.now()}\n`);
+  // Detached with all stdio closed, so the step exits immediately: the
+  // runner would otherwise hold the step open on the inherited pipes.
+  spawn(process.execPath, [self, "wait"], {
+    detached: true,
+    stdio: "ignore",
+    env: {
+      ...process.env,
+      SOURCE_DIGEST: source.sha,
+      ATTESTATION_REPOSITORY: source.repository,
+      IMAGE: source.image,
+      PLATFORM: platform,
+      WORK: work,
+    },
+  }).unref();
+  process.exit(0);
+}
+
+if (mode === "wait") {
+  const { WORK } = process.env;
+  if (!WORK) fatal("missing required environment variable WORK");
+  const log = openSync(`${WORK}/log`, "w");
+  const run = spawnSync(process.execPath, [self, "run"], { stdio: ["ignore", log, log] });
+  closeSync(log);
+  if (run.status === 0) {
+    // The worker writes ok/bootstrap itself; only backstop an empty file.
+    let size = 0;
+    try {
+      size = statSync(`${WORK}/status`).size;
+    } catch {}
+    if (size === 0) writeFileSync(`${WORK}/status`, "ok\n");
+  } else {
+    writeFileSync(`${WORK}/status`, "fail\n");
+  }
+  process.exit(0);
+}
+
+// run mode: the worker, detached behind `wait`, logging to $WORK/log.
+
+const {
+  SOURCE_DIGEST,
+  ATTESTATION_REPOSITORY,
+  IMAGE,
+  FLAKE,
+  GH_TOKEN,
+  GITHUB_ACTOR,
+  PLATFORM,
+  WORK,
+} = process.env;
+for (const [key, value] of Object.entries({
+  ATTESTATION_REPOSITORY,
+  IMAGE,
+  GH_TOKEN,
+  GITHUB_ACTOR,
+  PLATFORM,
+  WORK,
+})) {
   if (!value) fatal(`missing required environment variable ${key}`);
 }
 
@@ -39,18 +173,21 @@ const mark = (name) => appendFileSync(`${WORK}/times.env`, `GHA_CACHE_T_${name}=
 
 // IMAGE is repo[:tag][@sha256:...]; a digest pin wins over a tag.
 const { repo, tag, pin } = IMAGE.match(
-  /^(?<repo>.+?)(?::(?<tag>[\w][\w.-]*))?(?:@(?<pin>sha256:[0-9a-f]{64}))?$/,
+  /^(?<repo>.+?)(?::(?<tag>[\w][\w.-]*))?(?:@(?<pin>sha256:[0-9a-f]{64}))?$/u,
 ).groups;
 const ref = pin ?? tag ?? "latest";
-const name = repo.replace(/^ghcr\.io\//, "");
+const name = repo.replace(/^ghcr\.io\//u, "");
 const [os, arch] = PLATFORM.split("/");
 
 // A pull token from the credential the workflow already holds. Token
 // trouble is tooling trouble: always fatal, never a bootstrap signal.
 const basic = Buffer.from(`${GITHUB_ACTOR}:${GH_TOKEN}`).toString("base64");
-const tokenRes = await fetch(`https://ghcr.io/token?service=ghcr.io&scope=repository:${name}:pull`, {
-  headers: { Authorization: `Basic ${basic}` },
-}).catch((e) => fatal(`ghcr.io token endpoint unreachable: ${e}`));
+const tokenRes = await fetch(
+  `https://ghcr.io/token?service=ghcr.io&scope=repository:${name}:pull`,
+  {
+    headers: { Authorization: `Basic ${basic}` },
+  },
+).catch((e) => fatal(`ghcr.io token endpoint unreachable: ${e}`));
 if (!tokenRes.ok) fatal(`ghcr.io token endpoint returned HTTP ${tokenRes.status}`);
 const { token } = await tokenRes.json();
 if (!token) fatal("ghcr.io token endpoint returned no token");
@@ -91,20 +228,30 @@ mark("RESOLVE_DONE");
 // manifest and the manifest pins the layer digests, so nothing fetched past
 // this point can be unattested. Verification failure is fatal, never
 // bootstrap.
-const gh = spawnSync(
-  "gh",
-  ["attestation", "verify", `oci://${repo}@${digest}`, "--repo", "oslaboratory/gha.nix"],
-  { stdio: "inherit" },
-);
+const verifyArgs = [
+  "attestation",
+  "verify",
+  `oci://${repo}@${digest}`,
+  "--repo",
+  ATTESTATION_REPOSITORY,
+  "--bundle-from-oci",
+];
+if (SOURCE_DIGEST) verifyArgs.push("--source-digest", SOURCE_DIGEST);
+const gh = spawnSync("gh", verifyArgs, { stdio: "inherit" });
 if (gh.error) fatal(`failed to spawn gh: ${gh.error}`);
 if (gh.status !== 0) fatal(`gh attestation verify failed for oci://${repo}@${digest}`);
 mark("VERIFY_DONE");
 
 // The closure travels as the layer annotated build.lab.nix-closure=1. Only
 // that blob is fetched -- never the runnable image's rootfs layers.
-const manifestRes = await registry(`manifests/${digest}`, "application/vnd.oci.image.manifest.v1+json");
+const manifestRes = await registry(
+  `manifests/${digest}`,
+  "application/vnd.oci.image.manifest.v1+json",
+);
 if (!manifestRes.ok) {
-  fatal(`platform manifest fetch failed with HTTP ${manifestRes.status}\n${await manifestRes.text()}`);
+  fatal(
+    `platform manifest fetch failed with HTTP ${manifestRes.status}\n${await manifestRes.text()}`,
+  );
 }
 const manifest = await manifestRes.json();
 const layer = manifest.layers?.find((l) => l.annotations?.["build.lab.nix-closure"] === "1");
@@ -112,8 +259,9 @@ if (!layer) fatal(`manifest ${digest} has no layer annotated build.lab.nix-closu
 
 // Blob-derived identity from the layer descriptor, handed to the import
 // step as shell-safe KEY='VALUE' lines to verify the imported store
-// against. Older artifacts lack these annotations and simply produce no
-// lines, so verification skips there.
+// against. Annotation keys must match the ones stamped on the closure
+// layer by nix/lib/dist.nix. Older artifacts lack these annotations and
+// simply produce no lines, so verification skips there.
 const quote = (v) => `'${String(v).replaceAll("'", `'\\''`)}'`;
 const identity = {
   CLOSURE_ROOT: "build.lab.nix-closure.root",
@@ -124,7 +272,7 @@ const identity = {
 writeFileSync(
   `${WORK}/closure-meta.env`,
   Object.entries(identity)
-    .filter(([, key]) => layer.annotations[key] != null)
+    .filter(([, key]) => layer.annotations[key] !== undefined && layer.annotations[key] !== null)
     .map(([env, key]) => `${env}=${quote(layer.annotations[key])}\n`)
     .join(""),
 );

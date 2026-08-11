@@ -72,7 +72,7 @@ impl fmt::Display for EnvError {
             f,
             "{} is not set: the GitHub runner injects it only into node/docker \
                 action steps (never `run:` steps); launch this process from the \
-                gha.nix setup action (oslaboratory/gha.nix/actions/nix-setup), \
+                gha.nix setup action (oslaboratory/gha.nix), \
                 which captures and forwards the cache service credentials",
             self.missing
         )
@@ -101,7 +101,7 @@ mod tests {
         let err = RunnerEnv::from_lookup(lookup(&[])).unwrap_err();
         assert_eq!(err.missing, TOKEN_VAR);
         assert!(err.to_string().contains("node/docker"));
-        assert!(err.to_string().contains("nix-setup"));
+        assert!(err.to_string().contains("oslaboratory/gha.nix"));
     }
 
     #[test]

@@ -144,7 +144,7 @@
           # instead of re-deriving it with `nix-store -qR` at push time.
           # `nix-store --export` re-sorts its arguments topologically
           # (verified), so the sorted store-paths list still yields a
-          # root-last stream, which the import side (actions/nix-setup)
+          # root-last stream, which the import side (the repository action)
           # relies on to find the package root. The layer tar is
           # bit-deterministic: ustar, sorted names, uid/gid 0, epoch mtime.
           mapfile -t closure_paths <"${config.packages.cache-closure-info}/store-paths"

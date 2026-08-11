@@ -45,10 +45,11 @@ jobs:
       - &checkout
         uses: actions/checkout@v6
       - &nix-setup
-        uses: ./actions/nix-setup
+        uses: ./
         with:
-          # Delivery consumes the artifact it last published; `flake` is only
-          # the bootstrap for the very first run, before `:latest` exists.
+          # Normal delivery consumes the last known-good artifact so the daemon
+          # is available before builds; verify-published below exercises this
+          # commit's immutable artifact after publication completes.
           image: ghcr.io/oslaboratory/gha.nix/cache:latest
           flake: .#gha-cache-cli
           # The binary that actually rejects settings here is nix-eval-jobs
@@ -333,13 +334,12 @@ jobs:
             esac
           done
 
-  # Ship ONE OCI image per platform on ghcr.io, then one multi-arch `latest`
-  # index over them in publish-index below. All assembly mechanics -- closure
-  # export, deterministic layer tar, runnable rootfs, annotated closure layer,
-  # darwin manifest synthesis, push -- live in the flake as
-  # `apps.<system>.publish-oci` (nix/lib/dist.nix), where every store path,
-  # tool, and artifact name is already known. The job only supplies registry
-  # coordinates and captures the pushed digest for attestation.
+  # Ship one OCI manifest per platform to stable staging tags, then assemble
+  # both an immutable sha-<commit> index and the moving latest alias. All
+  # assembly mechanics -- closure export, deterministic layer tar, runnable
+  # rootfs, annotated closure layer, darwin manifest synthesis, push -- live in
+  # the flake as `apps.<system>.publish-oci` (nix/lib/dist.nix), where every
+  # store path, tool, and artifact name is known.
   publish:
     needs: gate
     # Only publish from real pushes to the default branch: PR runs must never
@@ -384,6 +384,8 @@ jobs:
       # publish-oci prints the pushed manifest digest as its only stdout
       # line, so the command substitution below is the entire interface
       # between the app and this workflow.
+      # Stable per-platform staging tags stay distinct; the public sha-<commit>
+      # tag is created only after all legs exist, never as a partial index.
       - name: Assemble and push platform manifest
         id: push
         env:
@@ -406,10 +408,10 @@ jobs:
           subject-digest: ${{ steps.push.outputs.digest }}
           push-to-registry: true
 
-  # Fan-in: the single multi-arch `latest` index over the three platform
-  # manifests just pushed (assembled by `apps.<system>.publish-oci-index`,
-  # nix/lib/dist.nix). Consumers resolve `latest` (or digest-pin the index;
-  # renovate auto-bumps pinned digests) and pick their platform entry.
+  # Fan-in: one multi-arch index over the three platform manifests just pushed
+  # (assembled by `apps.<system>.publish-oci-index`, nix/lib/dist.nix). The
+  # immutable sha-<commit> tag binds action code to its daemon artifact; latest
+  # remains a convenience alias for humans.
   publish-index:
     needs: publish
     runs-on: depot-ubuntu-24.04-arm-4 # IO-bound: index assembly + push only
@@ -427,10 +429,16 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           digest=$(nix run .#publish-oci-index -- \
+            ghcr.io/oslaboratory/gha.nix/cache "sha-$GITHUB_SHA" \
+            "${{ needs.publish.outputs.digest_x86_64-linux }}" \
+            "${{ needs.publish.outputs.digest_aarch64-linux }}" \
+            "${{ needs.publish.outputs.digest_aarch64-darwin }}")
+          latest_digest=$(nix run .#publish-oci-index -- \
             ghcr.io/oslaboratory/gha.nix/cache latest \
             "${{ needs.publish.outputs.digest_x86_64-linux }}" \
             "${{ needs.publish.outputs.digest_aarch64-linux }}" \
             "${{ needs.publish.outputs.digest_aarch64-darwin }}")
+          test "$digest" = "$latest_digest"
           echo "digest=$digest" >>"$GITHUB_OUTPUT"
       - name: Attest index provenance
         uses: actions/attest-build-provenance@v4
@@ -438,3 +446,18 @@ jobs:
           subject-name: ghcr.io/oslaboratory/gha.nix/cache
           subject-digest: ${{ steps.index.outputs.digest }}
           push-to-registry: true
+
+  # Clean-room proof of the public contract: unlike the earlier jobs, this uses
+  # no image override, so it must resolve sha-$GITHUB_SHA, verify the registry
+  # attestation bundle and source digest, import the closure, and start the daemon.
+  verify-published:
+    needs: publish-index
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - *checkout
+      - uses: ./
+      - name: Probe revision-pinned cache daemon
+        run: gha-cache status
