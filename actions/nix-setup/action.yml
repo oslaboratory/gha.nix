@@ -153,14 +153,28 @@ runs:
             # never the runnable image's rootfs layers.
             # Transitional: also accept the old dev.lab.nix-closure name; drop
             # it after the first publish carrying build.lab lands.
-            layer=$(curl -fsSL -H "Authorization: Bearer $token" \
+            layer_json=$(curl -fsSL -H "Authorization: Bearer $token" \
               -H 'Accept: application/vnd.oci.image.manifest.v1+json' \
               "https://ghcr.io/v2/${name}/manifests/${digest}" \
-              | jq -r '.layers[] | select(.annotations["build.lab.nix-closure"] == "1" or .annotations["dev.lab.nix-closure"] == "1") | .digest')
+              | jq -c '[.layers[] | select(.annotations["build.lab.nix-closure"] == "1" or .annotations["dev.lab.nix-closure"] == "1")] | first // empty')
+            layer=$(jq -r .digest <<<"$layer_json")
             [ -n "$layer" ] || {
               echo "manifest $digest has no layer annotated build.lab.nix-closure=1" >&2
               exit 1
             }
+            # Blob-derived identity annotations from the layer descriptor
+            # (build.lab.nix-closure.*), exported as shell-safe KEY='VALUE'
+            # lines for the import step to verify against. Absent
+            # annotations (artifacts published before they existed) produce
+            # no line, so verification skips silently there.
+            jq -r '.annotations as $a
+              | [ ["CLOSURE_ROOT",     "build.lab.nix-closure.root"],
+                  ["CLOSURE_NAR_HASH", "build.lab.nix-closure.root.nar-hash"],
+                  ["CLOSURE_PATHS",    "build.lab.nix-closure.paths"],
+                  ["CLOSURE_NAR_SIZE", "build.lab.nix-closure.nar-size"] ][]
+              | select($a[.[1]] != null)
+              | .[0] + "=" + ($a[.[1]] | @sh)' \
+              <<<"$layer_json" >"$work/closure-meta.env"
             # curl drops the Authorization header on ghcr.io's cross-host
             # redirect to the signed CDN URL, which is exactly right.
             curl -fsSL -H "Authorization: Bearer $token" \
@@ -292,6 +306,30 @@ runs:
             cat "$work/times.env" >>"$GITHUB_ENV"
             t_import=$(now_ms)
             daemon_path=$(tar -xOf "$work/closure.tar" nix-closure.xz | xz -d | nix-store --import | tail -n1)
+            # Extend the trust chain to the imported store contents: the
+            # provenance attestation signed the manifest, the manifest pins
+            # the closure layer's build.lab.nix-closure.* annotations, so an
+            # imported reality that disagrees with them means a corrupt or
+            # tampered artifact -- always fatal, never warn-and-continue.
+            # Older artifacts carry no annotations: no file / unset vars
+            # skip verification silently.
+            if [ -f "$work/closure-meta.env" ]; then
+              # shellcheck disable=SC1091
+              . "$work/closure-meta.env"
+              if [ -n "${CLOSURE_ROOT:-}" ] && [ "$CLOSURE_ROOT" != "$daemon_path" ]; then
+                echo "::error::manifest claims closure root $CLOSURE_ROOT but import produced $daemon_path (corrupt or tampered artifact)"
+                exit 1
+              fi
+              if [ -n "${CLOSURE_NAR_HASH:-}" ]; then
+                # `.[]` iterates both `nix path-info --json` shapes: array of
+                # objects (nix <= 2.18) and object keyed by path (>= 2.19).
+                imported_nar_hash=$(nix path-info --json "$daemon_path" | jq -r '[.[].narHash] | first')
+                if [ "$imported_nar_hash" != "$CLOSURE_NAR_HASH" ]; then
+                  echo "::error::imported root narHash $imported_nar_hash does not match manifest annotation $CLOSURE_NAR_HASH (corrupt or tampered artifact)"
+                  exit 1
+                fi
+              fi
+            fi
           fi
         fi
         {

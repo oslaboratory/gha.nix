@@ -150,6 +150,29 @@
           nix-store --export "''${closure_paths[@]}" | xz -T0 >nix-closure.xz
           tar --format=ustar --sort=name --owner=0 --group=0 --numeric-owner --mtime=@0 \
             -cf closure-layer.tar nix-closure.xz
+          # Blob-derived closure identity, stamped on the closure layer
+          # descriptor below. Content-purity rule: every annotation value is
+          # a pure function of the exported blob bytes -- the root store
+          # path, its NAR hash, the closure path count, and the total
+          # uncompressed NAR size are all fully determined by the store
+          # contents the export just read. drvPath is deliberately excluded:
+          # derivations are input-addressed, so identical output bytes could
+          # carry different drv digests and break content-pure manifests
+          # (same rule that bans revision/wallclock in ociMetadata above).
+          # `.[]` iterates both `nix path-info --json` shapes uniformly:
+          # array of objects (nix <= 2.18) and object keyed by store path
+          # (nix >= 2.19) -- elements and values respectively.
+          closure_root=${shipped}
+          root_nar_hash=$(nix path-info --json "$closure_root" | jq -r '[.[].narHash] | first')
+          case "$root_nar_hash" in
+            sha256-*) ;;
+            *)
+              echo "publish-oci: unexpected narHash '$root_nar_hash' for $closure_root (want SRI sha256-)" >&2
+              exit 1
+              ;;
+          esac
+          closure_path_count=''${#closure_paths[@]}
+          closure_nar_size=$(nix path-info --json "''${closure_paths[@]}" | jq -r '[.[].narSize] | add')
 
           # The closure layer stays uncompressed, so its blob digest doubles
           # as the rootfs diff_id and a consumer needs no gunzip step.
@@ -200,11 +223,19 @@
           jq -c \
             --arg cd "$config_digest" --argjson cs "$(printf %s "$image_config" | wc -c)" \
             --arg ld "$layer_digest" --argjson ls "$layer_size" \
+            --arg root "$closure_root" --arg rnh "$root_nar_hash" \
+            --arg pc "$closure_path_count" --arg ns "$closure_nar_size" \
             --argjson meta ${lib.escapeShellArg ociMetadataJson} '
             .config = { mediaType: "application/vnd.oci.image.config.v1+json", digest: $cd, size: $cs }
             | .layers += [{
                 mediaType: "application/vnd.oci.image.layer.v1.tar", digest: $ld, size: $ls,
-                annotations: { "build.lab.nix-closure": "1", "org.opencontainers.image.title": "nix-closure.xz" }
+                annotations: {
+                  "build.lab.nix-closure": "1",
+                  "build.lab.nix-closure.root": $root,
+                  "build.lab.nix-closure.root.nar-hash": $rnh,
+                  "build.lab.nix-closure.paths": $pc,
+                  "build.lab.nix-closure.nar-size": $ns
+                }
               }]
             | .annotations = ((.annotations // {}) + $meta)
           ' <<<"$manifest" \
