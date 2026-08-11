@@ -35,4 +35,4 @@ io-uring = { workspace = true, optional = true }
 [dev-dependencies]
 # Test-only: poison-free locks for the in-process mock cache service
 # (project rule rs-parking-lot; not a workspace dep by design).
-parking_lot = "0.12"
+parking_lot = "0.12.5"
