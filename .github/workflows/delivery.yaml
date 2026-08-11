@@ -430,6 +430,9 @@ jobs:
     steps:
       - uses: oslaboratory/gha.nix@main
       - name: Probe revision-pinned cache daemon
+        # This job intentionally has no checkout, so the repository-wide
+        # nix-develop default cannot resolve a flake here.
+        shell: bash
         run: gha-cache status
 
   # Advance the fleet default only after the revision-pinned public action has
