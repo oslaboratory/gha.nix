@@ -72,11 +72,9 @@ fn encode_node(w: &mut CountingWriter<'_>, path: &Path) -> io::Result<()> {
         write_str(w, target.as_os_str().as_bytes())?;
     } else if file_type.is_dir() {
         write_str(w, b"directory")?;
-        let mut entries = Vec::new();
-        for entry in fs::read_dir(path)? {
-            let entry = entry?;
-            entries.push(entry.file_name());
-        }
+        let mut entries = fs::read_dir(path)?
+            .map(|entry| entry.map(|e| e.file_name()))
+            .collect::<io::Result<Vec<_>>>()?;
         // NAR mandates a canonical order: sort by raw name bytes.
         entries.sort_unstable_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
         for name in entries {

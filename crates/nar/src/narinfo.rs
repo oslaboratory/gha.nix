@@ -95,21 +95,9 @@ impl NarInfo {
                 "URL" => url = Some(value.to_owned()),
                 "Compression" => compression = Some(value.to_owned()),
                 "FileHash" => file_hash = Some(value.to_owned()),
-                "FileSize" => {
-                    file_size = Some(
-                        value
-                            .parse()
-                            .map_err(|_| NarInfoError::InvalidInteger("FileSize"))?,
-                    );
-                }
+                "FileSize" => file_size = Some(parse_u64(value, "FileSize")?),
                 "NarHash" => nar_hash = Some(value.to_owned()),
-                "NarSize" => {
-                    nar_size = Some(
-                        value
-                            .parse()
-                            .map_err(|_| NarInfoError::InvalidInteger("NarSize"))?,
-                    );
-                }
+                "NarSize" => nar_size = Some(parse_u64(value, "NarSize")?),
                 "References" => {
                     if references.is_some() {
                         return Err(NarInfoError::DuplicateField("References"));
@@ -154,16 +142,15 @@ impl NarInfo {
     /// `1;<path>;<nar hash>;<nar size>;<comma-joined FULL reference paths>`.
     #[must_use]
     pub fn fingerprint(&self) -> String {
-        let refs = self
-            .references
-            .iter()
-            .map(|r| format!("/nix/store/{r}"))
-            .collect::<Vec<_>>()
-            .join(",");
-        format!(
-            "1;{};{};{};{refs}",
-            self.store_path, self.nar_hash, self.nar_size
-        )
+        let mut fp = format!("1;{};{};{};", self.store_path, self.nar_hash, self.nar_size);
+        for (i, r) in self.references.iter().enumerate() {
+            if i > 0 {
+                fp.push(',');
+            }
+            fp.push_str("/nix/store/");
+            fp.push_str(r);
+        }
+        fp
     }
 
     /// Appends `Sig: <key_name>:<base64 detached signature>` over
@@ -202,4 +189,10 @@ impl fmt::Display for NarInfo {
         }
         Ok(())
     }
+}
+
+fn parse_u64(value: &str, field: &'static str) -> Result<u64, NarInfoError> {
+    value
+        .parse()
+        .map_err(|_| NarInfoError::InvalidInteger(field))
 }

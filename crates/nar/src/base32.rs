@@ -92,12 +92,7 @@ pub fn nix_base32_decode(s: &str) -> Result<Vec<u8>, Base32Error> {
 }
 
 fn digit_value(ch: char) -> Option<u8> {
-    if !ch.is_ascii() {
-        return None;
-    }
-    let b = ch as u8;
-    ALPHABET
-        .iter()
-        .position(|&a| a == b)
-        .map(|i| u8::try_from(i).expect("alphabet index fits in u8"))
+    let b = u8::try_from(ch).ok()?;
+    let i = ALPHABET.iter().position(|&a| a == b)?;
+    Some(u8::try_from(i).expect("alphabet index fits in u8"))
 }
