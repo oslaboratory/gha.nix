@@ -433,11 +433,12 @@ fn ensure_parent_dir(state_file: &Path) -> anyhow::Result<()> {
     }
 }
 
-/// Register the daemon as a substituter for the runner user: nix reads
-/// `$HOME/.config/nix/nix.conf` for the invoking user, and the runner
-/// user is a trusted-user under both installers, so `?trusted=1` sticks
-/// without a daemon restart.
-fn register_substituter(port: u16) -> anyhow::Result<()> {
+/// Append `lines` to the runner user's `$HOME/.config/nix/nix.conf`.
+///
+/// Settings written here are forwarded to the daemon per connection and
+/// honored because the runner user is a trusted-user under both installers,
+/// so they take effect WITHOUT restarting the already-running nix-daemon.
+fn append_user_nix_conf(lines: &str) -> anyhow::Result<()> {
     let home = std::env::var_os("HOME").context("HOME is not set")?;
     let conf_dir = PathBuf::from(home).join(".config").join("nix");
     std::fs::create_dir_all(&conf_dir)
@@ -448,17 +449,29 @@ fn register_substituter(port: u16) -> anyhow::Result<()> {
         .append(true)
         .open(&conf)
         .with_context(|| format!("opening {}", conf.display()))?;
-    writeln!(
-        file,
-        "extra-substituters = http://127.0.0.1:{port}/?trusted=1&priority=10\nfallback = true"
-    )
-    .with_context(|| format!("writing {}", conf.display()))?;
+    writeln!(file, "{lines}").with_context(|| format!("writing {}", conf.display()))?;
     Ok(())
 }
 
-/// Install the stock-nix JIT path: a 2-line root-owned hook script and a
-/// `post-build-hook` line in the system nix config
-/// (`nix.custom.conf` on Determinate distributions, `nix.conf` otherwise).
+/// Register the daemon as a substituter for the runner user.
+fn register_substituter(port: u16) -> anyhow::Result<()> {
+    append_user_nix_conf(&format!(
+        "extra-substituters = http://127.0.0.1:{port}/?trusted=1&priority=10\nfallback = true"
+    ))
+}
+
+/// Install the stock-nix JIT path: a root-owned hook script the daemon can
+/// execute, plus the `post-build-hook` setting.
+///
+/// The setting goes in the RUNNER USER's config, not the system one: the
+/// nix-daemon parses `/etc/nix/nix.conf` once at startup and is already
+/// running by the time this action executes, so a system-scope write is
+/// silently ignored and no build ever triggers the hook (observed as a
+/// drain report of all zeros). Client-side settings from a trusted user are
+/// forwarded per connection, which takes effect immediately.
+///
+/// The script itself must stay root-readable under /etc/nix because the
+/// daemon runs it as root from a different mount namespace than $HOME.
 fn install_post_build_hook(binary: &Path, state_file: &Path) -> anyhow::Result<()> {
     let script = format!(
         "#!/bin/sh\nexec {} hook --state-file {}\n",
@@ -467,16 +480,7 @@ fn install_post_build_hook(binary: &Path, state_file: &Path) -> anyhow::Result<(
     );
     sudo_write(HOOK_SCRIPT, &script, false)?;
     sudo(&["chmod", "0755", HOOK_SCRIPT])?;
-    let system_conf = if Path::new("/etc/nix/nix.custom.conf").exists() {
-        "/etc/nix/nix.custom.conf"
-    } else {
-        "/etc/nix/nix.conf"
-    };
-    sudo_write(
-        system_conf,
-        &format!("post-build-hook = {HOOK_SCRIPT}\n"),
-        true,
-    )
+    append_user_nix_conf(&format!("post-build-hook = {HOOK_SCRIPT}"))
 }
 
 /// Drain the daemon and print the report JSON to the job log.

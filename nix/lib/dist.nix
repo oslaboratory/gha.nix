@@ -31,6 +31,22 @@
         }
         .${system};
 
+      # regctl and oras each keep credentials in their own store, but the
+      # provenance attestation that follows a push resolves its subject
+      # through the docker config. Both apps write it from the credential
+      # they already hold, so the attestation never needs a second copy of
+      # the token and macOS (no docker CLI, no pre-existing config) behaves
+      # exactly like Linux. `tr -d` because GNU base64 wraps at 76 columns.
+      writeDockerAuth = ''
+        write_docker_auth() {
+          local registry=$1 auth
+          auth=$(printf '%s:%s' "$GITHUB_ACTOR" "$GITHUB_TOKEN" | base64 | tr -d '\n')
+          mkdir -p "$HOME/.docker"
+          jq -n --arg r "$registry" --arg a "$auth" \
+            '{auths: {($r): {auth: $a}}}' >"$HOME/.docker/config.json"
+        }
+      '';
+
       # Per-platform manifest assembly + push. Each platform manifest is a
       # runnable image (docker run -> gha-cache entrypoint) whose last layer
       # additionally carries the xz'd `nix-store --export` of the full shipped
@@ -65,6 +81,7 @@
           pkgs.regctl
         ];
         text = ''
+          ${writeDockerAuth}
           usage() {
             echo "usage: publish-oci <image-repo> <tag> <platform>" >&2
             echo "  e.g. publish-oci ghcr.io/oslaboratory/gha.nix/cache ${system} ${ociPlatform}" >&2
@@ -174,6 +191,12 @@
           : "''${GITHUB_ACTOR:?publish-oci: GITHUB_ACTOR is required to push}"
           : "''${GITHUB_TOKEN:?publish-oci: GITHUB_TOKEN is required to push}"
           regctl registry login "''${repo%%/*}" -u "$GITHUB_ACTOR" --pass-stdin <<<"$GITHUB_TOKEN" >&2
+          # regctl keeps credentials in its own store (~/.regctl), but the
+          # provenance attestation step that follows resolves the pushed
+          # subject through the DOCKER config. Write it from the same
+          # credential so the attestation never has to be handed a second
+          # copy of the token.
+          write_docker_auth "''${repo%%/*}"
           regctl image copy ocidir://build:final "$repo:$tag" >/dev/null
           # Read the digest back from the registry: proof the push landed, and
           # the exact subject the workflow attests.
@@ -193,6 +216,7 @@
           pkgs.jq
         ];
         text = ''
+          ${writeDockerAuth}
           if [ "$#" -lt 3 ]; then
             echo "usage: publish-oci-index <image-repo> <tag> <digest>..." >&2
             exit 64
@@ -203,6 +227,7 @@
           : "''${GITHUB_ACTOR:?publish-oci-index: GITHUB_ACTOR is required to push}"
           : "''${GITHUB_TOKEN:?publish-oci-index: GITHUB_TOKEN is required to push}"
           oras login "''${repo%%/*}" -u "$GITHUB_ACTOR" --password-stdin <<<"$GITHUB_TOKEN" >&2
+          write_docker_auth "''${repo%%/*}"
           # The created annotation is pinned so the index bytes (and digest)
           # are a pure function of the platform manifest digests.
           oras manifest index create "$repo:$tag" "$@" \

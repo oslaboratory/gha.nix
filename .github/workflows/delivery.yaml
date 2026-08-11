@@ -389,7 +389,10 @@ jobs:
       - name: Attest platform manifest provenance
         uses: actions/attest-build-provenance@v4
         with:
-          subject-name: oslaboratory/gha.nix/cache
+          # Fully qualified: the attest action parses the first path segment
+          # as the registry, so a bare `oslaboratory/...` sends it looking for
+          # credentials for a registry named `oslaboratory`.
+          subject-name: ghcr.io/oslaboratory/gha.nix/cache
           subject-digest: ${{ steps.push.outputs.digest }}
           push-to-registry: true
 
@@ -422,6 +425,6 @@ jobs:
       - name: Attest index provenance
         uses: actions/attest-build-provenance@v4
         with:
-          subject-name: oslaboratory/gha.nix/cache
+          subject-name: ghcr.io/oslaboratory/gha.nix/cache
           subject-digest: ${{ steps.index.outputs.digest }}
           push-to-registry: true
