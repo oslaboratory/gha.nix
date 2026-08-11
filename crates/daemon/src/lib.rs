@@ -11,6 +11,7 @@ pub mod config;
 pub mod control;
 pub mod counters;
 pub mod events;
+pub mod metrics;
 pub mod pipeline;
 pub mod selftest;
 pub mod server;
@@ -78,6 +79,9 @@ pub struct Daemon {
     pub upstream: upstream::UpstreamCutoff,
     /// Outcome counters.
     pub counters: Counters,
+    /// Runtime metrics served by `GET /api/metrics`. `Arc`: NAR stream
+    /// forwarding tasks outlive the request-scoped daemon borrow.
+    pub metrics: Arc<metrics::Metrics>,
     /// Producer side of the pipeline queue.
     pub queue: mpsc::Sender<Job>,
     /// Bearer token for `/api/*` (published via the state file).
@@ -123,6 +127,7 @@ impl Daemon {
             client,
             upstream,
             counters: Counters::default(),
+            metrics: Arc::new(metrics::Metrics::default()),
             queue,
             token: state::generate_token(),
             local_narinfos: RwLock::new(HashMap::new()),
@@ -149,7 +154,12 @@ impl Daemon {
         for _ in 0..n {
             self.counters.enqueued();
         }
-        if self.queue.send(Job::Paths(paths)).await.is_err() {
+        if self
+            .queue
+            .send(Job::Paths(paths, Instant::now()))
+            .await
+            .is_err()
+        {
             tracing::warn!(count = n, "upload queue closed; dropping enqueue");
             for _ in 0..n {
                 self.counters.settle(Outcome::Failed);
@@ -188,16 +198,24 @@ impl Daemon {
         {
             return Ok(Some(Arc::clone(entry)));
         }
-        if let Some(entry) = self.client.lookup(hash).await? {
-            let entry = Arc::new(entry);
-            self.found
-                .write()
-                .await
-                .insert(hash.to_owned(), Arc::clone(&entry));
-            Ok(Some(entry))
-        } else {
-            self.found.write().await.remove(hash);
-            Ok(None)
+        self.metrics.twirp_lookup();
+        match self.client.lookup(hash).await {
+            Ok(Some(entry)) => {
+                let entry = Arc::new(entry);
+                self.found
+                    .write()
+                    .await
+                    .insert(hash.to_owned(), Arc::clone(&entry));
+                Ok(Some(entry))
+            }
+            Ok(None) => {
+                self.found.write().await.remove(hash);
+                Ok(None)
+            }
+            Err(e) => {
+                self.metrics.twirp_failure(&e);
+                Err(e)
+            }
         }
     }
 }
@@ -236,7 +254,8 @@ pub fn load_signer(path: &Path) -> io::Result<Signer> {
 /// Startup failures only (credentials, bind, state file, signing key);
 /// per-path and per-request failures never propagate here.
 pub fn run(config: DaemonConfig) -> anyhow::Result<()> {
-    init_tracing();
+    let log_level = config.log_level;
+    init_tracing(log_level);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -244,16 +263,42 @@ pub fn run(config: DaemonConfig) -> anyhow::Result<()> {
     runtime.block_on(async_main(config))
 }
 
-fn init_tracing() {
+/// Install the global tracing subscriber.
+///
+/// Filter precedence, highest first (also documented at the `--log-level`
+/// flag):
+///
+/// 1. an explicit `--log-level` flag (`GHA_CACHE_LOG_LEVEL`), forwarded
+///    here as `level`;
+/// 2. `RUST_LOG`, full `EnvFilter` syntax;
+/// 3. `RUNNER_DEBUG=1` (GitHub Actions debug mode) -> `debug`;
+/// 4. `info`.
+fn init_tracing(level: Option<config::LogLevel>) {
     use tracing_subscriber::EnvFilter;
-    let filter =
-        EnvFilter::try_from_env("GHA_CACHE_LOG").unwrap_or_else(|_| EnvFilter::new("info"));
+    let filter = level.map_or_else(
+        || {
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+                if runner_debug() {
+                    EnvFilter::new("debug")
+                } else {
+                    EnvFilter::new("info")
+                }
+            })
+        },
+        |level| EnvFilter::new(level.as_str()),
+    );
     // try_init: embedding contexts (tests) may already own a subscriber.
     let _ = tracing_subscriber::fmt()
         .with_env_filter(filter)
         .compact()
         .with_writer(std::io::stderr)
         .try_init();
+}
+
+/// GitHub Actions debug mode: the runner sets `RUNNER_DEBUG=1` when re-run
+/// with debug logging or when `ACTIONS_RUNNER_DEBUG` is a repo secret.
+fn runner_debug() -> bool {
+    std::env::var("RUNNER_DEBUG").is_ok_and(|v| v.trim() == "1")
 }
 
 async fn async_main(config: DaemonConfig) -> anyhow::Result<()> {

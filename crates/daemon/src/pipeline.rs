@@ -30,8 +30,9 @@ const PATH_INFO_BATCH: usize = 32;
 /// One unit of queued work.
 #[derive(Debug)]
 pub enum Job {
-    /// Locally built store paths to encode and upload.
-    Paths(Vec<StorePath>),
+    /// Locally built store paths to encode and upload, stamped with their
+    /// enqueue time (feeds the queue-wait and durability histograms).
+    Paths(Vec<StorePath>, std::time::Instant),
     /// A client-supplied entry already spooled and verified (`nix copy`
     /// PUT route); skips encoding entirely. Boxed: this variant is an
     /// order of magnitude larger than [`Job::Paths`].
@@ -49,6 +50,9 @@ pub struct PreparedUpload {
     pub file: PathBuf,
     /// Length of `file` in bytes.
     pub zstd_len: u64,
+    /// When the entry entered the queue (queue-wait and durability
+    /// metrics).
+    pub enqueued_at: std::time::Instant,
 }
 
 /// Pipeline consumer: run until the queue closes.
@@ -58,7 +62,7 @@ pub async fn run(daemon: Arc<crate::Daemon>, mut rx: mpsc::Receiver<Job>) {
     // builds) settles silently the second time.
     let mut seen: HashSet<String> = HashSet::new();
     while let Some(job) = rx.recv().await {
-        let mut paths: Vec<StorePath> = Vec::new();
+        let mut paths: Vec<(StorePath, std::time::Instant)> = Vec::new();
         let mut prepared: Vec<PreparedUpload> = Vec::new();
         absorb(&daemon, job, &mut seen, &mut paths, &mut prepared);
         while paths.len() < PATH_INFO_BATCH
@@ -81,14 +85,14 @@ fn absorb(
     daemon: &crate::Daemon,
     job: Job,
     seen: &mut HashSet<String>,
-    paths: &mut Vec<StorePath>,
+    paths: &mut Vec<(StorePath, std::time::Instant)>,
     prepared: &mut Vec<PreparedUpload>,
 ) {
     match job {
-        Job::Paths(list) => {
+        Job::Paths(list, enqueued_at) => {
             for path in list {
                 if seen.insert(path.hash_part().to_owned()) {
-                    paths.push(path);
+                    paths.push((path, enqueued_at));
                 } else {
                     tracing::debug!(path = path.as_str(), "duplicate enqueue; skipping");
                     daemon.counters.settle(Outcome::Duplicate);
@@ -107,9 +111,13 @@ fn absorb(
     }
 }
 
-async fn handle_batch(daemon: Arc<crate::Daemon>, sem: Arc<Semaphore>, paths: Vec<StorePath>) {
+async fn handle_batch(
+    daemon: Arc<crate::Daemon>,
+    sem: Arc<Semaphore>,
+    paths: Vec<(StorePath, std::time::Instant)>,
+) {
     let mut remaining = Vec::with_capacity(paths.len());
-    for path in paths {
+    for (path, enqueued_at) in paths {
         if daemon.upstream.has(path.hash_part()).await {
             tracing::debug!(
                 path = path.as_str(),
@@ -117,18 +125,19 @@ async fn handle_batch(daemon: Arc<crate::Daemon>, sem: Arc<Semaphore>, paths: Ve
             );
             daemon.counters.settle(Outcome::AlreadyPresent);
         } else {
-            remaining.push(path);
+            remaining.push((path, enqueued_at));
         }
     }
     if remaining.is_empty() {
         return;
     }
-    let info = query_path_info_resilient(&remaining).await;
-    for path in remaining {
+    let batch: Vec<StorePath> = remaining.iter().map(|(p, _)| p.clone()).collect();
+    let info = query_path_info_resilient(&batch).await;
+    for (path, enqueued_at) in remaining {
         if let Some(pi) = info.get(path.as_str()) {
             let daemon = Arc::clone(&daemon);
             let sem = Arc::clone(&sem);
-            tokio::spawn(upload_path(daemon, sem, path, pi.clone()));
+            tokio::spawn(upload_path(daemon, sem, path, enqueued_at, pi.clone()));
         } else {
             tracing::warn!(
                 path = path.as_str(),
@@ -143,12 +152,14 @@ async fn upload_path(
     daemon: Arc<crate::Daemon>,
     sem: Arc<Semaphore>,
     path: StorePath,
+    enqueued_at: std::time::Instant,
     info: PathInfo,
 ) {
     let _permit = sem
         .acquire_owned()
         .await
         .expect("upload semaphore never closed");
+    daemon.metrics.queue_waited(enqueued_at.elapsed());
     let spool_file = daemon
         .spool_dir
         .join(format!("pl-{}.nar.zst", path.hash_part()));
@@ -209,6 +220,7 @@ async fn upload_path(
         &narinfo,
         &spool_file,
         encoded.zstd_len,
+        enqueued_at,
     )
     .await;
 }
@@ -218,7 +230,16 @@ async fn upload_prepared(daemon: Arc<crate::Daemon>, sem: Arc<Semaphore>, p: Pre
         .acquire_owned()
         .await
         .expect("upload semaphore never closed");
-    finish_upload(&daemon, &p.hash_part, &p.narinfo, &p.file, p.zstd_len).await;
+    daemon.metrics.queue_waited(p.enqueued_at.elapsed());
+    finish_upload(
+        &daemon,
+        &p.hash_part,
+        &p.narinfo,
+        &p.file,
+        p.zstd_len,
+        p.enqueued_at,
+    )
+    .await;
 }
 
 async fn finish_upload(
@@ -227,7 +248,9 @@ async fn finish_upload(
     narinfo: &NarInfo,
     file: &Path,
     zstd_len: u64,
+    enqueued_at: std::time::Instant,
 ) {
+    daemon.metrics.twirp_upload();
     let reader = spooled_reader(daemon.data_path.clone(), file.to_path_buf());
     match daemon
         .client
@@ -236,7 +259,12 @@ async fn finish_upload(
     {
         Ok(outcome) => {
             let settled = match outcome {
-                UploadOutcome::Uploaded => Outcome::Uploaded,
+                UploadOutcome::Uploaded => {
+                    daemon
+                        .metrics
+                        .uploaded(narinfo.nar_size, zstd_len, enqueued_at.elapsed());
+                    Outcome::Uploaded
+                }
                 UploadOutcome::AlreadyExists => Outcome::AlreadyPresent,
                 UploadOutcome::WriteDenied => {
                     if !daemon.write_denied_warned.swap(true, Ordering::Relaxed) {
@@ -255,6 +283,7 @@ async fn finish_upload(
                 .insert(hash_part.to_owned(), narinfo.to_string());
         }
         Err(e) => {
+            daemon.metrics.twirp_failure(&e);
             tracing::warn!(hash = %hash_part, error = %e, "upload failed");
             daemon.counters.settle(Outcome::Failed);
         }

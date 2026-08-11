@@ -2,7 +2,7 @@
 //!
 //! This is an application binary, so it lives in `std` and leans on `anyhow`
 //! for ergonomic, contextual errors. All real logic sits in the
-//! `gha-cache-cli` library crate so tests and fuzz targets can drive it.
+//! `gha-cache-cli` library crate so tests can drive it.
 
 use gha_cache_cli::{Cli, Parser};
 

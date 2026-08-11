@@ -1,15 +1,16 @@
 //! `gha-cache` command-line interface: the clap command tree and the
-//! entry point the binary (and the fuzz targets) drive.
+//! entry point the binary drives.
 
 pub mod action;
+pub mod github;
 pub mod hook;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
-// Re-exported so consumers (the binary, fuzz targets) can bring the trait
-// methods (`parse`, `try_parse_from`) into scope without a direct clap dep.
+// Re-exported so the binary can call `Cli::parse` without a direct clap
+// dependency.
 pub use clap::Parser;
 use clap::{ArgAction, Args, Subcommand};
 
@@ -74,21 +75,38 @@ pub struct DaemonArgs {
     #[arg(
         long,
         env = "GHA_CACHE_UPSTREAM",
-        default_value = "https://cache.nixos.org"
+        default_value = gha_cache_daemon::config::DEFAULT_UPSTREAM
     )]
     pub upstream: String,
     /// zstd compression level for NAR payloads.
-    #[arg(long, env = "GHA_CACHE_ZSTD_LEVEL", default_value_t = 3)]
+    #[arg(
+        long,
+        env = "GHA_CACHE_ZSTD_LEVEL",
+        default_value_t = gha_cache_daemon::config::DEFAULT_ZSTD_LEVEL
+    )]
     pub zstd_level: i32,
     /// Max concurrent uploads.
-    #[arg(long, env = "GHA_CACHE_UPLOAD_JOBS", default_value_t = 8)]
+    #[arg(
+        long,
+        env = "GHA_CACHE_UPLOAD_JOBS",
+        default_value_t = gha_cache_daemon::config::DEFAULT_UPLOAD_JOBS
+    )]
     pub upload_jobs: usize,
     /// Narinfo signing key file (nix-store --generate-binary-cache-key).
     #[arg(long, env = "GHA_CACHE_SIGN_KEY")]
     pub sign_key: Option<PathBuf>,
     /// Priority advertised in /nix-cache-info.
-    #[arg(long, env = "GHA_CACHE_PRIORITY", default_value_t = 10)]
+    #[arg(
+        long,
+        env = "GHA_CACHE_PRIORITY",
+        default_value_t = gha_cache_daemon::config::DEFAULT_PRIORITY
+    )]
     pub priority: u32,
+    /// Log verbosity. Precedence: this flag (`GHA_CACHE_LOG_LEVEL`) >
+    /// `RUST_LOG` > `RUNNER_DEBUG=1` (debug) > info; the daemon's tracing
+    /// init applies the fallbacks when the flag is absent.
+    #[arg(long, env = "GHA_CACHE_LOG_LEVEL")]
+    pub log_level: Option<gha_cache_daemon::config::LogLevel>,
 }
 
 /// The one flag `hook` and `status` share.
@@ -146,6 +164,7 @@ impl From<DaemonArgs> for DaemonConfig {
             upload_jobs: args.upload_jobs,
             sign_key: args.sign_key,
             priority: args.priority,
+            log_level: args.log_level,
             // GHA_CACHE_URING is a pure env override (no flag): it gates a
             // machine-level capability probe, not per-invocation behavior.
             uring_override: uring_override_from_env(
@@ -186,7 +205,15 @@ pub fn run(cli: Cli) -> anyhow::Result<()> {
             println!("{status}");
             Ok(())
         }
-        Command::ActionStart(args) => action::start(&args),
-        Command::ActionStop(args) => action::stop(&args),
+        Command::ActionStart(args) => {
+            // Workflow-command tracing lives in the CLI (a step process);
+            // the detached daemon logs to a file and never emits commands.
+            github::init_tracing();
+            action::start(&args)
+        }
+        Command::ActionStop(args) => {
+            github::init_tracing();
+            action::stop(&args)
+        }
     }
 }

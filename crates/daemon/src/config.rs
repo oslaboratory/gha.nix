@@ -3,6 +3,16 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 
+/// Default upstream cache for the cutoff check; shared with the CLI flag
+/// default (`crates/cli`).
+pub const DEFAULT_UPSTREAM: &str = "https://cache.nixos.org";
+/// Default zstd compression level for NAR payloads; shared with the CLI.
+pub const DEFAULT_ZSTD_LEVEL: i32 = 3;
+/// Default bound on concurrently in-flight uploads; shared with the CLI.
+pub const DEFAULT_UPLOAD_JOBS: usize = 8;
+/// Default `Priority` advertised in `/nix-cache-info`; shared with the CLI.
+pub const DEFAULT_PRIORITY: u32 = 10;
+
 /// Runtime configuration of the cache daemon; every field maps 1:1 to a CLI
 /// flag (`crates/cli`) with a `GHA_CACHE_*` environment override.
 #[derive(Clone, Debug)]
@@ -33,6 +43,10 @@ pub struct DaemonConfig {
     /// blocking fallback, `Some(true)` demands a probe attempt, `None`
     /// probes by default.
     pub uring_override: Option<bool>,
+    /// Explicit log verbosity from `--log-level` / `GHA_CACHE_LOG_LEVEL`.
+    /// `None` falls back to `RUST_LOG`, then `RUNNER_DEBUG=1` -> `debug`,
+    /// then `info` (full precedence at `crate::init_tracing`).
+    pub log_level: Option<LogLevel>,
 }
 
 impl Default for DaemonConfig {
@@ -41,12 +55,13 @@ impl Default for DaemonConfig {
             listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
             state_file: PathBuf::from(crate::state::DEFAULT_PATH),
             spool_dir: None,
-            upstream: "https://cache.nixos.org".to_owned(),
-            zstd_level: 3,
-            upload_jobs: 8,
+            upstream: DEFAULT_UPSTREAM.to_owned(),
+            zstd_level: DEFAULT_ZSTD_LEVEL,
+            upload_jobs: DEFAULT_UPLOAD_JOBS,
             sign_key: None,
-            priority: 10,
+            priority: DEFAULT_PRIORITY,
             uring_override: None,
+            log_level: None,
         }
     }
 }
@@ -74,6 +89,67 @@ pub fn uring_override_from_env(value: Option<&str>) -> Option<bool> {
     }
 }
 
+/// Log verbosity accepted by the `--log-level` flag.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LogLevel {
+    Error,
+    Warn,
+    Info,
+    Debug,
+    Trace,
+}
+
+impl LogLevel {
+    /// The `tracing_subscriber::EnvFilter` directive for this level.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Error => "error",
+            Self::Warn => "warn",
+            Self::Info => "info",
+            Self::Debug => "debug",
+            Self::Trace => "trace",
+        }
+    }
+}
+
+impl std::fmt::Display for LogLevel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// A `--log-level` value outside `error|warn|info|debug|trace`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParseLogLevelError(String);
+
+impl std::fmt::Display for ParseLogLevelError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "invalid log level '{}' (expected error|warn|info|debug|trace)",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for ParseLogLevelError {}
+
+impl std::str::FromStr for LogLevel {
+    type Err = ParseLogLevelError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "error" => Ok(Self::Error),
+            "warn" => Ok(Self::Warn),
+            "info" => Ok(Self::Info),
+            "debug" => Ok(Self::Debug),
+            "trace" => Ok(Self::Trace),
+            other => Err(ParseLogLevelError(other.to_owned())),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -97,5 +173,13 @@ mod tests {
         assert_eq!(config.zstd_level, 3);
         assert_eq!(config.upload_jobs, 8);
         assert_eq!(config.priority, 10);
+    }
+
+    #[test]
+    fn log_level_parses_case_insensitively_and_rejects_junk() {
+        assert_eq!("DEBUG".parse::<LogLevel>(), Ok(LogLevel::Debug));
+        assert_eq!(" info ".parse::<LogLevel>(), Ok(LogLevel::Info));
+        assert_eq!(LogLevel::Warn.as_str(), "warn");
+        assert!("verbose".parse::<LogLevel>().is_err());
     }
 }

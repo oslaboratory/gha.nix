@@ -20,7 +20,9 @@ use std::time::{Duration, Instant, SystemTime};
 use anyhow::Context as _;
 use gha_cache_daemon::control::{Control, DrainReport};
 use gha_cache_daemon::state::{self, StateFile};
+use serde::Deserialize;
 
+use crate::github::{self, env_value};
 use crate::{ActionStartArgs, ActionStopArgs};
 
 /// Where the stock-nix post-build hook script is installed (root-owned).
@@ -41,16 +43,14 @@ const DEFAULT_BUDGET_MS: u64 = 10_000;
 /// Daemon-side deadline passed to `/api/drain` by `action-stop`.
 const DRAIN_DEADLINE: Duration = Duration::from_mins(1);
 
+/// Per-request budget for the post-drain `/api/metrics` fetch.
+const METRICS_BUDGET: Duration = Duration::from_secs(5);
+
 /// Daemon log file name under `$RUNNER_TEMP`.
 const LOG_NAME: &str = "gha-cache.log";
 
 /// Log lines `action-stop` echoes into the job log.
 const LOG_TAIL: usize = 100;
-
-/// Action input / saved-state lookup: unset and empty are both absent.
-fn env_value(name: &str) -> Option<String> {
-    std::env::var(name).ok().filter(|v| !v.trim().is_empty())
-}
 
 /// `$RUNNER_TEMP`, falling back to the system temp dir outside a runner.
 fn runner_temp() -> PathBuf {
@@ -76,9 +76,11 @@ fn mark(name: &str) -> Option<u64> {
 }
 
 /// Assemble the bring-up phase table from the composite's `GHA_CACHE_T_*`
-/// marks plus this process's own spawn/ready/config measurements. A phase
-/// whose marks were never recorded (flake mode has no resolve/verify/
-/// download; standalone node-action runs have no composite marks at all)
+/// marks plus this process's own spawn/ready/config measurements. Mark
+/// names must match the writers: actions/nix-setup/prefetch.mjs and
+/// import.mjs. A phase whose marks were never recorded (flake mode has no
+/// resolve/verify/download; standalone node-action runs have no composite
+/// marks at all)
 /// reports `None`. Resolve/verify/download overlap the installer by
 /// design, so phase sums may exceed the wall total.
 fn bring_up_phases(
@@ -225,6 +227,7 @@ pub fn start(args: &ActionStartArgs) -> anyhow::Result<()> {
     let t_spawned = epoch_ms();
 
     let state = wait_ready(&state_file, START_BUDGET, &log_path)?;
+    tracing::debug!(port = state.port, pid = state.pid, "daemon ready");
     let t_ready = epoch_ms();
     append_workflow_file(
         "GITHUB_STATE",
@@ -293,9 +296,12 @@ fn report_bring_up(
     } else {
         format!("enforce={enforce}")
     };
-    println!(
-        "::notice title=gha.nix cache bring-up::{phase_line} total={} budget={budget_ms}ms mode={mode} ({enforcement})",
-        fmt_ms(total)
+    github::notice(
+        "gha.nix cache bring-up",
+        &format!(
+            "{phase_line} total={} budget={budget_ms}ms mode={mode} ({enforcement})",
+            fmt_ms(total)
+        ),
     );
 
     let names = phases.map(|(name, _)| name).join(" | ");
@@ -332,8 +338,9 @@ fn report_bring_up(
 /// The `action-stop` body.
 ///
 /// Order is deliberate: drain first (uploads must finish while the runtime
-/// token is alive), then always print the report and the log tail, then
-/// always signal the daemon. Strictness only decides the exit status.
+/// token is alive), then the metrics summary while the daemon still
+/// answers, then always print the log tail and signal the daemon.
+/// Strictness only decides the exit status.
 ///
 /// # Errors
 ///
@@ -344,12 +351,49 @@ pub fn stop(args: &ActionStopArgs) -> anyhow::Result<()> {
         .strict
         .or_else(|| env_value("INPUT_STRICT").map(|v| v.trim().eq_ignore_ascii_case("true")))
         .unwrap_or(true);
+    let annotations = github::Annotations::from_env();
+    let summary = env_value("INPUT_SUMMARY").is_none_or(|v| v.trim().eq_ignore_ascii_case("true"));
     let state_file = env_value("STATE_state_file")
         .map_or_else(|| PathBuf::from(state::DEFAULT_PATH), PathBuf::from);
 
+    tracing::debug!(strict, summary, "draining upload queue");
     let outcome = drain(&state_file);
-    print_log_tail(&runner_temp().join(LOG_NAME));
-    terminate_daemon(&state_file);
+    // Metrics are collected by the daemon but rendered HERE: workflow
+    // output is only interpreted on a step's stdout/summary, never on the
+    // detached daemon's log file.
+    if summary {
+        match fetch_metrics(&state_file) {
+            Ok(metrics) => {
+                if let Err(e) = write_metrics_summary(&metrics) {
+                    warn_gated(annotations, &format!("step summary write failed: {e:#}"));
+                }
+            }
+            // An older daemon has no /api/metrics; degradation is a debug
+            // line, never a drain failure.
+            Err(e) => github::debug(&format!(
+                "gha.nix cache: /api/metrics unavailable (older daemon?): {e:#}"
+            )),
+        }
+    }
+    print_log_tail(&runner_temp().join(LOG_NAME), annotations);
+    terminate_daemon(&state_file, annotations);
+
+    if let Ok(report) = &outcome {
+        if report.failed > 0 {
+            annotate_drain(
+                annotations,
+                strict,
+                &format!("{} upload(s) failed terminally", report.failed),
+            );
+        }
+        if report.hook_failures > 0 {
+            annotate_drain(
+                annotations,
+                strict,
+                &format!("{} post-build hook enqueue(s) failed", report.hook_failures),
+            );
+        }
+    }
 
     let problem = match outcome {
         Ok(report) if report.clean() => return Ok(()),
@@ -366,8 +410,29 @@ pub fn stop(args: &ActionStopArgs) -> anyhow::Result<()> {
     if strict {
         anyhow::bail!("gha.nix cache: {problem}");
     }
-    println!("::warning::gha.nix cache: {problem}");
+    warn_gated(annotations, &problem);
     Ok(())
+}
+
+/// `::warning::` honoring the annotations input; suppressed severities
+/// degrade to a plain log line, never to silence.
+fn warn_gated(mode: github::Annotations, msg: &str) {
+    if mode.warnings() {
+        github::warning(github::TITLE, msg);
+    } else {
+        println!("{}: {msg}", github::TITLE);
+    }
+}
+
+/// Drain-outcome annotation: `::error::` in strict mode (matching the
+/// strict exit failure), `::warning::` otherwise, both honoring the
+/// annotations input.
+fn annotate_drain(mode: github::Annotations, strict: bool, msg: &str) {
+    if strict && mode.errors() {
+        github::error(github::TITLE, msg);
+    } else {
+        warn_gated(mode, msg);
+    }
 }
 
 /// Wait for the state file, then for a 200 from `/healthz`, polling at
@@ -498,33 +563,232 @@ fn drain(state_file: &Path) -> anyhow::Result<DrainReport> {
     Ok(report)
 }
 
+/// Latency percentile triple as reported by the daemon (log2-bucket
+/// upper-bound approximations; the contract also carries `max`, which
+/// the summary does not render and serde therefore ignores).
+#[derive(Debug, Deserialize)]
+struct Percentiles {
+    p50: f64,
+    p90: f64,
+    p99: f64,
+}
+
+/// Frozen `/api/metrics` contract, deserialized locally so the CLI never
+/// depends on the daemon's internal metric types.
+#[derive(Debug, Deserialize)]
+struct Metrics {
+    uptime_ms: u64,
+    serve: ServeMetrics,
+    upload: UploadMetrics,
+    twirp: TwirpMetrics,
+    hook: HookMetrics,
+}
+
+#[derive(Debug, Deserialize)]
+struct ServeMetrics {
+    narinfo: NarinfoMetrics,
+    nar: NarMetrics,
+}
+
+#[derive(Debug, Deserialize)]
+struct NarinfoMetrics {
+    count: u64,
+    hits: u64,
+    misses: u64,
+    latency_ms: Percentiles,
+}
+
+#[derive(Debug, Deserialize)]
+struct NarMetrics {
+    count: u64,
+    bytes_out: u64,
+    latency_ms: Percentiles,
+}
+
+#[derive(Debug, Deserialize)]
+struct UploadMetrics {
+    uploaded: u64,
+    already_present: u64,
+    failed: u64,
+    bytes_raw: u64,
+    bytes_compressed: u64,
+    durable_ms: Percentiles,
+    queue_wait_ms: Percentiles,
+}
+
+#[derive(Debug, Deserialize)]
+struct TwirpMetrics {
+    calls: u64,
+    retries: u64,
+    rate_limited: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct HookMetrics {
+    invocations: u64,
+    failures: u64,
+    latency_ms: Percentiles,
+}
+
+/// Fetch and decode `/api/metrics` from the still-running daemon.
+///
+/// # Errors
+///
+/// Transport failures, a 404 from an older daemon, or a payload that no
+/// longer matches the frozen contract. Callers degrade to a debug line.
+fn fetch_metrics(state_file: &Path) -> anyhow::Result<Metrics> {
+    let state = state::read(state_file)
+        .with_context(|| format!("reading state file {}", state_file.display()))?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("building tokio runtime")?;
+    let control =
+        Control::new(state.port, state.token, METRICS_BUDGET).context("building HTTP client")?;
+    let value = runtime
+        .block_on(control.fetch_metrics())
+        .context("GET /api/metrics")?;
+    serde_json::from_value(value).context("decoding /api/metrics payload")
+}
+
+/// Lossy display conversion; summary numbers are rounded anyway.
+#[allow(clippy::cast_precision_loss)] // display-rounded to <= 2 decimals
+fn as_f64(n: u64) -> f64 {
+    n as f64
+}
+
+/// `1.5 MiB`-style human size.
+fn fmt_bytes(n: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut value = as_f64(n);
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{n} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+/// Bucket-upper-bound percentile: always a whole number of milliseconds.
+fn fmt_p(ms: f64) -> String {
+    format!("{ms:.0}ms")
+}
+
+/// `p50 / p90 / p99` cell.
+fn fmt_percentiles(p: &Percentiles) -> String {
+    format!("{} / {} / {}", fmt_p(p.p50), fmt_p(p.p90), fmt_p(p.p99))
+}
+
+/// Append the drain-time cache summary to `GITHUB_STEP_SUMMARY`.
+fn write_metrics_summary(m: &Metrics) -> anyhow::Result<()> {
+    let env = |name: &str| env_value(name).unwrap_or_else(|| "?".to_owned());
+    let ni = &m.serve.narinfo;
+    let hit_rate = if ni.count == 0 {
+        "n/a".to_owned()
+    } else {
+        format!("{:.1}%", 100.0 * as_f64(ni.hits) / as_f64(ni.count))
+    };
+    let up = &m.upload;
+    let ratio = if up.bytes_compressed == 0 {
+        "n/a".to_owned()
+    } else {
+        format!("{:.2}x", as_f64(up.bytes_raw) / as_f64(up.bytes_compressed))
+    };
+    append_workflow_file(
+        "GITHUB_STEP_SUMMARY",
+        &[
+            "### gha.nix cache".to_owned(),
+            String::new(),
+            format!(
+                "Run {} attempt {} | job `{}` | {} {} | daemon uptime {}s",
+                env("GITHUB_RUN_ID"),
+                env("GITHUB_RUN_ATTEMPT"),
+                env("GITHUB_JOB"),
+                env("RUNNER_OS"),
+                env("RUNNER_ARCH"),
+                m.uptime_ms / 1000
+            ),
+            String::new(),
+            "| substitution | count | outcome | p50 | p90 | p99 |".to_owned(),
+            "| --- | --- | --- | --- | --- | --- |".to_owned(),
+            format!(
+                "| narinfo | {} | {} hits / {} misses ({hit_rate} hit rate) | {} | {} | {} |",
+                ni.count,
+                ni.hits,
+                ni.misses,
+                fmt_p(ni.latency_ms.p50),
+                fmt_p(ni.latency_ms.p90),
+                fmt_p(ni.latency_ms.p99)
+            ),
+            format!(
+                "| nar | {} | {} served | {} | {} | {} |",
+                m.serve.nar.count,
+                fmt_bytes(m.serve.nar.bytes_out),
+                fmt_p(m.serve.nar.latency_ms.p50),
+                fmt_p(m.serve.nar.latency_ms.p90),
+                fmt_p(m.serve.nar.latency_ms.p99)
+            ),
+            String::new(),
+            "| uploaded | deduped | failed | raw -> zstd | durable p50/p90/p99 | queue wait p50/p90/p99 |"
+                .to_owned(),
+            "| --- | --- | --- | --- | --- | --- |".to_owned(),
+            format!(
+                "| {} | {} | {} | {} -> {} ({ratio}) | {} | {} |",
+                up.uploaded,
+                up.already_present,
+                up.failed,
+                fmt_bytes(up.bytes_raw),
+                fmt_bytes(up.bytes_compressed),
+                fmt_percentiles(&up.durable_ms),
+                fmt_percentiles(&up.queue_wait_ms)
+            ),
+            String::new(),
+            format!(
+                "twirp: {} calls, {} retries, {} rate-limited; hook: {} invocations, {} failures, p99 {}",
+                m.twirp.calls,
+                m.twirp.retries,
+                m.twirp.rate_limited,
+                m.hook.invocations,
+                m.hook.failures,
+                fmt_p(m.hook.latency_ms.p99)
+            ),
+            String::new(),
+            "Latency percentiles are approximate (log2-bucket upper bounds).".to_owned(),
+        ],
+    )
+}
+
 /// Echo the last [`LOG_TAIL`] daemon log lines under a collapsible group.
-fn print_log_tail(log_path: &Path) {
+fn print_log_tail(log_path: &Path, annotations: github::Annotations) {
     let Ok(content) = std::fs::read_to_string(log_path) else {
-        println!(
-            "::warning::gha.nix cache: no daemon log at {}",
-            log_path.display()
+        warn_gated(
+            annotations,
+            &format!("no daemon log at {}", log_path.display()),
         );
         return;
     };
     let lines: Vec<&str> = content.lines().collect();
     let tail = &lines[lines.len().saturating_sub(LOG_TAIL)..];
-    println!("::group::gha-cache daemon log (last {} lines)", tail.len());
+    github::group(&format!("gha-cache daemon log (last {} lines)", tail.len()));
     for line in tail {
         println!("{line}");
     }
-    println!("::endgroup::");
+    github::endgroup();
 }
 
 /// SIGTERM the daemon, preferring the pid GitHub carried over in
 /// `STATE_pid` and falling back to the state file. Best-effort: a daemon
 /// that already exited is not an error.
-fn terminate_daemon(state_file: &Path) {
+fn terminate_daemon(state_file: &Path, annotations: github::Annotations) {
     let pid = env_value("STATE_pid")
         .and_then(|v| v.parse::<u32>().ok())
         .or_else(|| state::read(state_file).ok().map(|s| s.pid));
     let Some(pid) = pid else {
-        println!("::warning::gha.nix cache: daemon pid unknown; nothing to terminate");
+        warn_gated(annotations, "daemon pid unknown; nothing to terminate");
         return;
     };
     let _ = Command::new("kill")

@@ -6,6 +6,11 @@ description: >-
   index.mjs is a hand-authored trampoline; all logic is in the Rust
   binary's action-start/action-stop commands.
 
+# The Rust binary parses INPUT_* itself and treats empty as absent
+# (crates/cli/src/github.rs env_value), so every non-empty default below
+# mirrors a compiled-in fallback and must match crates/cli/src/action.rs
+# (state-file: crates/daemon/src/state.rs DEFAULT_PATH). nix-setup forwards
+# these inputs verbatim -- possibly empty -- and relies on those fallbacks.
 inputs:
   daemon-path:
     description: >-
@@ -33,6 +38,26 @@ inputs:
   state-file:
     description: Daemon state file path (port, token, pid).
     default: "/etc/nix/gha-cache/state.json"
+  summary:
+    description: >-
+      Render the drain-time cache metrics table into GITHUB_STEP_SUMMARY
+      (substitutions, uploads, service health). Skipped silently when the
+      daemon predates /api/metrics.
+    default: "true"
+  annotations:
+    description: >-
+      Workflow annotation policy for cache problems and log events:
+      "warnings" (errors and warnings annotate), "errors" (only errors
+      annotate; warnings stay plain log lines), or "off" (plain lines
+      only).
+    default: "warnings"
+  log-level:
+    description: >-
+      Tracing filter for the action lifecycle commands (error, warn, info,
+      debug, trace, or any RUST_LOG directive). Empty means automatic:
+      RUST_LOG if set, debug when the run has debug logging enabled
+      (RUNNER_DEBUG=1), info otherwise.
+    default: ""
 
 runs:
   using: node24

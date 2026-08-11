@@ -133,13 +133,30 @@ async fn handle(daemon: Arc<crate::Daemon>, req: Request<Incoming>) -> Response<
         ),
         (&Method::GET, "/healthz") => text_response(StatusCode::OK, "ok".to_owned(), false),
         (&Method::GET, "/api/status") => api_status(&daemon),
-        (&Method::POST, "/api/enqueue") => api_enqueue(&daemon, req).await,
+        (&Method::GET, "/api/metrics") => api_metrics(&daemon, &req),
+        (&Method::POST, "/api/enqueue") => {
+            // The hook's target: invocation count + latency.
+            let started = Instant::now();
+            let response = api_enqueue(&daemon, req).await;
+            daemon.metrics.hook_served(started.elapsed());
+            response
+        }
         (&Method::POST, "/api/drain") => api_drain(&daemon, req).await,
         (&Method::GET | &Method::HEAD, p) => {
             if let Some(hash) = narinfo_hash(p) {
-                get_narinfo(&daemon, hash, head).await
+                let started = Instant::now();
+                let response = get_narinfo(&daemon, hash, head).await;
+                daemon
+                    .metrics
+                    .narinfo_served(response.status().as_u16(), started.elapsed());
+                response
             } else if let Some(name) = p.strip_prefix("/nar/") {
-                get_nar(&daemon, name, head).await
+                // Latency here is time to response headers; the body
+                // streams and its bytes are counted by the forwarder.
+                let started = Instant::now();
+                let response = get_nar(&daemon, name, head).await;
+                daemon.metrics.nar_served(started.elapsed());
+                response
             } else {
                 not_found()
             }
@@ -245,11 +262,13 @@ async fn get_nar(daemon: &crate::Daemon, name: &str, head: bool) -> Response<Res
         }
     };
     let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(8);
+    let metrics = Arc::clone(&daemon.metrics);
     tokio::spawn(async move {
         let mut stream = stream;
         loop {
             match stream.chunk().await {
                 Ok(Some(chunk)) => {
+                    metrics.nar_bytes(chunk.len() as u64);
                     if tx.send(Ok(chunk)).await.is_err() {
                         return;
                     }
@@ -349,6 +368,7 @@ async fn put_narinfo(
             narinfo: adjusted,
             zstd_len: spooled.zstd_len,
             file: spooled.file,
+            enqueued_at: Instant::now(),
         })
         .await;
     empty_response(StatusCode::CREATED)
@@ -560,6 +580,19 @@ fn api_status(daemon: &crate::Daemon) -> Response<ResponseBody> {
             "hook_failures": state::count_hook_failures(&daemon.config.state_file),
         }),
     )
+}
+
+/// `GET /api/metrics`: the frozen metrics contract, same bearer token as
+/// the rest of the control API.
+fn api_metrics(daemon: &crate::Daemon, req: &Request<Incoming>) -> Response<ResponseBody> {
+    if !authorized(daemon, req) {
+        return empty_response(StatusCode::UNAUTHORIZED);
+    }
+    let report = daemon.metrics.report(
+        &daemon.counters.snapshot(),
+        state::count_hook_failures(&daemon.config.state_file),
+    );
+    json_response(StatusCode::OK, &report)
 }
 
 /// Bearer-token check.

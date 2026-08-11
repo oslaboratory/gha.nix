@@ -155,6 +155,23 @@ impl Control {
         Self::parse(resp, 200).await
     }
 
+    /// `GET /api/metrics` -- the daemon's frozen metrics report as JSON
+    /// (contract owned by `gha_cache_daemon::metrics`; the CLI renders it
+    /// verbatim at drain time).
+    ///
+    /// # Errors
+    ///
+    /// [`ControlError`] on transport failure or a non-200 answer.
+    pub async fn fetch_metrics(&self) -> Result<serde_json::Value, ControlError> {
+        let resp = self
+            .http
+            .get(format!("{}/api/metrics", self.base))
+            .bearer_auth(&self.token)
+            .send()
+            .await?;
+        Self::parse(resp, 200).await
+    }
+
     /// `POST /api/drain` with a daemon-side deadline of `deadline`.
     ///
     /// The request timeout is `deadline` plus headroom so the client never

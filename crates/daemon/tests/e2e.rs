@@ -376,6 +376,12 @@ async fn assert_contract_surface(http: &reqwest::Client, base: &str) {
         .await
         .unwrap();
     assert_eq!(unauthorized.status().as_u16(), 401);
+    let metrics_unauthorized = http
+        .get(format!("{base}/api/metrics"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(metrics_unauthorized.status().as_u16(), 401);
 }
 
 /// Cold-instance read side against `cold_base`: narinfo shape, NAR bytes
@@ -436,6 +442,43 @@ async fn assert_cold_serve(http: &reqwest::Client, cold_base: &str, store_path: 
         .await
         .unwrap();
     assert_eq!(miss.status().as_u16(), 404);
+}
+
+/// Post-drain daemon metrics: the upload became durable, the warm narinfo
+/// GET counted as a hit, and twirp calls covered lookup + upload.
+async fn assert_run_metrics(http: &reqwest::Client, base: &str, token: &str) {
+    let metrics: serde_json::Value = serde_json::from_str(
+        &http
+            .get(format!("{base}/api/metrics"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        metrics["uptime_ms"].as_u64().is_some(),
+        "metrics: {metrics}"
+    );
+    for (pointer, floor) in [
+        ("/upload/uploaded", 1),
+        ("/upload/bytes_compressed", 1),
+        ("/serve/narinfo/hits", 1),
+        ("/twirp/calls", 2),
+    ] {
+        let got = metrics.pointer(pointer).and_then(serde_json::Value::as_u64);
+        assert!(
+            got.is_some_and(|v| v >= floor),
+            "{pointer} < {floor}: {metrics}"
+        );
+    }
+    assert!(
+        metrics["upload"]["durable_ms"]["max"].as_f64().unwrap() >= 1.0,
+        "metrics: {metrics}"
+    );
 }
 
 // --- the test ----------------------------------------------------------
@@ -521,6 +564,10 @@ async fn enqueue_drain_and_cold_serve_roundtrip() {
         .await
         .unwrap();
     assert_eq!(warm_narinfo.status().as_u16(), 200);
+
+    // Metrics reflect the run: the upload became durable and the warm
+    // narinfo GET above counted as a hit.
+    assert_run_metrics(&http, &base, &warm.daemon.token).await;
 
     // Cold daemon instance against the same mock: everything must come
     // from the cache service, not process state.
