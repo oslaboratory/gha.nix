@@ -18,6 +18,7 @@
 
         programs = {
           nixfmt.enable = true;
+          taplo.enable = true;
 
           rustfmt = {
             enable = true;

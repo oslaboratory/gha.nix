@@ -15,7 +15,6 @@
           treefmt.enable = true;
 
           editorconfig-checker.enable = true;
-          taplo.enable = true;
 
           typos.enable = true;
 

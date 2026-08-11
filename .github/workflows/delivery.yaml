@@ -29,8 +29,8 @@ defaults:
 jobs:
   # Inference stage: enumerate what to run straight from the flake, so new
   # crates/checks are picked up automatically with no hand-kept lists.
-  #   - checks:   every `checks.<system>.<name>`, run once on canonical
-  #               aarch64-linux (checks are platform-independent here).
+  #   - checks:   every non-redundant `checks.<system>.<name>`, run once on
+  #               aarch64-linux; pre-commit already executes treefmt.
   #   - packages: deliverable packages (expose a main program), built and
   #               shipped per system on each platform's Depot runner.
   prepare:
@@ -50,31 +50,41 @@ jobs:
           # commit's immutable artifact after publication completes.
           image: ghcr.io/oslaboratory/gha.nix/cache:latest
           flake: .#gha-cache-cli
-          # The binary that actually rejects settings here is nix-eval-jobs
-          # (its libstore knows a different set than the installed nix), and
-          # only once it initializes the store -- `--help` never warns, so
-          # probe with a trivial evaluation.
-          probe-with: nix develop --command nix-eval-jobs --expr {}
+          # Probe the locked nix-eval-jobs package without realizing the full
+          # project devshell. This checks config compatibility only; the prepare
+          # command below still runs after the cache daemon starts and therefore
+          # performs cache-aware derivation queries.
+          probe-with: nix run --inputs-from . nixpkgs#nix-eval-jobs -- --expr {}
       - id: prepare
         run: |
-          # Cache-aware checks matrix: derivation-only checks can be skipped when
-          # already present in the substituter, but coverage must always run its
-          # workflow lane because the external Code Quality upload is a per-run
-          # side effect and is not preserved by the Nix cache. Eval-error lines
-          # carry no `isCached`, so they stay in the matrix and surface failure.
-          # Runner arm-8: checks run against a warm cache (substitution-bound,
-          # not compile-bound); bump to arm-16 if coverage times regress.
-          checks_json=$(nix-eval-jobs --flake '.#checks.aarch64-linux' --check-cache-status \
-            | jq -sc '{
-                include: [
-                  .[]
-                  | select(.isCached != true or .attr == "coverage")
-                  | {
-                      runner: "depot-ubuntu-24.04-arm-8",
-                      attr: ("checks.aarch64-linux." + .attr),
-                    }
-                ]
-              }')
+          # Cache-aware checks matrix. nix-eval-jobs' embedded libnix reported
+          # false misses for this localhost substituter (run 31520207516 then
+          # substituted the same outputs), so use it only for one-pass evaluation
+          # and ask the installed Nix directly whether every output is in gha-cache.
+          # Coverage always runs because its Code Quality upload is a per-run side
+          # effect. Eval-error lines have no outputs and therefore stay in the matrix.
+          cache_url=$(nix config show --json \
+            | jq -er '[.substituters.value[] | select(startswith("http://127.0.0.1:"))][0]')
+          checks_json=$(
+            nix-eval-jobs --flake '.#checks.aarch64-linux' \
+              | while IFS= read -r check; do
+                  attr=$(jq -r '.attr' <<<"$check")
+                  [[ "$attr" == treefmt ]] && continue
+                  cached=false
+                  if [[ "$attr" != coverage ]]; then
+                    mapfile -t outputs < <(jq -r '.outputs[]? // empty' <<<"$check")
+                    if (( ${#outputs[@]} > 0 )) \
+                      && nix path-info --store "$cache_url" "${outputs[@]}" >/dev/null 2>&1; then
+                      cached=true
+                    fi
+                  fi
+                  if [[ "$cached" != true ]]; then
+                    jq -cn --arg attr "checks.aarch64-linux.$attr" \
+                      '{runner: "depot-ubuntu-24.04-arm-8", attr: $attr}'
+                  fi
+                done \
+              | jq -sc '{include: .}'
+          )
           if ! jq -e '[.include[].attr] | index("checks.aarch64-linux.coverage") != null' <<<"$checks_json" >/dev/null; then
             echo "::error::coverage check missing from matrix"
             exit 1
@@ -142,6 +152,7 @@ jobs:
       # Some checks (e.g. coverage) emit reports into their output; publish them
       # when present. Checks that produce nothing are silently skipped.
       - uses: actions/upload-artifact@v7
+        if: matrix.attr == 'checks.aarch64-linux.coverage' || matrix.attr == 'checks.aarch64-linux.docs'
         with:
           name: ${{ matrix.attr }}
           path: result-check/
@@ -265,17 +276,16 @@ jobs:
           # the action), so multi-binary packages are fully covered.
           subject-path: result-pkg/bin/*
 
-  # The full build/test/delivery matrix stays on Depot. This small native lane
-  # verifies GitHub's own runner environment and cache endpoint independently
-  # of Depot's transparent cache proxy, while also linting every action.
+  # This small native lane verifies GitHub's runner environment and cache
+  # endpoint independently of Depot's transparent cache proxy.
   github-runner:
     needs: prepare
     runs-on: ubuntu-24.04
     steps:
       - *checkout
       - *nix-setup
-      - name: Lint actions
-        run: prek run actionlint --all-files
+      # Actionlint already runs inside the pre-commit derivation; do not repeat it
+      # after paying for this runner solely to exercise the cache endpoint.
       - name: Probe cache daemon
         run: gha-cache status
 
