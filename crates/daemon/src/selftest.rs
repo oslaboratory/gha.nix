@@ -168,41 +168,38 @@ async fn handle(
             // Block upload path: unexpected for the selftest payload size.
             return Ok(empty_response(StatusCode::BAD_REQUEST));
         }
-        return Ok(match method.as_str() {
+        match method.as_str() {
             "PUT" => {
                 state
                     .blobs
                     .lock()
                     .expect("mock blobs lock")
                     .insert(name.to_owned(), body.to_vec());
-                empty_response(StatusCode::CREATED)
+                return Ok(empty_response(StatusCode::CREATED));
             }
-            "GET" => {
-                let blobs = state.blobs.lock().expect("mock blobs lock");
-                match blobs.get(name) {
-                    None => empty_response(StatusCode::NOT_FOUND),
-                    Some(data) => {
-                        let len = data.len() as u64;
-                        match range.as_deref().and_then(|r| parse_range(r, len)) {
-                            Some((start, end)) => {
-                                let slice = data[usize::try_from(start).expect("range fits")
-                                    ..usize::try_from(end).expect("range fits")]
-                                    .to_vec();
-                                Response::builder()
-                                    .status(StatusCode::PARTIAL_CONTENT)
-                                    .body(Full::new(Bytes::from(slice)))
-                                    .expect("static response")
-                            }
-                            None => Response::builder()
-                                .status(StatusCode::OK)
-                                .body(Full::new(Bytes::from(data.clone())))
-                                .expect("static response"),
-                        }
-                    }
-                }
-            }
-            _ => empty_response(StatusCode::METHOD_NOT_ALLOWED),
-        });
+            "GET" => {}
+            _ => return Ok(empty_response(StatusCode::METHOD_NOT_ALLOWED)),
+        }
+        let blobs = state.blobs.lock().expect("mock blobs lock");
+        let Some(data) = blobs.get(name) else {
+            return Ok(empty_response(StatusCode::NOT_FOUND));
+        };
+        let range = range
+            .as_deref()
+            .and_then(|r| parse_range(r, data.len() as u64));
+        let (status, bytes) = match range {
+            Some((start, end)) => (
+                StatusCode::PARTIAL_CONTENT,
+                data[usize::try_from(start).expect("range fits")
+                    ..usize::try_from(end).expect("range fits")]
+                    .to_vec(),
+            ),
+            None => (StatusCode::OK, data.clone()),
+        };
+        return Ok(Response::builder()
+            .status(status)
+            .body(Full::new(Bytes::from(bytes)))
+            .expect("static response"));
     }
     Ok(empty_response(StatusCode::NOT_FOUND))
 }
@@ -351,6 +348,16 @@ async fn start_daemon(
 
 // --- the exercise -------------------------------------------------------
 
+/// Ensure the response status is `want`, passing the response through.
+fn expect_status(
+    resp: reqwest::Response,
+    want: u16,
+    what: &str,
+) -> anyhow::Result<reqwest::Response> {
+    ensure!(resp.status().as_u16() == want, "{what}: {}", resp.status());
+    Ok(resp)
+}
+
 /// Contract surface basics: `/nix-cache-info`, `/healthz`, bearer auth.
 async fn check_contract_surface(http: &reqwest::Client, base: &str) -> anyhow::Result<()> {
     let info = http.get(format!("{base}/nix-cache-info")).send().await?;
@@ -359,16 +366,17 @@ async fn check_contract_surface(http: &reqwest::Client, base: &str) -> anyhow::R
         "unexpected /nix-cache-info payload"
     );
     let health = http.get(format!("{base}/healthz")).send().await?;
-    ensure!(health.status().as_u16() == 200, "daemon not healthy");
+    expect_status(health, 200, "daemon not healthy")?;
     let unauthorized = http
         .post(format!("{base}/api/enqueue"))
         .body(r#"{"out_paths":[]}"#)
         .send()
         .await?;
-    ensure!(
-        unauthorized.status().as_u16() == 401,
-        "control API accepted an unauthenticated request"
-    );
+    expect_status(
+        unauthorized,
+        401,
+        "control API accepted an unauthenticated request",
+    )?;
     Ok(())
 }
 
@@ -387,21 +395,13 @@ async fn upload_via_put(
         .body(raw_nar.to_vec())
         .send()
         .await?;
-    ensure!(
-        put_nar.status().as_u16() == 201,
-        "PUT nar: {}",
-        put_nar.status()
-    );
+    expect_status(put_nar, 201, "PUT nar")?;
     let put_narinfo = http
         .put(format!("{base}/{hash}.narinfo"))
         .body(narinfo.to_string())
         .send()
         .await?;
-    ensure!(
-        put_narinfo.status().as_u16() == 201,
-        "PUT narinfo: {}",
-        put_narinfo.status()
-    );
+    expect_status(put_narinfo, 201, "PUT narinfo")?;
 
     let report_text = http
         .post(format!("{base}/api/drain"))
@@ -464,11 +464,7 @@ async fn exercise(tempdir: &Path) -> anyhow::Result<(u64, u64)> {
         .get(format!("{cold_base}/{hash}.narinfo"))
         .send()
         .await?;
-    ensure!(
-        served.status().as_u16() == 200,
-        "cold narinfo: {}",
-        served.status()
-    );
+    let served = expect_status(served, 200, "cold narinfo")?;
     let served_info = NarInfo::parse(&served.text().await?).context("parse served narinfo")?;
     ensure!(
         served_info.compression == "zstd" && served_info.nar_size == nar_size,
@@ -478,17 +474,13 @@ async fn exercise(tempdir: &Path) -> anyhow::Result<(u64, u64)> {
         .head(format!("{cold_base}/{hash}.narinfo"))
         .send()
         .await?;
-    ensure!(head.status().as_u16() == 200, "HEAD/GET narinfo disagree");
+    expect_status(head, 200, "HEAD/GET narinfo disagree")?;
 
     let nar_resp = http
         .get(format!("{cold_base}/nar/{hash}.nar.zst"))
         .send()
         .await?;
-    ensure!(
-        nar_resp.status().as_u16() == 200,
-        "cold nar: {}",
-        nar_resp.status()
-    );
+    let nar_resp = expect_status(nar_resp, 200, "cold nar")?;
     let nar_zstd = nar_resp.bytes().await?;
     let packed_size = nar_zstd.len() as u64;
     let round_tripped = zstd::decode_all(nar_zstd.as_ref()).context("zstd decode served NAR")?;
@@ -513,7 +505,7 @@ async fn exercise(tempdir: &Path) -> anyhow::Result<(u64, u64)> {
         .get(format!("{cold_base}/{}.narinfo", "z".repeat(32)))
         .send()
         .await?;
-    ensure!(miss.status().as_u16() == 404, "miss was not a 404");
+    expect_status(miss, 404, "miss was not a 404")?;
 
     Ok((nar_size, packed_size))
 }

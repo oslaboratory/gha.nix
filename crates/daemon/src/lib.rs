@@ -209,32 +209,20 @@ impl Daemon {
 ///
 /// `InvalidData` on any shape violation; I/O errors reading the file.
 pub fn load_signer(path: &Path) -> io::Result<Signer> {
+    let invalid = |msg: String| io::Error::new(io::ErrorKind::InvalidData, msg);
     let raw = std::fs::read_to_string(path)?;
-    let raw = raw.trim();
-    let (name, b64) = raw.split_once(':').ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            "signing key must be 'name:base64'",
-        )
-    })?;
-    let bytes = data_encoding::BASE64.decode(b64.as_bytes()).map_err(|e| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("signing key base64: {e}"),
-        )
-    })?;
+    let (name, b64) = raw
+        .trim()
+        .split_once(':')
+        .ok_or_else(|| invalid("signing key must be 'name:base64'".to_owned()))?;
+    let bytes = data_encoding::BASE64
+        .decode(b64.as_bytes())
+        .map_err(|e| invalid(format!("signing key base64: {e}")))?;
     let keypair: [u8; 64] = bytes.try_into().map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            "signing key must decode to 64 bytes (libsodium secret key)",
-        )
+        invalid("signing key must decode to 64 bytes (libsodium secret key)".to_owned())
     })?;
-    let key = SigningKey::from_keypair_bytes(&keypair).map_err(|e| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("signing key rejected: {e}"),
-        )
-    })?;
+    let key = SigningKey::from_keypair_bytes(&keypair)
+        .map_err(|e| invalid(format!("signing key rejected: {e}")))?;
     Ok(Signer {
         name: name.to_owned(),
         key,

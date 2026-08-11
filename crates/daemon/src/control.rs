@@ -113,10 +113,8 @@ impl Control {
 
     /// `GET /healthz` — true iff the daemon answers 200 within the budget.
     pub async fn healthy(&self) -> bool {
-        match self.http.get(format!("{}/healthz", self.base)).send().await {
-            Ok(resp) => resp.status().is_success(),
-            Err(_) => false,
-        }
+        (self.http.get(format!("{}/healthz", self.base)).send().await)
+            .is_ok_and(|resp| resp.status().is_success())
     }
 
     /// `POST /api/enqueue` — returns the number of paths the daemon queued.
@@ -134,7 +132,7 @@ impl Control {
             "drv_path": drv_path.unwrap_or(""),
         });
         let value = self
-            .post_json("/api/enqueue", &body.to_string(), None, 202)
+            .post_json("/api/enqueue", body.to_string(), None, 202)
             .await?;
         Ok(value
             .get("queued")
@@ -171,7 +169,7 @@ impl Control {
         let value = self
             .post_json(
                 "/api/drain",
-                &body.to_string(),
+                body.to_string(),
                 Some(deadline + DRAIN_HEADROOM),
                 200,
             )
@@ -182,7 +180,7 @@ impl Control {
     async fn post_json(
         &self,
         path: &str,
-        body: &str,
+        body: String,
         timeout: Option<Duration>,
         expect: u16,
     ) -> Result<serde_json::Value, ControlError> {
@@ -191,7 +189,7 @@ impl Control {
             .post(format!("{}{path}", self.base))
             .bearer_auth(&self.token)
             .header("Content-Type", "application/json")
-            .body(body.to_owned());
+            .body(body);
         if let Some(timeout) = timeout {
             request = request.timeout(timeout);
         }

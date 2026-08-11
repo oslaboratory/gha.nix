@@ -6,7 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -61,11 +61,10 @@ pub async fn run(daemon: Arc<crate::Daemon>, mut rx: mpsc::Receiver<Job>) {
         let mut paths: Vec<StorePath> = Vec::new();
         let mut prepared: Vec<PreparedUpload> = Vec::new();
         absorb(&daemon, job, &mut seen, &mut paths, &mut prepared);
-        while paths.len() < PATH_INFO_BATCH {
-            match rx.try_recv() {
-                Ok(job) => absorb(&daemon, job, &mut seen, &mut paths, &mut prepared),
-                Err(_) => break,
-            }
+        while paths.len() < PATH_INFO_BATCH
+            && let Ok(job) = rx.try_recv()
+        {
+            absorb(&daemon, job, &mut seen, &mut paths, &mut prepared);
         }
         for p in prepared {
             let daemon = Arc::clone(&daemon);
@@ -226,10 +225,10 @@ async fn finish_upload(
     daemon: &crate::Daemon,
     hash_part: &str,
     narinfo: &NarInfo,
-    file: &PathBuf,
+    file: &Path,
     zstd_len: u64,
 ) {
-    let reader = spooled_reader(daemon.data_path.clone(), file.clone());
+    let reader = spooled_reader(daemon.data_path.clone(), file.to_path_buf());
     match daemon
         .client
         .upload(hash_part, narinfo, reader, zstd_len)

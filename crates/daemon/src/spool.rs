@@ -123,25 +123,30 @@ pub async fn spool_body(
 ) -> io::Result<SpooledNar> {
     tokio::task::spawn_blocking(move || {
         let file = std::fs::File::create(&dest)?;
-        let result = match encoding {
-            NarEncoding::Raw => spool_raw(&dest, file, zstd_level, &mut rx),
-            NarEncoding::Zstd => spool_zstd(&dest, file, &mut rx),
-        };
-        if result.is_err() {
-            let _ = std::fs::remove_file(&dest);
+        let digests = match encoding {
+            NarEncoding::Raw => spool_raw(file, zstd_level, &mut rx),
+            NarEncoding::Zstd => spool_zstd(file, &mut rx),
         }
-        result
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&dest);
+        })?;
+        Ok(SpooledNar {
+            file: dest,
+            zstd_len: digests.zstd_len,
+            zstd_sha256_b32: digests.zstd_sha256_b32,
+            raw_len: digests.raw_len,
+            raw_sha256_b32: digests.raw_sha256_b32,
+        })
     })
     .await
     .map_err(|join| io::Error::other(format!("spool task panicked: {join}")))?
 }
 
 fn spool_raw(
-    dest: &Path,
     file: std::fs::File,
     zstd_level: i32,
     rx: &mut tokio::sync::mpsc::Receiver<Vec<u8>>,
-) -> io::Result<SpooledNar> {
+) -> io::Result<EncodedNar> {
     let mut raw = HashCount::new(zstd::stream::write::Encoder::new(
         HashCount::new(io::BufWriter::new(file)),
         zstd_level,
@@ -152,20 +157,18 @@ fn spool_raw(
     let (encoder, raw_sha256_b32, raw_len) = raw.finish();
     let (writer, zstd_sha256_b32, zstd_len) = encoder.finish()?.finish();
     writer.into_inner()?.sync_all()?;
-    Ok(SpooledNar {
-        file: dest.to_path_buf(),
-        zstd_len,
-        zstd_sha256_b32,
+    Ok(EncodedNar {
         raw_len,
         raw_sha256_b32,
+        zstd_len,
+        zstd_sha256_b32,
     })
 }
 
 fn spool_zstd(
-    dest: &Path,
     file: std::fs::File,
     rx: &mut tokio::sync::mpsc::Receiver<Vec<u8>>,
-) -> io::Result<SpooledNar> {
+) -> io::Result<EncodedNar> {
     let mut stored = HashCount::new(io::BufWriter::new(file));
     let mut side_decoder = zstd::stream::write::Decoder::new(HashCount::new(io::sink()))?;
     while let Some(chunk) = rx.blocking_recv() {
@@ -178,16 +181,14 @@ fn spool_zstd(
         })?;
     }
     side_decoder.flush()?;
-    let hash_count = side_decoder.into_inner();
-    let (_sink, raw_sha256_b32, raw_len) = hash_count.finish();
+    let (_sink, raw_sha256_b32, raw_len) = side_decoder.into_inner().finish();
     let (writer, zstd_sha256_b32, zstd_len) = stored.finish();
     writer.into_inner()?.sync_all()?;
-    Ok(SpooledNar {
-        file: dest.to_path_buf(),
-        zstd_len,
-        zstd_sha256_b32,
+    Ok(EncodedNar {
         raw_len,
         raw_sha256_b32,
+        zstd_len,
+        zstd_sha256_b32,
     })
 }
 

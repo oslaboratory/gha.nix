@@ -37,7 +37,7 @@ const NEGATIVE_TTL: Duration = Duration::from_secs(30);
 
 /// Response body: buffered or streamed from a channel.
 #[derive(Debug)]
-pub enum ResponseBody {
+enum ResponseBody {
     Full(Full<Bytes>),
     Channel(mpsc::Receiver<Result<Bytes, std::io::Error>>),
 }
@@ -61,12 +61,9 @@ impl HttpBody for ResponseBody {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, std::io::Error>>> {
         match self.get_mut() {
-            Self::Full(full) => Pin::new(full).poll_frame(cx).map(|opt| {
-                opt.map(|res| match res {
-                    Ok(frame) => Ok(frame),
-                    Err(infallible) => match infallible {},
-                })
-            }),
+            Self::Full(full) => Pin::new(full)
+                .poll_frame(cx)
+                .map(|opt| opt.map(|res| res.map_err(|e| match e {}))),
             Self::Channel(rx) => rx
                 .poll_recv(cx)
                 .map(|opt| opt.map(|res| res.map(Frame::data))),
@@ -121,19 +118,11 @@ pub async fn serve(
 }
 
 /// Route one request; every response is traced.
-pub async fn handle(daemon: Arc<crate::Daemon>, req: Request<Incoming>) -> Response<ResponseBody> {
-    let method = req.method().clone();
-    let path = req.uri().path().to_owned();
-    let response = route(&daemon, req).await;
-    tracing::debug!(%method, %path, status = response.status().as_u16(), "handled");
-    response
-}
-
-async fn route(daemon: &crate::Daemon, req: Request<Incoming>) -> Response<ResponseBody> {
+async fn handle(daemon: Arc<crate::Daemon>, req: Request<Incoming>) -> Response<ResponseBody> {
     let method = req.method().clone();
     let path = req.uri().path().to_owned();
     let head = method == Method::HEAD;
-    match (&method, path.as_str()) {
+    let response = match (&method, path.as_str()) {
         (&Method::GET | &Method::HEAD, "/nix-cache-info") => text_response(
             StatusCode::OK,
             format!(
@@ -143,31 +132,31 @@ async fn route(daemon: &crate::Daemon, req: Request<Incoming>) -> Response<Respo
             head,
         ),
         (&Method::GET, "/healthz") => text_response(StatusCode::OK, "ok".to_owned(), false),
-        (&Method::GET, "/api/status") => api_status(daemon),
-        (&Method::POST, "/api/enqueue") => api_enqueue(daemon, req).await,
-        (&Method::POST, "/api/drain") => api_drain(daemon, req).await,
+        (&Method::GET, "/api/status") => api_status(&daemon),
+        (&Method::POST, "/api/enqueue") => api_enqueue(&daemon, req).await,
+        (&Method::POST, "/api/drain") => api_drain(&daemon, req).await,
         (&Method::GET | &Method::HEAD, p) => {
             if let Some(hash) = narinfo_hash(p) {
-                get_narinfo(daemon, hash, head).await
+                get_narinfo(&daemon, hash, head).await
             } else if let Some(name) = p.strip_prefix("/nar/") {
-                get_nar(daemon, name, head).await
+                get_nar(&daemon, name, head).await
             } else {
                 not_found()
             }
         }
         (&Method::PUT, p) => {
             if let Some(hash) = narinfo_hash(p) {
-                let hash = hash.to_owned();
-                put_narinfo(daemon, &hash, req).await
+                put_narinfo(&daemon, hash, req).await
             } else if let Some(name) = p.strip_prefix("/nar/") {
-                let name = name.to_owned();
-                put_nar(daemon, &name, req).await
+                put_nar(&daemon, name, req).await
             } else {
                 not_found()
             }
         }
         _ => not_found(),
-    }
+    };
+    tracing::debug!(%method, %path, status = response.status().as_u16(), "handled");
+    response
 }
 
 /// `/{32-char-nix-base32}.narinfo` -> the hash part.
@@ -217,12 +206,10 @@ async fn get_narinfo(daemon: &crate::Daemon, hash: &str, head: bool) -> Response
 }
 
 async fn get_nar(daemon: &crate::Daemon, name: &str, head: bool) -> Response<ResponseBody> {
-    let Some(hash) = name.strip_suffix(".nar.zst") else {
-        return not_found();
+    let hash = match name.strip_suffix(".nar.zst") {
+        Some(h) if h.len() == 32 && h.bytes().all(is_nix_base32_byte) => h,
+        _ => return not_found(),
     };
-    if hash.len() != 32 || !hash.bytes().all(is_nix_base32_byte) {
-        return not_found();
-    }
     let entry = match daemon.lookup_found(hash).await {
         Ok(Some(entry)) => entry,
         Ok(None) => return not_found(),
@@ -339,17 +326,12 @@ async fn put_narinfo(
     };
 
     let mut adjusted = NarInfo {
-        store_path: narinfo.store_path,
         url: format!("nar/{hash}.nar.zst"),
         compression: "zstd".to_owned(),
         file_hash: Some(format!("sha256:{}", spooled.zstd_sha256_b32)),
         file_size: Some(spooled.zstd_len),
         nar_hash: normalized_nar_hash,
-        nar_size: narinfo.nar_size,
-        references: narinfo.references,
-        deriver: narinfo.deriver,
-        sigs: narinfo.sigs,
-        ca: narinfo.ca,
+        ..narinfo
     };
     if let Some(signer) = &daemon.signer {
         adjusted.sign(&signer.key, &signer.name);
@@ -361,13 +343,12 @@ async fn put_narinfo(
         .write()
         .await
         .insert(hash.to_owned(), adjusted.to_string());
-    let zstd_len = spooled.zstd_len;
     daemon
         .enqueue_prepared(PreparedUpload {
             hash_part: hash.to_owned(),
             narinfo: adjusted,
+            zstd_len: spooled.zstd_len,
             file: spooled.file,
-            zstd_len,
         })
         .await;
     empty_response(StatusCode::CREATED)
@@ -428,6 +409,7 @@ async fn put_nar(
     }
     // Suffix match is deliberately case-sensitive: nix emits lowercase
     // `nar/<hash>.nar[.zst]` URLs and spool keys must match them exactly.
+    // (strip_suffix, not ends_with, keeps clippy's case-insensitivity lint away)
     let encoding = if name.strip_suffix(".nar.zst").is_some() {
         NarEncoding::Zstd
     } else if name.strip_suffix(".nar").is_some() {
@@ -582,15 +564,11 @@ fn api_status(daemon: &crate::Daemon) -> Response<ResponseBody> {
 
 /// Bearer-token check.
 fn authorized(daemon: &crate::Daemon, req: &Request<Incoming>) -> bool {
-    let supplied = req
-        .headers()
+    req.headers()
         .get("authorization")
         .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "));
-    match supplied {
-        Some(token) => token_eq(token, &daemon.token),
-        None => false,
-    }
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .is_some_and(|token| token_eq(token, &daemon.token))
 }
 
 /// Constant-time-enough equality: compare fixed-length digests so neither

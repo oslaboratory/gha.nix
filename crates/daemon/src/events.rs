@@ -3,7 +3,7 @@
 //! Preferred: determinate-nixd's documented SSE stream on
 //! `/nix/var/determinate/determinate-nixd.socket` (`GET /events`,
 //! `BuiltPathResponseEventV1 { drv, outputs }`; unknown events must be
-//! ignored — ). Fallback: the stock-nix
+//! ignored). Fallback: the stock-nix
 //! post-build-hook installed by the action, which POSTs `/api/enqueue`;
 //! that path needs nothing from this module.
 

@@ -59,43 +59,31 @@ pub fn read(path: &Path) -> io::Result<StateFile> {
 /// Shared between the daemon (reader) and the CLI hook (writer).
 #[must_use]
 pub fn hook_failures_path(state_file: &Path) -> PathBuf {
-    let mut name = state_file
-        .file_name()
-        .map_or_else(|| "state.json".into(), std::ffi::OsStr::to_os_string);
-    name.push(".hook-failures");
-    state_file.with_file_name(name)
+    append_to_file_name(state_file, ".hook-failures")
 }
 
 /// Number of recorded hook failures (0 when the counter file is absent).
 #[must_use]
 pub fn count_hook_failures(state_file: &Path) -> u64 {
-    match fs::read_to_string(hook_failures_path(state_file)) {
-        Ok(raw) => raw.lines().map(|_| 1_u64).sum(),
-        Err(_) => 0,
-    }
+    fs::read_to_string(hook_failures_path(state_file)).map_or(0, |raw| raw.lines().map(|_| 1).sum())
 }
 
 /// Random 32-hex-char bearer token.
-///
-/// # Panics
-///
-/// Never: formatting into a `String` cannot fail.
 #[must_use]
 pub fn generate_token() -> String {
-    use std::fmt::Write as _;
-    let bytes: [u8; 16] = rand::random();
-    let mut out = String::with_capacity(32);
-    for b in bytes {
-        write!(out, "{b:02x}").expect("writing to String never fails");
-    }
-    out
+    format!("{:032x}", rand::random::<u128>())
 }
 
 fn tmp_sibling(path: &Path) -> PathBuf {
+    append_to_file_name(path, &format!(".tmp.{}", std::process::id()))
+}
+
+/// Append `suffix` to the final path component.
+fn append_to_file_name(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path
         .file_name()
         .map_or_else(|| "state.json".into(), std::ffi::OsStr::to_os_string);
-    name.push(format!(".tmp.{}", std::process::id()));
+    name.push(suffix);
     path.with_file_name(name)
 }
 
