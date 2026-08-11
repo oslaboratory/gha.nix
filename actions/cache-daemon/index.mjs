@@ -2,8 +2,7 @@
 // ACTIONS_RUNTIME_TOKEN/ACTIONS_RESULTS_URL exclusively to node and docker
 // action steps, and docker actions cannot run on macOS or host Nix. All
 // lifecycle, config, and workflow-file logic lives in the Rust binary.
-"use strict";
-const { spawnSync } = require("node:child_process");
+import { spawnSync } from "node:child_process";
 
 const post = "STATE_main" in process.env;
 const binary = post
@@ -13,4 +12,4 @@ const { status, error } = spawnSync(binary, [post ? "action-stop" : "action-star
   stdio: "inherit",
 });
 if (error) throw error;
-process.exit(status === null ? 1 : status);
+process.exit(status ?? 1);

@@ -3,7 +3,7 @@ description: >-
   Start the gha-cache daemon (Nix binary-cache bridge over the GitHub Actions
   cache service) and drain its upload queue in the post step. Must be a node
   action: only node steps receive ACTIONS_RUNTIME_TOKEN/ACTIONS_RESULTS_URL.
-  index.js is a hand-authored trampoline; all logic is in the Rust
+  index.mjs is a hand-authored trampoline; all logic is in the Rust
   binary's action-start/action-stop commands.
 
 inputs:
@@ -36,6 +36,6 @@ inputs:
 
 runs:
   using: node24
-  main: index.js
-  post: index.js
+  main: index.mjs
+  post: index.mjs
   post-if: always()
