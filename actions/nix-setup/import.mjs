@@ -80,10 +80,10 @@ const verifyClosureIdentity = (work) => {
     process.exit(1);
   }
   if (!meta.CLOSURE_NAR_HASH) return;
-  // `nix path-info --json` has two shapes: an array of objects
-  // (nix <= 2.18) and an object keyed by path (>= 2.19); taking
-  // the values covers both.
-  const info = spawnSync("nix", ["path-info", "--json", daemonPath], {
+  // Pin format 1: it is an array of objects on old Nix and an object keyed
+  // by path on newer Nix; taking the values covers both while avoiding
+  // Nix 2.31's warning about an implicit JSON schema version.
+  const info = spawnSync("nix", ["path-info", "--json", "--json-format", "1", daemonPath], {
     encoding: "utf8",
     stdio: ["ignore", "pipe", "inherit"],
   });

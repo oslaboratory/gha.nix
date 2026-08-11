@@ -399,10 +399,12 @@
         publish-oci = {
           type = "app";
           program = lib.getExe publish-oci;
+          meta.description = "Publish one platform's cache OCI manifest";
         };
         publish-oci-index = {
           type = "app";
           program = lib.getExe publish-oci-index;
+          meta.description = "Assemble the cache OCI index from platform manifests";
         };
       };
     };
