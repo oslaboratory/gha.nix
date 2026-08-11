@@ -1,0 +1,250 @@
+name: nix-setup
+description: >-
+  Install Nix (vanilla upstream, recursive-nix enabled), import the gha-cache
+  daemon closure from its OCI artifact on ghcr.io, and start the GitHub
+  Actions-backed binary cache daemon. Zero required inputs; works with
+  `permissions: contents: read` only.
+
+inputs:
+  extra-conf:
+    description: Extra nix.conf lines passed to the installer.
+    default: |
+      experimental-features = nix-command flakes recursive-nix
+      extra-system-features = recursive-nix
+  image:
+    description: >-
+      OCI reference of the daemon closure artifact on ghcr.io. Consumers
+      should pin an @sha256: digest of the multi-arch index.
+    default: "ghcr.io/oslaboratory/gha.nix/cache:latest"
+  flake:
+    description: >-
+      Optional flake installable to build instead of importing the OCI image.
+      Used only to bootstrap and dogfood gha.nix before publishing the image.
+    default: ""
+  strict:
+    description: Fail the job on cache setup or drain failures.
+    default: "true"
+  sign-key:
+    description: Optional ed25519 secret key path for narinfo signing.
+    default: ""
+  startup-budget-ms:
+    description: >-
+      Bring-up budget in milliseconds, measured from before the Nix
+      installer to full daemon configuration. Always reported; only
+      enforced when enforce-budget is true.
+    default: "10000"
+  enforce-budget:
+    description: >-
+      Fail the setup step when the measured bring-up total exceeds
+      startup-budget-ms. Flake (dogfood build) mode is never enforced.
+    default: "false"
+  probe-with:
+    description: >-
+      Extra command used to detect nix.conf settings the job's Nix rejects,
+      for consumers whose steps run under a devshell pinning a different Nix
+      than the installed one (e.g. `nix develop --command nix --version`).
+    default: ""
+
+outputs:
+  daemon-path:
+    description: Imported nix store path of the gha-cache-cli package.
+    value: ${{ steps.import.outputs.daemon-path }}
+
+runs:
+  using: composite
+  steps:
+    # Bring-up t0, and the overlap trick: resolving the OCI digest,
+    # verifying provenance, and pulling the closure blob need no local
+    # Nix, so they run in the background WHILE the installer runs. Only
+    # the import itself waits for Nix. Correctness order is unchanged:
+    # the import step consumes the prefetch status file, so verification
+    # still gates import and the digest pin is never skipped.
+    - id: prefetch
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        IMAGE: ${{ inputs.image }}
+        FLAKE: ${{ inputs.flake }}
+      run: |
+        set -euo pipefail
+        # perl Time::HiRes: the one millisecond clock present on both
+        # Linux and macOS runners (BSD date has no %N, bash 3.2 no
+        # EPOCHREALTIME). action-start reads the same epoch-ms clock.
+        now_ms() { perl -MTime::HiRes=time -e 'printf "%d", time()*1000'; }
+        echo "GHA_CACHE_T_START=$(now_ms)" >>"$GITHUB_ENV"
+        # `flake` is the BOOTSTRAP path, not an alternative mode: it is used
+        # only when no artifact has been published yet. Prefer the published
+        # image so delivery consumes exactly what it last shipped.
+        if [ -z "$IMAGE" ]; then
+          [ -n "$FLAKE" ] || { echo "::error::one of image or flake is required"; exit 1; }
+          exit 0
+        fi
+        case "$(uname -s)/$(uname -m)" in
+          Linux/x86_64) platform=linux/amd64 ;;
+          Linux/aarch64) platform=linux/arm64 ;;
+          Darwin/arm64) platform=darwin/arm64 ;;
+          *) echo "::error::unsupported runner platform: $(uname -s)/$(uname -m)"; exit 1 ;;
+        esac
+        repo="${IMAGE%%@*}"; repo="${repo%:*}"
+        work="$RUNNER_TEMP/gha-cache-prefetch"
+        mkdir -p "$work/image"
+        echo "GHA_CACHE_PREFETCH_DIR=$work" >>"$GITHUB_ENV"
+        # Detached so the step exits immediately; all fds redirected or
+        # the runner would hold the step open on the inherited pipes.
+        {
+          (
+            set -euo pipefail
+            echo "GHA_CACHE_T_FETCH_START=$(now_ms)" >>"$work/times.env"
+            oras login ghcr.io -u "$GITHUB_ACTOR" --password-stdin <<<"$GH_TOKEN"
+            # A missing artifact is the only tolerated resolve outcome, and
+            # only when a bootstrap flake is available: it means nothing has
+            # been published yet. Every later failure (verification, corrupt
+            # layer, network) is fatal -- never silently rebuilt around.
+            if ! digest=$(oras resolve --platform "$platform" "$IMAGE" 2>resolve.err); then
+              if [ -n "$FLAKE" ] && grep -qiE 'not.?found|denied|unauthorized' resolve.err; then
+                cat resolve.err >&2
+                echo bootstrap >"$work/status"
+                exit 0
+              fi
+              cat resolve.err >&2
+              exit 1
+            fi
+            echo "GHA_CACHE_T_RESOLVE_DONE=$(now_ms)" >>"$work/times.env"
+            gh attestation verify "oci://$repo@$digest" --repo oslaboratory/gha.nix
+            echo "GHA_CACHE_T_VERIFY_DONE=$(now_ms)" >>"$work/times.env"
+            # One manifest per platform; the closure travels as the layer
+            # annotated dev.lab.nix-closure=1. Fetch that blob alone --
+            # never the runnable image's rootfs layers.
+            layer=$(oras manifest fetch "$repo@$digest" \
+              | jq -r '.layers[] | select(.annotations["dev.lab.nix-closure"] == "1") | .digest')
+            [ -n "$layer" ] || {
+              echo "manifest $digest has no layer annotated dev.lab.nix-closure=1" >&2
+              exit 1
+            }
+            oras blob fetch --output "$work/closure.tar" "$repo@$layer"
+            echo "GHA_CACHE_T_DOWNLOAD_DONE=$(now_ms)" >>"$work/times.env"
+          ) >"$work/log" 2>&1 \
+            && { [ -s "$work/status" ] || echo ok >"$work/status"; } \
+            || echo fail >"$work/status"
+        } </dev/null >/dev/null 2>&1 &
+        disown
+    # determinate: false keeps vanilla upstream Nix; diagnostic-endpoint ""
+    # disables installer telemetry. Measured against the official installer
+    # (cachix/install-nix-action), which emits ~1100 `nixbld<N>'s uid ... is
+    # greater than SYS_UID_MAX` lines from useradd on Ubuntu runners: this
+    # one is quieter by an order of magnitude, and the settings it writes
+    # that vanilla Nix does not know are pruned by the next step.
+    - uses: DeterminateSystems/nix-installer-action@33c9ab3ef95cd57c164d9d6eb1f9a46338538d41
+      with:
+        determinate: false
+        diagnostic-endpoint: ""
+        extra-conf: ${{ inputs.extra-conf }}
+    # The installer writes vendor-specific settings (build-provenance-tags,
+    # ...) into the system Nix config; vanilla Nix then warns on EVERY
+    # invocation, polluting every job log. Ask the running Nix which settings
+    # it rejects and drop exactly those, from whichever config file actually
+    # carries them (the installer splits across nix.conf / nix.custom.conf),
+    # so this hardcodes neither a vendor's setting list nor a file layout.
+    - name: Prune nix settings this Nix does not know
+      shell: bash
+      env:
+        PROBE_WITH: ${{ inputs.probe-with }}
+      run: |
+        set -euo pipefail
+        # Settings unknown to any nix that will read the config in this job.
+        # The installed nix and the one a devshell pins can disagree, and a
+        # setting only the latter rejects still warns on every step.
+        unknown_settings() {
+          {
+            nix --version 2>&1 >/dev/null
+            [ -z "$PROBE_WITH" ] || $PROBE_WITH 2>&1 >/dev/null || true
+          } | sed -n "s/.*unknown setting '\([^']*\)'.*/\1/p" | sort -u
+        }
+        for _ in 1 2 3 4 5; do
+          unknown=$(unknown_settings)
+          [ -n "$unknown" ] || break
+          while read -r setting; do
+            [ -n "$setting" ] || continue
+            # perl -ni, not `sed -i`: BSD sed on macOS runners requires an
+            # argument to -i, so a GNU-style in-place edit silently no-ops
+            # there. Every candidate config is searched because the installer
+            # splits settings across nix.conf and nix.custom.conf.
+            while IFS= read -r conf; do
+              SETTING="$setting" sudo -E perl -ni -e \
+                'BEGIN { $s = $ENV{SETTING} } print unless /^\s*\Q$s\E\s*=/' "$conf"
+            done < <(sudo find /etc/nix "$HOME/.config/nix" -maxdepth 1 -name '*.conf' 2>/dev/null)
+          done <<<"$unknown"
+        done
+        # Fail loudly rather than ship a log full of warnings again.
+        if [ -n "$(unknown_settings)" ]; then
+          echo "::error::nix still reports unknown settings after pruning:"
+          unknown_settings
+          sudo grep -rn "$(unknown_settings | head -1)" /etc/nix "$HOME/.config/nix" 2>/dev/null || true
+          exit 1
+        fi
+    # Import the published closure the prefetch already verified. Falls back
+    # to building `flake` only when the prefetch reported `bootstrap`, i.e.
+    # nothing has been published yet.
+    - id: import
+      shell: bash
+      env:
+        FLAKE: ${{ inputs.flake }}
+        IMAGE: ${{ inputs.image }}
+      run: |
+        set -euo pipefail
+        now_ms() { perl -MTime::HiRes=time -e 'printf "%d", time()*1000'; }
+        echo "GHA_CACHE_T_INSTALLER_DONE=$(now_ms)" >>"$GITHUB_ENV"
+        build_flake() {
+          echo "GHA_CACHE_SETUP_MODE=flake" >>"$GITHUB_ENV"
+          t_import=$(now_ms)
+          daemon_path=$(nix build "$FLAKE" --no-link --print-out-paths | tail -n1)
+        }
+        if [ -z "$IMAGE" ]; then
+          build_flake
+        else
+          echo "GHA_CACHE_SETUP_MODE=image" >>"$GITHUB_ENV"
+          work="$GHA_CACHE_PREFETCH_DIR"
+          deadline=$(( $(now_ms) + 120000 ))
+          until [ -f "$work/status" ]; do
+            if [ "$(now_ms)" -ge "$deadline" ]; then
+              echo "::error::closure prefetch did not finish within 120s"
+              cat "$work/log" 2>/dev/null || true
+              exit 1
+            fi
+            sleep 0.02
+          done
+          status=$(cat "$work/status")
+          if [ "$status" = bootstrap ]; then
+            # Nothing published yet: build the bootstrap flake this once. The
+            # next run consumes the artifact this run publishes.
+            echo "::notice::no published cache artifact yet; building ${FLAKE} to bootstrap"
+            cat "$work/log"
+            build_flake
+          elif [ "$status" != ok ]; then
+            echo "::error::closure prefetch failed"
+            cat "$work/log"
+            exit 1
+          else
+            cat "$work/times.env" >>"$GITHUB_ENV"
+            t_import=$(now_ms)
+            daemon_path=$(tar -xOf "$work/closure.tar" nix-closure.xz | xz -d | nix-store --import | tail -n1)
+          fi
+        fi
+        {
+          echo "GHA_CACHE_T_IMPORT_START=$t_import"
+          echo "GHA_CACHE_T_IMPORT_DONE=$(now_ms)"
+        } >>"$GITHUB_ENV"
+        if [ ! -x "$daemon_path/bin/gha-cache" ]; then
+          echo "::error::$daemon_path has no executable bin/gha-cache"; exit 1
+        fi
+        echo "daemon-path=$daemon_path" >>"$GITHUB_OUTPUT"
+    # Relative uses: resolves inside the repository this action lives in --
+    # the runner materializes the whole gha.nix repo under _actions for
+    # remote consumers, and the local checkout serves dogfood runs.
+    - uses: ./actions/cache-daemon
+      with:
+        daemon-path: ${{ steps.import.outputs.daemon-path }}
+        strict: ${{ inputs.strict }}
+        sign-key: ${{ inputs.sign-key }}
+        startup-budget-ms: ${{ inputs.startup-budget-ms }}
+        enforce-budget: ${{ inputs.enforce-budget }}

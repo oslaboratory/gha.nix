@@ -39,7 +39,17 @@ jobs:
       - &checkout
         uses: actions/checkout@v6
       - &nix-setup
-        uses: ./.github/actions/nix-setup
+        uses: ./actions/nix-setup
+        with:
+          # Delivery consumes the artifact it last published; `flake` is only
+          # the bootstrap for the very first run, before `:latest` exists.
+          image: ghcr.io/oslaboratory/gha.nix/cache:latest
+          flake: .#gha-cache-cli
+          # The binary that actually rejects settings here is nix-eval-jobs
+          # (its libstore knows a different set than the installed nix), and
+          # only once it initializes the store -- `--help` never warns, so
+          # probe with a trivial evaluation.
+          probe-with: nix develop --command nix-eval-jobs --expr {}
       - id: prepare
         run: |
           # Cache-aware checks matrix: nix-eval-jobs evaluates every canonical
@@ -65,7 +75,7 @@ jobs:
           # skip (not fail) when the cache emptied the include list.
           printf 'checks_any=%s\n' "$(jq -e '(.include | length) > 0' <<<"$checks_json" >/dev/null && echo true || echo false)" >>"$GITHUB_OUTPUT"
           # Cache-aware packages matrix. The builtins eval below produces the full
-          # candidate matrix WITH the passthru flags (pgo, security.{sbom,provenance})
+          # candidate matrix WITH the passthru flags (security.{sbom,provenance})
           # the per-package jobs need -- flags nix-eval-jobs does not surface. We then
           # separately ask nix-eval-jobs --check-cache-status (per system) which package
           # outputs are already in a substituter (the GHA cache, configured by nix-setup above)
@@ -96,7 +106,6 @@ jobs:
                   inherit name;
                   system = sys;
                   runner = runners.${sys};
-                  pgo = isDrv (pkgs.${name}.passthru.pgo or null);
                   security = {
                     sbom = isDrv ((secOf name).sbom or null);
                     provenance = isDrv ((secOf name).provenance or null);
@@ -153,8 +162,12 @@ jobs:
           if-no-files-found: ignore
       # The coverage check already produced cobertura.xml above; upload it to
       # GitHub Code Quality from here instead of rebuilding it in a separate job.
+      # Code Quality rejects uploads that are neither for the default branch
+      # nor tied to a PR number (observed HTTP 400), so gate to main pushes
+      # and same-repo pull_request events; merge_group and fork PRs stay
+      # excluded by construction of that whitelist.
       - name: Upload coverage to GitHub Code Quality
-        if: matrix.attr == 'checks.aarch64-linux.coverage' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        if: matrix.attr == 'checks.aarch64-linux.coverage' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))
         uses: actions/upload-code-coverage@v1
         with:
           file: result-check/cobertura.xml
@@ -203,17 +216,6 @@ jobs:
           name: ${{ matrix.name }}-${{ matrix.system }}
           path: ${{ matrix.name }}-${{ matrix.system }}.closure.xz
 
-      - name: Build ${{ matrix.name }} (PGO)
-        if: matrix.pgo
-        run: |
-          nix build ".#packages.${{ matrix.system }}.${{ matrix.name }}.pgo" --out-link result-pgo
-          nix-store --export $(nix-store -qR result-pgo) | xz -T0 >"${{ matrix.name }}-pgo-${{ matrix.system }}.closure.xz"
-      - if: matrix.pgo
-        uses: actions/upload-artifact@v7
-        with:
-          name: ${{ matrix.name }}-pgo-${{ matrix.system }}
-          path: ${{ matrix.name }}-pgo-${{ matrix.system }}.closure.xz
-
       # The SBOM bundles a nix closure SBOM (platform-specific), so build and
       # upload it per system.
       - name: Build ${{ matrix.name }} SBOM
@@ -235,10 +237,12 @@ jobs:
           path: result-prov/provenance.json
 
       # Scan every platform's SBOM; the SARIF category is system-qualified so
-      # the matrix uploads don't clobber each other in code scanning.
+      # the matrix uploads don't clobber each other in code scanning. The scan
+      # runs as the package's own `security.sarif` app so every SBOM path is
+      # resolved inside Nix; YAML never reconstructs a store-known filename.
       - name: Vulnerability scan ${{ matrix.name }} (SARIF)
         if: matrix.security.sbom
-        run: grype "sbom:result-sbom/cargo/${{ matrix.name }}.cdx.json" -o sarif > grype.sarif
+        run: nix run ".#packages.${{ matrix.system }}.${{ matrix.name }}.security.sarif" > grype.sarif
       - if: matrix.security.sbom
         uses: actions/upload-artifact@v7
         with:
@@ -257,7 +261,10 @@ jobs:
       - name: Submit ${{ matrix.name }} dependency snapshot
         if: matrix.security.sbom && github.event_name != 'pull_request'
         run: |
-          syft convert "result-sbom/cargo/${{ matrix.name }}.cdx.json" -o github-json=snapshot.json
+          # The SBOM derivation installs the cargo document at a stable,
+          # name-independent path, so nothing here depends on crate vs attr
+          # naming.
+          syft convert result-sbom/cargo/sbom.cdx.json -o github-json=snapshot.json
           jq \
             --arg sha "$GITHUB_SHA" \
             --arg ref "$GITHUB_REF" \
@@ -267,6 +274,8 @@ jobs:
             snapshot.json > submission.json
           gh api --method POST "repos/$GITHUB_REPOSITORY/dependency-graph/snapshots" --input submission.json
 
+      # The canonical package is PGO-optimized; this attestation covers the
+      # shipped (PGO) binaries directly.
       - name: Attest ${{ matrix.name }} build provenance
         uses: actions/attest-build-provenance@v4
         with:
@@ -274,18 +283,27 @@ jobs:
           # the action), so multi-binary packages are fully covered.
           subject-path: result-pkg/bin/*
 
-      - name: Attest ${{ matrix.name }} (PGO) build provenance
-        if: matrix.pgo
-        uses: actions/attest-build-provenance@v4
-        with:
-          subject-path: result-pgo/bin/*
+  # The full build/test/delivery matrix stays on Depot. This small native lane
+  # verifies GitHub's own runner environment and cache endpoint independently
+  # of Depot's transparent cache proxy, while also linting every action.
+  github-runner:
+    needs: prepare
+    runs-on: ubuntu-24.04
+    steps:
+      - *checkout
+      - *nix-setup
+      - name: Lint actions
+        run: prek run actionlint --all-files
+      - name: Probe cache daemon
+        run: gha-cache status
+
 
   # Single fixed status check that aggregates the dynamic check/package matrices.
   # The matrix job names vary per run, so branch protection (and Renovate's
   # CI-gated automerge) should require *this* job instead.
   gate:
     if: always()
-    needs: [checks, packages]
+    needs: [checks, packages, github-runner]
     runs-on: depot-ubuntu-22.04 # smallest runner; just inspects job results
     steps:
       # No checkout/nix here, so override the default nix-develop shell.
@@ -305,60 +323,105 @@ jobs:
             esac
           done
 
-  # Publish the rendered rustdoc site (the flake's `docs` output) to GitHub Pages.
-  # The Pages site is configured with the GitHub Actions build type and PRIVATE
-  # visibility (access limited to users with repo read access), so this only ever
-  # serves people who can already see the source. Gated to `needs: gate` so docs
-  # publish only from a commit whose checks and packages were all green.
-  #
-  # Render the docs from the flake and stage them as the Pages artifact. Built on
-  # the same arm Depot runner as the `checks` job so it shares their GHA cache
-  # (the `docs` derivation is shared with `checks.aarch64-linux.docs`).
-  pages-build:
+  # Ship ONE OCI image per platform on ghcr.io, then one multi-arch `latest`
+  # index over them in publish-index below. All assembly mechanics -- closure
+  # export, deterministic layer tar, runnable rootfs, annotated closure layer,
+  # darwin manifest synthesis, push -- live in the flake as
+  # `apps.<system>.publish-oci` (nix/lib/dist.nix), where every store path,
+  # tool, and artifact name is already known. The job only supplies registry
+  # coordinates and captures the pushed digest for attestation.
+  publish:
     needs: gate
-    # Only build for publication on real pushes to the default branch; skipped on
-    # pull_request (and tag) runs so docs are never published from an unmerged ref.
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    runs-on: depot-ubuntu-24.04-arm-64
+    # Only publish from real pushes to the default branch: PR runs must never
+    # move the artifacts consumers digest-pin against.
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write # ghcr.io push
+      id-token: write # OIDC for the signed provenance attestation
+      attestations: write # actions/attest-build-provenance
+    strategy:
+      fail-fast: false
+      # Which package ships per platform (static musl on Linux, dynamic on
+      # darwin) is decided inside the flake (`shipped` in nix/lib/dist.nix).
+      # The matrix maps each system to its runner and OCI platform string;
+      # publish-oci cross-checks the platform against what it was built to
+      # ship, so a mixed-up leg fails instead of pushing a mislabeled
+      # manifest. Cross compilation is not configured, so each system builds
+      # natively on its own Depot runner.
+      matrix:
+        include:
+          - system: x86_64-linux
+            runner: depot-ubuntu-24.04-64
+            platform: linux/amd64
+          - system: aarch64-linux
+            runner: depot-ubuntu-24.04-arm-64
+            platform: linux/arm64
+          - system: aarch64-darwin
+            runner: depot-macos-latest
+            platform: darwin/arm64
+    # Matrix legs share one outputs map (last writer per key wins), so each
+    # leg writes only its own digest_<system> key; publish-index reads all
+    # three.
+    outputs:
+      digest_x86_64-linux: ${{ steps.push.outputs.digest_x86_64-linux }}
+      digest_aarch64-linux: ${{ steps.push.outputs.digest_aarch64-linux }}
+      digest_aarch64-darwin: ${{ steps.push.outputs.digest_aarch64-darwin }}
     steps:
       - *checkout
       - *nix-setup
-      - name: Build docs site
-        run: nix build .#docs --out-link result-docs --print-build-logs
-      - name: Assemble publish directory
+      # publish-oci prints the pushed manifest digest as its only stdout
+      # line, so the command substitution below is the entire interface
+      # between the app and this workflow.
+      - name: Assemble and push platform manifest
+        id: push
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          # Dereference the read-only /nix/store symlink into a writable dir. The
-          # tree is rustdoc's output as-is: its generated multi-crate index.html
-          # at the root plus the per-crate dirs - nothing is added or rewritten.
-          cp -rL result-docs _site
-      - uses: actions/upload-pages-artifact@v5
+          digest=$(nix run .#publish-oci -- \
+            ghcr.io/oslaboratory/gha.nix/cache "${{ matrix.system }}" "${{ matrix.platform }}")
+          echo "digest=$digest" >>"$GITHUB_OUTPUT"
+          echo "digest_${{ matrix.system }}=$digest" >>"$GITHUB_OUTPUT"
+      # Attest the *platform manifest* digest so a consumer can
+      # `gh attestation verify oci://ghcr.io/oslaboratory/gha.nix/cache@<digest>
+      # --repo oslaboratory/gha.nix` before importing the closure.
+      - name: Attest platform manifest provenance
+        uses: actions/attest-build-provenance@v4
         with:
-          path: _site
+          subject-name: oslaboratory/gha.nix/cache
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
 
-  # Deploy the uploaded artifact. Just calls the Pages service, so it needs no
-  # checkout, Nix, or build tooling - the smallest runner suffices (and with only
-  # a `uses:` step it never invokes the workflow's default nix-develop shell).
-  pages-deploy:
-    needs: pages-build
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    runs-on: depot-ubuntu-22.04
-    # Token scopes the Pages deployment needs, scoped to THIS job alone so the
-    # workflow's top-level `contents: read` default is never broadened: `pages:
-    # write` to publish and `id-token: write` for the OIDC token `deploy-pages`
-    # exchanges with the Pages service. `contents: read` mirrors the default.
+  # Fan-in: the single multi-arch `latest` index over the three platform
+  # manifests just pushed (assembled by `apps.<system>.publish-oci-index`,
+  # nix/lib/dist.nix). Consumers resolve `latest` (or digest-pin the index;
+  # renovate auto-bumps pinned digests) and pick their platform entry.
+  publish-index:
+    needs: publish
+    runs-on: depot-ubuntu-24.04-arm-64
     permissions:
-      pages: write
-      id-token: write
       contents: read
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
-    # Serialize Pages deployments with a job-level group so it doesn't ride the
-    # workflow-level CI concurrency (which cancels-in-progress): let a running
-    # deployment finish so the live site is never left half-published.
-    concurrency:
-      group: pages
-      cancel-in-progress: false
+      packages: write # ghcr.io index push
+      id-token: write # OIDC for the signed provenance attestation
+      attestations: write # actions/attest-build-provenance
     steps:
-      - id: deployment
-        uses: actions/deploy-pages@v5
+      - *checkout
+      - *nix-setup
+      - name: Create multi-arch index
+        id: index
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          digest=$(nix run .#publish-oci-index -- \
+            ghcr.io/oslaboratory/gha.nix/cache latest \
+            "${{ needs.publish.outputs.digest_x86_64-linux }}" \
+            "${{ needs.publish.outputs.digest_aarch64-linux }}" \
+            "${{ needs.publish.outputs.digest_aarch64-darwin }}")
+          echo "digest=$digest" >>"$GITHUB_OUTPUT"
+      - name: Attest index provenance
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-name: oslaboratory/gha.nix/cache
+          subject-digest: ${{ steps.index.outputs.digest }}
+          push-to-registry: true

@@ -3,6 +3,7 @@
 inputs.flake-parts.lib.mkFlake { inherit inputs; } {
   imports = [
     ../nixpkgs
+    ./dist.nix
     ./rust
     ./security
     ./tools

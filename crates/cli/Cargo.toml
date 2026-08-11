@@ -10,6 +10,17 @@ path = "src/main.rs"
 [lints]
 workspace = true
 
+# PGO training workload (consumed by nix/lib/rust/packages.nix): the hidden
+# `selftest` subcommand exercises the real hot paths -- NAR encode, zstd,
+# sha256, the hyper server surface, and the backend upload/download client
+# -- fully in-process, with no network and no GHA credentials, and exits
+# non-zero on any mismatch so a broken workload fails the build.
+[[package.metadata.pgo.gha-cache.runs]]
+args = ["selftest"]
+
 [dependencies]
 anyhow = { workspace = true }
-clap = { workspace = true, features = ["derive"] }
+clap = { workspace = true, features = ["derive", "env"] }
+gha-cache-daemon = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["rt", "net", "time"] }
