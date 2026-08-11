@@ -41,7 +41,7 @@ jobs:
       packages: ${{ steps.prepare.outputs.packages }}
     steps:
       - &checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - &nix-setup
         uses: ./
         with:
@@ -141,7 +141,7 @@ jobs:
         run: nix build ".#${{ matrix.attr }}" --out-link result-check --print-build-logs
       # Some checks (e.g. coverage) emit reports into their output; publish them
       # when present. Checks that produce nothing are silently skipped.
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
           name: ${{ matrix.attr }}
           path: result-check/
@@ -154,7 +154,7 @@ jobs:
       # excluded by construction of that whitelist.
       - name: Upload coverage to GitHub Code Quality
         if: matrix.attr == 'checks.aarch64-linux.coverage' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))
-        uses: actions/upload-code-coverage@v1
+        uses: actions/upload-code-coverage@1c15be36fc3733ba839b1dd643bd9556e4426dc1 # v1
         with:
           file: result-check/cobertura.xml
           language: Rust
@@ -194,7 +194,7 @@ jobs:
         run: |
           nix build ".#packages.${{ matrix.system }}.${{ matrix.name }}" --out-link result-pkg
           nix-store --export $(nix-store -qR result-pkg) | xz -T0 >"${{ matrix.name }}-${{ matrix.system }}.closure.xz"
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
           name: ${{ matrix.name }}-${{ matrix.system }}
           path: ${{ matrix.name }}-${{ matrix.system }}.closure.xz
@@ -205,7 +205,7 @@ jobs:
         if: matrix.security.sbom
         run: nix build ".#packages.${{ matrix.system }}.${{ matrix.name }}.security.sbom" --out-link result-sbom
       - if: matrix.security.sbom
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
           name: ${{ matrix.name }}-sbom-${{ matrix.system }}
           path: result-sbom/
@@ -214,7 +214,7 @@ jobs:
         if: matrix.security.provenance
         run: nix build ".#packages.${{ matrix.system }}.${{ matrix.name }}.security.provenance" --out-link result-prov
       - if: matrix.security.provenance
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
           name: ${{ matrix.name }}-provenance-${{ matrix.system }}
           path: result-prov/provenance.json
@@ -227,12 +227,12 @@ jobs:
         if: matrix.security.sbom
         run: nix run ".#packages.${{ matrix.system }}.${{ matrix.name }}.security.sarif" > grype.sarif
       - if: matrix.security.sbom
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
           name: ${{ matrix.name }}-sarif-${{ matrix.system }}
           path: grype.sarif
       - if: matrix.security.sbom
-        uses: github/codeql-action/upload-sarif@v4
+        uses: github/codeql-action/upload-sarif@5595ccaf912efad79be6eef63a5619ff05969be3 # v4
         with:
           sarif_file: grype.sarif
           category: grype-${{ matrix.name }}-${{ matrix.system }}
@@ -259,7 +259,7 @@ jobs:
       # The canonical package is PGO-optimized; this attestation covers the
       # shipped (PGO) binaries directly.
       - name: Attest ${{ matrix.name }} build provenance
-        uses: actions/attest-build-provenance@v4
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
         with:
           # Attest every executable installed by the package (glob expanded by
           # the action), so multi-binary packages are fully covered.
@@ -360,7 +360,7 @@ jobs:
           printf '%s\n' "$digest" >"${{ matrix.system }}.digest"
       # Matrix job outputs collide nondeterministically at fan-in. Persist each
       # platform digest as a uniquely named one-line artifact instead.
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
           name: oci-manifest-${{ matrix.system }}
           path: ${{ matrix.system }}.digest
@@ -369,7 +369,7 @@ jobs:
       # `gh attestation verify oci://ghcr.io/oslaboratory/gha.nix/cache@<digest>
       # --repo oslaboratory/gha.nix` before importing the closure.
       - name: Attest platform manifest provenance
-        uses: actions/attest-build-provenance@v4
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
         with:
           # Fully qualified: the attest action parses the first path segment
           # as the registry, so a bare `oslaboratory/...` sends it looking for
@@ -394,7 +394,7 @@ jobs:
     steps:
       - *checkout
       - *nix-setup
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
         with:
           pattern: oci-manifest-*
           path: manifest-digests
@@ -412,7 +412,7 @@ jobs:
             "$x86_64_linux" "$aarch64_linux" "$aarch64_darwin")
           echo "digest=$digest" >>"$GITHUB_OUTPUT"
       - name: Attest index provenance
-        uses: actions/attest-build-provenance@v4
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
         with:
           subject-name: ghcr.io/oslaboratory/gha.nix/cache
           subject-digest: ${{ steps.index.outputs.digest }}
@@ -446,7 +446,7 @@ jobs:
     steps:
       - *checkout
       - *nix-setup
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
         with:
           pattern: oci-manifest-*
           path: manifest-digests

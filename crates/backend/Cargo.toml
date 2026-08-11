@@ -9,7 +9,7 @@ workspace = true
 [dependencies]
 # Named so block ids and chunk buffers can use the exact types already in the
 # dependency graph (reqwest/hyper pull both in); zero new compile units.
-bytes = "1"
+bytes = "1.12.1"
 data-encoding = { workspace = true }
 gha-cache-nar = { workspace = true }
 reqwest = { workspace = true }
@@ -24,7 +24,7 @@ tracing = { workspace = true }
 http-body-util = { workspace = true }
 # Test-only: poison-free locks for the in-process mock cache service
 # (project rule rs-parking-lot; not a workspace dep by design).
-parking_lot = "0.12"
+parking_lot = "0.12.5"
 hyper = { workspace = true, features = ["http1", "server"] }
 hyper-util = { workspace = true, features = ["tokio"] }
 tokio = { workspace = true, features = ["full"] }
