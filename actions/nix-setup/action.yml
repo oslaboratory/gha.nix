@@ -179,7 +179,28 @@ runs:
       with:
         determinate: false
         diagnostic-endpoint: ""
-        extra-conf: ${{ inputs.extra-conf }}
+        # Substitution tuning, chosen against measured runner topology
+        # (Depot fronts the Actions cache API with a local S3 proxy;
+        # GitHub-hosted tops out ~125 MB/s to Azure) -- substitution is
+        # IO-bound, so buy parallelism and keep the JIT cache visible:
+        #   http-connections 64 (default 25): parallel narinfo/NAR fetches
+        #     across cache.nixos.org + the local gha-cache daemon.
+        #   max-substitution-jobs 32 (default 16): more concurrent path
+        #     substitutions; saturates the proxy instead of the RTT.
+        #   download-buffer-size 128 MiB (default 64): smooths fast-network/
+        #     slow-decompress stalls; worst case 32 jobs x 128 MiB = 4 GiB
+        #     transient, fine on every runner in the fleet (>= 14 GB).
+        #   narinfo-cache-negative-ttl 0 (default 3600): the cache gains
+        #     entries DURING the run (hook uploads, sibling jobs racing on
+        #     shared deps); a 1 h negative cache would make nix rebuild a
+        #     path a sibling uploaded seconds ago. Misses re-query at
+        #     microseconds against the localhost daemon.
+        extra-conf: |
+          ${{ inputs.extra-conf }}
+          http-connections = 64
+          max-substitution-jobs = 32
+          download-buffer-size = 134217728
+          narinfo-cache-negative-ttl = 0
     # The installer writes vendor-specific settings (build-provenance-tags,
     # ...) into the system Nix config; vanilla Nix then warns on EVERY
     # invocation, polluting every job log. Ask the running Nix which settings
