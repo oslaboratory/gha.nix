@@ -8,8 +8,13 @@ on:
   workflow_dispatch:
 
 # Default to read-only; jobs opt into the extra scopes they actually need.
+# packages: read is fleet-wide: every job's nix-setup pulls the cache
+# artifact from ghcr.io, and a token without it gets 403 -- which the
+# resolve step must treat as never-published (bootstrap), silently
+# skipping the cache.
 permissions:
   contents: read
+  packages: read
 
 concurrency:
   group: delivery-${{ github.ref }}
@@ -143,6 +148,7 @@ jobs:
       contents: read
       code-quality: write # coverage upload (only the coverage entry uses it)
       pull-requests: read # push-event PR lookup by the upload action
+      packages: read # nix-setup pulls the cache artifact from ghcr.io
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.prepare.outputs.checks) }}
@@ -193,6 +199,7 @@ jobs:
       attestations: write # actions/attest-build-provenance
       security-events: write # code-scanning SARIF upload
       actions: read # codeql-action reads workflow-run metadata
+      packages: read # nix-setup pulls the cache artifact from ghcr.io
     env:
       GITHUB_TOKEN: ${{ github.token }}
     strategy:
