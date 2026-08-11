@@ -31,7 +31,7 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 zstd = "0.13.3"
 # Raw io_uring bindings for the optional Linux file-read fast path. Runtime
 # probing selects a blocking pread fallback when unavailable.
-io-uring = "0.7.13"
+io-uring = "0.7.14"
 gha-cache-backend = { path = "crates/backend" }
 gha-cache-cli = { path = "crates/cli" }
 gha-cache-daemon = { path = "crates/daemon" }
