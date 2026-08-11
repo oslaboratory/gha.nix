@@ -296,13 +296,15 @@ fn report_bring_up(
     } else {
         format!("enforce={enforce}")
     };
-    github::notice(
-        "gha.nix cache bring-up",
-        &format!(
-            "{phase_line} total={} budget={budget_ms}ms mode={mode} ({enforcement})",
-            fmt_ms(total)
-        ),
+    let notice = format!(
+        "{phase_line} total={} budget={budget_ms}ms mode={mode} ({enforcement})",
+        fmt_ms(total)
     );
+    if github::Annotations::from_env().notices() {
+        github::notice("gha.nix cache bring-up", &notice);
+    } else {
+        println!("gha.nix cache bring-up: {notice}");
+    }
 
     let names = phases.map(|(name, _)| name).join(" | ");
     let values = phases.map(|(_, v)| fmt_ms(v)).join(" | ");
@@ -595,6 +597,7 @@ struct NarinfoMetrics {
     count: u64,
     hits: u64,
     misses: u64,
+    upstream: u64,
     latency_ms: Percentiles,
 }
 
@@ -687,10 +690,11 @@ fn fmt_percentiles(p: &Percentiles) -> String {
 fn write_metrics_summary(m: &Metrics) -> anyhow::Result<()> {
     let env = |name: &str| env_value(name).unwrap_or_else(|| "?".to_owned());
     let ni = &m.serve.narinfo;
-    let hit_rate = if ni.count == 0 {
+    let classified = ni.hits + ni.misses;
+    let hit_rate = if classified == 0 {
         "n/a".to_owned()
     } else {
-        format!("{:.1}%", 100.0 * as_f64(ni.hits) / as_f64(ni.count))
+        format!("{:.1}%", 100.0 * as_f64(ni.hits) / as_f64(classified))
     };
     let up = &m.upload;
     let ratio = if up.bytes_compressed == 0 {
@@ -716,10 +720,11 @@ fn write_metrics_summary(m: &Metrics) -> anyhow::Result<()> {
             "| substitution | count | outcome | p50 | p90 | p99 |".to_owned(),
             "| --- | --- | --- | --- | --- | --- |".to_owned(),
             format!(
-                "| narinfo | {} | {} hits / {} misses ({hit_rate} hit rate) | {} | {} | {} |",
+                "| narinfo | {} | {} hits / {} misses / {} upstream skips ({hit_rate} hit rate) | {} | {} | {} |",
                 ni.count,
                 ni.hits,
                 ni.misses,
+                ni.upstream,
                 fmt_p(ni.latency_ms.p50),
                 fmt_p(ni.latency_ms.p90),
                 fmt_p(ni.latency_ms.p99)

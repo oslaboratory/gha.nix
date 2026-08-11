@@ -156,6 +156,12 @@ impl Annotations {
     pub fn warnings(self) -> bool {
         self == Self::Warnings
     }
+
+    /// Whether `::notice::` annotations are enabled.
+    #[must_use]
+    pub fn notices(self) -> bool {
+        self == Self::Warnings
+    }
 }
 
 /// Log level resolution, in GitHub's official precedence: an explicit
@@ -476,5 +482,8 @@ mod tests {
         assert_eq!(Annotations::parse(Some("warnings")), Annotations::Warnings);
         assert_eq!(Annotations::parse(Some("junk")), Annotations::Warnings);
         assert_eq!(Annotations::parse(None), Annotations::Warnings);
+        assert!(!Annotations::Off.notices());
+        assert!(!Annotations::Errors.notices());
+        assert!(Annotations::Warnings.notices());
     }
 }

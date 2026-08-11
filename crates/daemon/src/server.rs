@@ -24,6 +24,7 @@ use tokio::sync::{mpsc, watch};
 
 use gha_cache_nar::{NarInfo, StorePath};
 
+use crate::metrics::NarinfoOutcome;
 use crate::pipeline::{self, PreparedUpload};
 use crate::spool::{NarEncoding, SpooledNar};
 use crate::state;
@@ -135,20 +136,19 @@ async fn handle(daemon: Arc<crate::Daemon>, req: Request<Incoming>) -> Response<
         (&Method::GET, "/api/status") => api_status(&daemon),
         (&Method::GET, "/api/metrics") => api_metrics(&daemon, &req),
         (&Method::POST, "/api/enqueue") => {
-            // The hook's target: invocation count + latency.
             let started = Instant::now();
             let response = api_enqueue(&daemon, req).await;
-            daemon.metrics.hook_served(started.elapsed());
+            if response.status() != StatusCode::UNAUTHORIZED {
+                daemon.metrics.hook_served(started.elapsed());
+            }
             response
         }
         (&Method::POST, "/api/drain") => api_drain(&daemon, req).await,
         (&Method::GET | &Method::HEAD, p) => {
             if let Some(hash) = narinfo_hash(p) {
                 let started = Instant::now();
-                let response = get_narinfo(&daemon, hash, head).await;
-                daemon
-                    .metrics
-                    .narinfo_served(response.status().as_u16(), started.elapsed());
+                let (response, outcome) = get_narinfo(&daemon, hash, head).await;
+                daemon.metrics.narinfo_served(outcome, started.elapsed());
                 response
             } else if let Some(name) = p.strip_prefix("/nar/") {
                 // Latency here is time to response headers; the body
@@ -186,37 +186,50 @@ fn is_nix_base32_byte(b: u8) -> bool {
     b.is_ascii_digit() || (b.is_ascii_lowercase() && !matches!(b, b'e' | b'o' | b't' | b'u'))
 }
 
-async fn get_narinfo(daemon: &crate::Daemon, hash: &str, head: bool) -> Response<ResponseBody> {
+async fn get_narinfo(
+    daemon: &crate::Daemon,
+    hash: &str,
+    head: bool,
+) -> (Response<ResponseBody>, NarinfoOutcome) {
     if let Some(text) = daemon.local_narinfos.read().await.get(hash) {
-        return text_response(StatusCode::OK, text.clone(), head);
+        return (
+            text_response(StatusCode::OK, text.clone(), head),
+            NarinfoOutcome::Hit,
+        );
     }
     if let Some(at) = daemon.negative.read().await.get(hash)
         && at.elapsed() < NEGATIVE_TTL
     {
-        return not_found();
+        return (not_found(), NarinfoOutcome::Miss);
     }
     if daemon.upstream.has(hash).await {
-        // Present upstream: report a miss so `nix copy` never ingests the
-        // nixpkgs closure through this cache.
+        // Present upstream: report a miss to Nix so `nix copy` never ingests
+        // the nixpkgs closure through this cache; telemetry distinguishes it.
         tracing::debug!(%hash, "narinfo served as 404: upstream already has it");
-        return not_found();
+        return (not_found(), NarinfoOutcome::Upstream);
     }
     match daemon.lookup_found(hash).await {
-        Ok(Some(entry)) => text_response(StatusCode::OK, entry.header.narinfo.to_string(), head),
+        Ok(Some(entry)) => (
+            text_response(StatusCode::OK, entry.header.narinfo.to_string(), head),
+            NarinfoOutcome::Hit,
+        ),
         Ok(None) => {
             daemon
                 .negative
                 .write()
                 .await
                 .insert(hash.to_owned(), Instant::now());
-            not_found()
+            (not_found(), NarinfoOutcome::Miss)
         }
         Err(e) => {
             tracing::warn!(%hash, error = %e, "backend lookup failed");
-            text_response(
-                StatusCode::BAD_GATEWAY,
-                format!("backend lookup failed: {e}\n"),
-                head,
+            (
+                text_response(
+                    StatusCode::BAD_GATEWAY,
+                    format!("backend lookup failed: {e}\n"),
+                    head,
+                ),
+                NarinfoOutcome::Error,
             )
         }
     }

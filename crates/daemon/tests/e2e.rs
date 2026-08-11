@@ -475,6 +475,11 @@ async fn assert_run_metrics(http: &reqwest::Client, base: &str, token: &str) {
             "{pointer} < {floor}: {metrics}"
         );
     }
+    assert_eq!(
+        metrics["hook"]["invocations"].as_u64(),
+        Some(1),
+        "unauthorized probes must not count: {metrics}"
+    );
     assert!(
         metrics["upload"]["durable_ms"]["max"].as_f64().unwrap() >= 1.0,
         "metrics: {metrics}"

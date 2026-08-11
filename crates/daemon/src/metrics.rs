@@ -143,6 +143,15 @@ fn percentile(counts: &[u64; BUCKETS], total: u64, max: u64, q: f64) -> f64 {
     max as f64
 }
 
+/// Why a narinfo request finished with its response status.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NarinfoOutcome {
+    Hit,
+    Miss,
+    Upstream,
+    Error,
+}
+
 /// All daemon metrics; every field is a relaxed atomic or a lock-free
 /// histogram, so instrumented hot paths pay one `fetch_add` per event.
 #[derive(Debug)]
@@ -153,8 +162,10 @@ pub struct Metrics {
     pub narinfo_count: AtomicU64,
     /// Narinfo requests answered 200.
     pub narinfo_hits: AtomicU64,
-    /// Narinfo requests answered 404.
+    /// Backend lookup misses, excluding deliberate upstream cutoffs.
     pub narinfo_misses: AtomicU64,
+    /// Narinfo requests deliberately skipped because the upstream cache has them.
+    pub narinfo_upstream: AtomicU64,
     /// Narinfo handler latency.
     pub narinfo_latency: Histogram,
     /// `GET|HEAD /nar/...` requests served.
@@ -190,6 +201,7 @@ impl Default for Metrics {
             narinfo_count: AtomicU64::new(0),
             narinfo_hits: AtomicU64::new(0),
             narinfo_misses: AtomicU64::new(0),
+            narinfo_upstream: AtomicU64::new(0),
             narinfo_latency: Histogram::default(),
             nar_count: AtomicU64::new(0),
             nar_bytes_out: AtomicU64::new(0),
@@ -208,15 +220,19 @@ impl Default for Metrics {
 }
 
 impl Metrics {
-    /// One narinfo request served: 200 counts as a hit, 404 as a miss;
-    /// other statuses (502 backend failures) count in `count` only.
-    pub fn narinfo_served(&self, status: u16, elapsed: Duration) {
+    /// One narinfo request served, classified independently from its HTTP status.
+    pub(crate) fn narinfo_served(&self, outcome: NarinfoOutcome, elapsed: Duration) {
         self.narinfo_count.fetch_add(1, Ordering::Relaxed);
-        match status {
-            200 => self.narinfo_hits.fetch_add(1, Ordering::Relaxed),
-            404 => self.narinfo_misses.fetch_add(1, Ordering::Relaxed),
-            _ => 0,
-        };
+        match outcome {
+            NarinfoOutcome::Hit => &self.narinfo_hits,
+            NarinfoOutcome::Miss => &self.narinfo_misses,
+            NarinfoOutcome::Upstream => &self.narinfo_upstream,
+            NarinfoOutcome::Error => {
+                self.narinfo_latency.record_duration(elapsed);
+                return;
+            }
+        }
+        .fetch_add(1, Ordering::Relaxed);
         self.narinfo_latency.record_duration(elapsed);
     }
 
@@ -293,6 +309,7 @@ impl Metrics {
                     "count": load(&self.narinfo_count),
                     "hits": load(&self.narinfo_hits),
                     "misses": load(&self.narinfo_misses),
+                    "upstream": load(&self.narinfo_upstream),
                     "latency_ms": self.narinfo_latency.snapshot(),
                 },
                 "nar": {
@@ -381,9 +398,10 @@ mod tests {
     #[test]
     fn report_serializes_to_the_frozen_contract_shape() {
         let metrics = Metrics::default();
-        metrics.narinfo_served(200, Duration::from_millis(3));
-        metrics.narinfo_served(404, Duration::from_millis(1));
-        metrics.narinfo_served(502, Duration::from_millis(1));
+        metrics.narinfo_served(NarinfoOutcome::Hit, Duration::from_millis(3));
+        metrics.narinfo_served(NarinfoOutcome::Miss, Duration::from_millis(1));
+        metrics.narinfo_served(NarinfoOutcome::Upstream, Duration::from_millis(1));
+        metrics.narinfo_served(NarinfoOutcome::Error, Duration::from_millis(1));
         metrics.nar_served(Duration::from_millis(2));
         metrics.nar_bytes(4096);
         metrics.hook_served(Duration::from_millis(1));
@@ -412,6 +430,7 @@ mod tests {
             "/serve/narinfo/count",
             "/serve/narinfo/hits",
             "/serve/narinfo/misses",
+            "/serve/narinfo/upstream",
             "/serve/narinfo/latency_ms/p50",
             "/serve/narinfo/latency_ms/p90",
             "/serve/narinfo/latency_ms/p99",
@@ -436,9 +455,10 @@ mod tests {
             assert!(value.pointer(pointer).is_some(), "missing {pointer}");
         }
 
-        assert_eq!(value["serve"]["narinfo"]["count"], 3);
+        assert_eq!(value["serve"]["narinfo"]["count"], 4);
         assert_eq!(value["serve"]["narinfo"]["hits"], 1);
         assert_eq!(value["serve"]["narinfo"]["misses"], 1);
+        assert_eq!(value["serve"]["narinfo"]["upstream"], 1);
         assert_eq!(value["serve"]["nar"]["bytes_out"], 4096);
         assert_eq!(value["upload"]["uploaded"], 1);
         assert_eq!(value["upload"]["already_present"], 2);
