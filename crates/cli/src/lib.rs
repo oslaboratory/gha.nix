@@ -169,11 +169,10 @@ pub fn run(cli: Cli) -> anyhow::Result<()> {
         Command::Hook(args) => {
             let out_paths = std::env::var("OUT_PATHS").unwrap_or_default();
             let drv_path = std::env::var("DRV_PATH").ok();
-            match hook::run_hook(&args.state_file, &out_paths, drv_path.as_deref()) {
-                hook::HookOutcome::Enqueued | hook::HookOutcome::Nothing => {}
-                hook::HookOutcome::Failed(reason) => {
-                    eprintln!("gha-cache hook: enqueue failed (recorded): {reason}");
-                }
+            if let hook::HookOutcome::Failed(reason) =
+                hook::run_hook(&args.state_file, &out_paths, drv_path.as_deref())
+            {
+                eprintln!("gha-cache hook: enqueue failed (recorded): {reason}");
             }
             Ok(())
         }

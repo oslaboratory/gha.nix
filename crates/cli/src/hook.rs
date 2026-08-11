@@ -59,8 +59,8 @@ fn try_enqueue(state_file: &Path, paths: &[&str], drv_path: Option<&str>) -> Res
         .map_err(|e| format!("building HTTP client: {e}"))?;
     runtime
         .block_on(control.enqueue(paths, drv_path))
-        .map_err(|e| format!("POST /api/enqueue: {e}"))?;
-    Ok(())
+        .map(drop)
+        .map_err(|e| format!("POST /api/enqueue: {e}"))
 }
 
 /// Append one line to `<state_file>.hook-failures`; the daemon counts

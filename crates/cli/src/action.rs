@@ -146,13 +146,9 @@ fn sudo(args: &[&str]) -> anyhow::Result<()> {
 }
 
 /// Write `content` to root-owned `path` via `sudo tee`.
-fn sudo_write(path: &str, content: &str, append: bool) -> anyhow::Result<()> {
-    let mut cmd = Command::new("sudo");
-    cmd.arg("tee");
-    if append {
-        cmd.arg("-a");
-    }
-    let mut child = cmd
+fn sudo_write(path: &str, content: &str) -> anyhow::Result<()> {
+    let mut child = Command::new("sudo")
+        .arg("tee")
         .arg(path)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
@@ -225,8 +221,7 @@ pub fn start(args: &ActionStartArgs) -> anyhow::Result<()> {
     }
     // Spawned, never waited on: the daemon outlives this step and is
     // terminated by `action-stop` in the post phase.
-    let child = daemon.spawn().context("spawning gha-cache daemon")?;
-    drop(child);
+    daemon.spawn().context("spawning gha-cache daemon")?;
     let t_spawned = epoch_ms();
 
     let state = wait_ready(&state_file, START_BUDGET, &log_path)?;
@@ -478,7 +473,7 @@ fn install_post_build_hook(binary: &Path, state_file: &Path) -> anyhow::Result<(
         binary.display(),
         state_file.display()
     );
-    sudo_write(HOOK_SCRIPT, &script, false)?;
+    sudo_write(HOOK_SCRIPT, &script)?;
     sudo(&["chmod", "0755", HOOK_SCRIPT])?;
     append_user_nix_conf(&format!("post-build-hook = {HOOK_SCRIPT}"))
 }
