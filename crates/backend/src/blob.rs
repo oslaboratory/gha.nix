@@ -15,7 +15,7 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
-use crate::retry::RetryPolicy;
+use crate::retry;
 use crate::{BackendError, redact_sas};
 
 /// Default single-shot cutoff: the toolkit's `maxSingleShotSize` (128 MiB).
@@ -31,25 +31,14 @@ const MS_VERSION: &str = "2025-01-05";
 /// characters pass through). Base64 block ids contain `+`, `/`, `=` which
 /// MUST be encoded inside `blockid=`.
 fn encode_query_component(raw: &str) -> String {
+    use std::fmt::Write as _;
     let mut out = String::with_capacity(raw.len() * 3);
     for byte in raw.bytes() {
         match byte {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
                 out.push(char::from(byte));
             }
-            other => {
-                out.push('%');
-                out.push(
-                    char::from_digit(u32::from(other >> 4), 16)
-                        .expect("nibble")
-                        .to_ascii_uppercase(),
-                );
-                out.push(
-                    char::from_digit(u32::from(other & 0xf), 16)
-                        .expect("nibble")
-                        .to_ascii_uppercase(),
-                );
-            }
+            other => write!(out, "%{other:02X}").expect("String write never fails"),
         }
     }
     out
@@ -105,8 +94,6 @@ pub struct BlobWriter {
     pub block_size: usize,
     /// Maximum concurrently in-flight `Put Block` requests (default 8).
     pub max_in_flight: usize,
-    /// Retry policy for each individual HTTP operation.
-    policy: RetryPolicy,
 }
 
 impl BlobWriter {
@@ -118,7 +105,6 @@ impl BlobWriter {
             single_shot_max: SINGLE_SHOT_MAX,
             block_size: BLOCK_SIZE,
             max_in_flight: MAX_IN_FLIGHT,
-            policy: RetryPolicy,
         }
     }
 
@@ -162,18 +148,16 @@ impl BlobWriter {
             bytes = total_len,
             "put blob (single shot)"
         );
-        let resp = self
-            .policy
-            .run("PutBlob", || {
-                self.client
-                    .put(sas_url)
-                    .header("x-ms-blob-type", "BlockBlob")
-                    .header("x-ms-version", MS_VERSION)
-                    .header("Content-Type", "application/octet-stream")
-                    .body(data.clone())
-                    .send()
-            })
-            .await?;
+        let resp = retry::run("PutBlob", || {
+            self.client
+                .put(sas_url)
+                .header("x-ms-blob-type", "BlockBlob")
+                .header("x-ms-version", MS_VERSION)
+                .header("Content-Type", "application/octet-stream")
+                .body(data.clone())
+                .send()
+        })
+        .await?;
         expect_2xx(&resp, "put blob")
     }
 
@@ -224,24 +208,22 @@ impl BlobWriter {
             }
             sent += data.len() as u64;
             let id = block_id(ids.len() as u64);
-            ids.push(id.clone());
             let client = self.client.clone();
-            let policy = self.policy;
             let url = with_params(
                 sas_url,
                 &format!("comp=block&blockid={}", encode_query_component(&id)),
             );
+            ids.push(id);
             tasks.spawn(async move {
                 let _permit = permit;
-                let resp = policy
-                    .run("PutBlock", || {
-                        client
-                            .put(url.as_str())
-                            .header("x-ms-version", MS_VERSION)
-                            .body(data.clone())
-                            .send()
-                    })
-                    .await?;
+                let resp = retry::run("PutBlock", || {
+                    client
+                        .put(url.as_str())
+                        .header("x-ms-version", MS_VERSION)
+                        .body(data.clone())
+                        .send()
+                })
+                .await?;
                 expect_2xx(&resp, "put block")
             });
         }
@@ -266,17 +248,15 @@ impl BlobWriter {
             blocks = ids.len(),
             "put block list"
         );
-        let resp = self
-            .policy
-            .run("PutBlockList", || {
-                self.client
-                    .put(with_params(sas_url, "comp=blocklist"))
-                    .header("x-ms-version", MS_VERSION)
-                    .header("Content-Type", "application/xml")
-                    .body(xml.clone())
-                    .send()
-            })
-            .await?;
+        let resp = retry::run("PutBlockList", || {
+            self.client
+                .put(with_params(sas_url, "comp=blocklist"))
+                .header("x-ms-version", MS_VERSION)
+                .header("Content-Type", "application/xml")
+                .body(xml.clone())
+                .send()
+        })
+        .await?;
         expect_2xx(&resp, "put block list")
     }
 }
@@ -319,18 +299,13 @@ fn expect_2xx(resp: &reqwest::Response, context: &'static str) -> Result<(), Bac
 #[derive(Clone, Debug)]
 pub struct BlobReader {
     client: reqwest::Client,
-    /// Retry policy for each GET.
-    policy: RetryPolicy,
 }
 
 impl BlobReader {
     /// Wrap a pooled token-free client.
     #[must_use]
     pub fn new(client: reqwest::Client) -> Self {
-        Self {
-            client,
-            policy: RetryPolicy,
-        }
+        Self { client }
     }
 
     /// Ranged GET of `range` (half-open, exclusive end; sent as the
@@ -360,15 +335,13 @@ impl BlobReader {
 
     async fn get_inner(&self, sas_url: &str, range: String) -> Result<ByteStream, BackendError> {
         tracing::debug!(url = redact_sas(sas_url), %range, "get blob");
-        let resp = self
-            .policy
-            .run("GetBlob", || {
-                self.client
-                    .get(sas_url)
-                    .header("Range", range.clone())
-                    .send()
-            })
-            .await?;
+        let resp = retry::run("GetBlob", || {
+            self.client
+                .get(sas_url)
+                .header("Range", range.clone())
+                .send()
+        })
+        .await?;
         let status = resp.status().as_u16();
         if !matches!(status, 200 | 206) {
             return Err(BackendError::Blob {

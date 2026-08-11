@@ -243,19 +243,19 @@ struct BlobRequest {
     body: Bytes,
 }
 
-fn handle_blob(state: &MockState, req: &BlobRequest) -> Response<Full<Bytes>> {
+fn handle_blob(state: &MockState, req: BlobRequest) -> Response<Full<Bytes>> {
     let BlobRequest {
         name,
+        method,
+        query,
         blob_type,
         content_type,
         range,
         auth,
         body,
-        ..
     } = req;
-    let auth = *auth;
-    let params = query_params(&req.query);
-    match (req.method.as_str(), params.get("comp").map(String::as_str)) {
+    let params = query_params(&query);
+    match (method.as_str(), params.get("comp").map(String::as_str)) {
         ("PUT", Some("block")) => {
             let blockid = params.get("blockid").cloned().unwrap_or_default();
             state.record(Event::PutBlock {
@@ -266,7 +266,7 @@ fn handle_blob(state: &MockState, req: &BlobRequest) -> Response<Full<Bytes>> {
             state
                 .blocks
                 .lock()
-                .entry(name.clone())
+                .entry(name)
                 .or_default()
                 .insert(blockid, body.to_vec());
             empty_response(StatusCode::CREATED)
@@ -275,10 +275,10 @@ fn handle_blob(state: &MockState, req: &BlobRequest) -> Response<Full<Bytes>> {
             let xml = String::from_utf8(body.to_vec()).unwrap();
             state.record(Event::PutBlockList {
                 auth,
-                content_type: content_type.clone(),
+                content_type,
                 body: xml.clone(),
             });
-            let staged = state.blocks.lock().remove(name).unwrap_or_default();
+            let staged = state.blocks.lock().remove(&name).unwrap_or_default();
             let mut assembled = Vec::new();
             for id in extract_latest_ids(&xml) {
                 assembled.extend_from_slice(
@@ -287,16 +287,16 @@ fn handle_blob(state: &MockState, req: &BlobRequest) -> Response<Full<Bytes>> {
                         .expect("blocklist references unstaged block"),
                 );
             }
-            state.blobs.lock().insert(name.clone(), assembled);
+            state.blobs.lock().insert(name, assembled);
             empty_response(StatusCode::CREATED)
         }
         ("PUT", None) => {
             state.record(Event::PutBlob {
                 auth,
-                blob_type: blob_type.clone(),
+                blob_type,
                 len: body.len(),
             });
-            state.blobs.lock().insert(name.clone(), body.to_vec());
+            state.blobs.lock().insert(name, body.to_vec());
             empty_response(StatusCode::CREATED)
         }
         ("GET", _) => {
@@ -305,10 +305,10 @@ fn handle_blob(state: &MockState, req: &BlobRequest) -> Response<Full<Bytes>> {
                 range: range.clone(),
             });
             let blobs = state.blobs.lock();
-            let Some(data) = blobs.get(name) else {
+            let Some(data) = blobs.get(&name) else {
                 return empty_response(StatusCode::NOT_FOUND);
             };
-            match range {
+            match &range {
                 Some(r) => {
                     let (start, end) = parse_range(r, data.len() as u64);
                     let slice = data
@@ -356,17 +356,19 @@ async fn handle(
         return Ok(handle_rpc(state, rpc, &body));
     }
     if let Some(name) = path.strip_prefix("/blob/") {
-        let blob_req = BlobRequest {
-            name: name.to_owned(),
-            method,
-            query,
-            blob_type,
-            content_type,
-            range,
-            auth,
-            body,
-        };
-        return Ok(handle_blob(state, &blob_req));
+        return Ok(handle_blob(
+            state,
+            BlobRequest {
+                name: name.to_owned(),
+                method,
+                query,
+                blob_type,
+                content_type,
+                range,
+                auth,
+                body,
+            },
+        ));
     }
     Ok(empty_response(StatusCode::NOT_FOUND))
 }

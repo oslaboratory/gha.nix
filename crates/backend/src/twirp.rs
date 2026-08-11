@@ -11,7 +11,7 @@ use std::fmt;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use crate::retry::RetryPolicy;
+use crate::retry;
 use crate::{BackendError, RunnerEnv};
 
 /// Twirp service prefix appended to `ACTIONS_RESULTS_URL`.
@@ -21,10 +21,13 @@ const SERVICE: &str = "twirp/github.actions.results.api.v1.CacheService/";
 /// in service logs.
 const USER_AGENT: &str = concat!("gha-cache/", env!("CARGO_PKG_VERSION"));
 
-/// `CreateCacheEntry` request. `metadata` is intentionally absent: the
-/// toolkit never sends it and scope is derived server-side from the token.
+/// Request body shared by `CreateCacheEntry` and `GetCacheEntryDownloadURL`
+/// (identical wire shape). `metadata` is intentionally absent: the toolkit
+/// never sends it and scope is derived server-side from the token.
+/// `restore_keys` is likewise absent: entries are content-addressed, so only
+/// exact-key lookups make sense.
 #[derive(Debug, Serialize)]
-pub struct CreateCacheEntryRequest<'a> {
+pub struct KeyVersionRequest<'a> {
     /// Cache key (`nix/v1/<hash-part>`).
     pub key: &'a str,
     /// Opaque exact-match discriminator; see the key-derived cache version.
@@ -68,15 +71,6 @@ pub struct FinalizeCacheEntryUploadResponse {
     /// Human-readable failure detail when `!ok`.
     #[serde(default)]
     pub message: String,
-}
-
-/// `GetCacheEntryDownloadURL` request.
-#[derive(Debug, Serialize)]
-pub struct GetCacheEntryDownloadURLRequest<'a> {
-    /// Cache key to look up.
-    pub key: &'a str,
-    /// Same version namespace as uploads.
-    pub version: &'a str,
 }
 
 /// `GetCacheEntryDownloadURL` response. `ok: false` is a MISS, not an error.
@@ -185,8 +179,6 @@ pub struct TwirpClient {
     http: reqwest::Client,
     base: String,
     token: String,
-    /// Retry policy applied to every RPC.
-    policy: RetryPolicy,
 }
 
 impl TwirpClient {
@@ -203,7 +195,6 @@ impl TwirpClient {
             http,
             base: env.results_url.clone(),
             token: env.token.clone(),
-            policy: RetryPolicy,
         })
     }
 
@@ -219,11 +210,8 @@ impl TwirpClient {
         key: &str,
         version: &str,
     ) -> Result<CreateCacheEntryResponse, BackendError> {
-        self.call(
-            "CreateCacheEntry",
-            &CreateCacheEntryRequest { key, version },
-        )
-        .await
+        self.call("CreateCacheEntry", &KeyVersionRequest { key, version })
+            .await
     }
 
     /// `FinalizeCacheEntryUpload`: seal the uploaded blob at its exact size.
@@ -263,7 +251,7 @@ impl TwirpClient {
     ) -> Result<GetCacheEntryDownloadURLResponse, BackendError> {
         self.call(
             "GetCacheEntryDownloadURL",
-            &GetCacheEntryDownloadURLRequest { key, version },
+            &KeyVersionRequest { key, version },
         )
         .await
     }
@@ -277,18 +265,16 @@ impl TwirpClient {
         let body = serde_json::to_vec(req)
             .map_err(|e| BackendError::InvalidResponse(format!("request encoding: {e}")))?;
         tracing::debug!(rpc = method, "twirp call");
-        let resp = self
-            .policy
-            .run(method, || {
-                self.http
-                    .post(&url)
-                    .bearer_auth(&self.token)
-                    .header("Content-Type", "application/json")
-                    .header("User-Agent", USER_AGENT)
-                    .body(body.clone())
-                    .send()
-            })
-            .await?;
+        let resp = retry::run(method, || {
+            self.http
+                .post(&url)
+                .bearer_auth(&self.token)
+                .header("Content-Type", "application/json")
+                .header("User-Agent", USER_AGENT)
+                .body(body.clone())
+                .send()
+        })
+        .await?;
         let status = resp.status().as_u16();
         let bytes = resp.bytes().await?;
         if (200..300).contains(&status) {
@@ -315,7 +301,7 @@ mod tests {
 
     #[test]
     fn requests_serialize_wire_fields() {
-        let json = serde_json::to_string(&CreateCacheEntryRequest {
+        let json = serde_json::to_string(&KeyVersionRequest {
             key: "nix/v1/abc",
             version: "deadbeef",
         })

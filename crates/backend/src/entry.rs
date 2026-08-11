@@ -369,13 +369,10 @@ impl CacheEntryClient {
         let header = write_packed_header(narinfo);
         let total = header.len() as u64 + nar_zstd_len;
         let body = header.as_slice().chain(nar_zstd);
-        if let Err(e) = self
-            .writer
+        self.writer
             .upload(&created.signed_upload_url, body, total)
             .await
-        {
-            return Err(self.noting_rate_limit(e));
-        }
+            .map_err(|e| self.noting_rate_limit(e))?;
 
         let finalized = match self
             .twirp

@@ -10,10 +10,6 @@ use std::time::{Duration, Instant};
 
 use crate::BackendError;
 
-/// Fixed retry policy for transient cache-service failures.
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct RetryPolicy;
-
 const ATTEMPTS: u32 = 5;
 const BASE_DELAY: Duration = Duration::from_millis(500);
 const FACTOR: u32 = 2;
@@ -36,64 +32,57 @@ fn parse_retry_after(resp: &reqwest::Response) -> Option<Duration> {
         .map(Duration::from_secs)
 }
 
-impl RetryPolicy {
-    /// Run `op` until it yields a non-retryable outcome.
-    ///
-    /// `op` is invoked per attempt and must build a fresh request each time
-    /// (reqwest requests are single-use). A 429 response short-circuits into
-    /// [`BackendError::RateLimited`]; any other non-retryable status is
-    /// returned to the caller for twirp/blob-specific handling.
-    ///
-    /// # Errors
-    ///
-    /// [`BackendError::Transport`] when the final attempt failed at the
-    /// transport layer, [`BackendError::RetriesExhausted`] when every attempt
-    /// hit a retryable status, [`BackendError::RateLimited`] on HTTP 429.
-    pub async fn run<F, Fut>(
-        &self,
-        op_name: &str,
-        mut op: F,
-    ) -> Result<reqwest::Response, BackendError>
-    where
-        F: FnMut() -> Fut,
-        Fut: Future<Output = Result<reqwest::Response, reqwest::Error>>,
-    {
-        let attempts = ATTEMPTS;
-        let mut delay = BASE_DELAY;
-        let mut last_status = 0_u16;
-        for attempt in 1..=attempts {
-            match op().await {
-                Ok(resp) => {
-                    let status = resp.status().as_u16();
-                    if status == 429 {
-                        let retry_after = parse_retry_after(&resp);
-                        tracing::warn!(op = op_name, ?retry_after, "rate limited (429)");
-                        return Err(BackendError::RateLimited { retry_after });
-                    }
-                    if !is_retryable_status(status) {
-                        return Ok(resp);
-                    }
-                    last_status = status;
-                    tracing::warn!(op = op_name, status, attempt, "retryable status");
+/// Run `op` until it yields a non-retryable outcome.
+///
+/// `op` is invoked per attempt and must build a fresh request each time
+/// (reqwest requests are single-use). A 429 response short-circuits into
+/// [`BackendError::RateLimited`]; any other non-retryable status is
+/// returned to the caller for twirp/blob-specific handling.
+///
+/// # Errors
+///
+/// [`BackendError::Transport`] when the final attempt failed at the
+/// transport layer, [`BackendError::RetriesExhausted`] when every attempt
+/// hit a retryable status, [`BackendError::RateLimited`] on HTTP 429.
+pub(crate) async fn run<F, Fut>(op_name: &str, mut op: F) -> Result<reqwest::Response, BackendError>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<reqwest::Response, reqwest::Error>>,
+{
+    let mut delay = BASE_DELAY;
+    let mut last_status = 0_u16;
+    for attempt in 1..=ATTEMPTS {
+        match op().await {
+            Ok(resp) => {
+                let status = resp.status().as_u16();
+                if status == 429 {
+                    let retry_after = parse_retry_after(&resp);
+                    tracing::warn!(op = op_name, ?retry_after, "rate limited (429)");
+                    return Err(BackendError::RateLimited { retry_after });
                 }
-                Err(e) => {
-                    if attempt == attempts {
-                        tracing::warn!(op = op_name, error = %e, attempt, "transport error, giving up");
-                        return Err(BackendError::Transport(e));
-                    }
-                    tracing::warn!(op = op_name, error = %e, attempt, "transport error, retrying");
+                if !is_retryable_status(status) {
+                    return Ok(resp);
                 }
+                last_status = status;
+                tracing::warn!(op = op_name, status, attempt, "retryable status");
             }
-            if attempt < attempts {
-                tokio::time::sleep(jittered(delay)).await;
-                delay = delay.saturating_mul(FACTOR);
+            Err(e) => {
+                if attempt == ATTEMPTS {
+                    tracing::warn!(op = op_name, error = %e, attempt, "transport error, giving up");
+                    return Err(BackendError::Transport(e));
+                }
+                tracing::warn!(op = op_name, error = %e, attempt, "transport error, retrying");
             }
         }
-        Err(BackendError::RetriesExhausted {
-            status: last_status,
-            attempts,
-        })
+        if attempt < ATTEMPTS {
+            tokio::time::sleep(jittered(delay)).await;
+            delay = delay.saturating_mul(FACTOR);
+        }
     }
+    Err(BackendError::RetriesExhausted {
+        status: last_status,
+        attempts: ATTEMPTS,
+    })
 }
 
 /// Apply +-50% jitter to `d` so concurrent workers do not retry in lockstep.
