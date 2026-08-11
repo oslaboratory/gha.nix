@@ -45,9 +45,8 @@
           version = if builtins.isString version then version else workspace.package.version;
         };
 
-      # Use `default-members` (falling back to `members`) so crates excluded
-      # from the default set - e.g. the `fuzz` crate, which only builds under
-      # `cargo fuzz` - are never packaged with the stable toolchain.
+      # Use `default-members` when declared, falling back to `members` (the
+      # workspace no longer distinguishes the two).
       defaultMembers = workspace.default-members or workspace.members or [ ];
       crates = map readCrate (lib.concatMap expandMember defaultMembers);
 
