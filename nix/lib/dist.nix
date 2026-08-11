@@ -31,6 +31,34 @@
         }
         .${system};
 
+      # Static OCI metadata stamped identically on the image config labels
+      # (ghcr reads org.opencontainers.image.source from config labels to
+      # auto-link the package to the repo), on every per-platform manifest,
+      # and on the index. `created` is epoch-pinned for the same reason the
+      # layer tar uses mtime=@0: manifest/index bytes (and so digests) must
+      # stay a pure function of content. revision/version (and any other
+      # sha- or wallclock-valued annotation) are deliberately absent: the
+      # signed provenance attestation already binds digest -> commit, a
+      # self-declared revision annotation is weaker evidence, and either
+      # would break content-pure digests. No LICENSE file exists at the repo
+      # root, so org.opencontainers.image.licenses is omitted.
+      ociMetadata = {
+        "org.opencontainers.image.title" = "gha.nix cache";
+        "org.opencontainers.image.description" =
+          "Nix binary-cache bridge over the GitHub Actions cache service; closure layer annotated build.lab.nix-closure=1";
+        "org.opencontainers.image.source" = "https://github.com/oslaboratory/gha.nix";
+        "org.opencontainers.image.url" = "https://github.com/oslaboratory/gha.nix";
+        "org.opencontainers.image.vendor" = "oslaboratory";
+        "org.opencontainers.image.created" = "1970-01-01T00:00:00Z";
+      };
+      # The same set, rendered once per consumer: jq object for the regctl
+      # assembly in publish-oci, --annotation flags for oras in
+      # publish-oci-index.
+      ociMetadataJson = builtins.toJSON ociMetadata;
+      ociAnnotationFlags = lib.concatMapStringsSep " " (
+        k: "--annotation ${lib.escapeShellArg "${k}=${ociMetadata.${k}}"}"
+      ) (builtins.attrNames ociMetadata);
+
       # regctl and oras each keep credentials in their own store, but the
       # provenance attestation that follows a push resolves its subject
       # through the docker config. Both apps write it from the credential
@@ -53,7 +81,7 @@
       # closure, wrapped in a deterministic tar: every layer in a runnable
       # manifest must be an unpackable tar matching a config diff_id, so a raw
       # export stream under a custom mediaType would break `docker pull`. The
-      # layer descriptor is annotated (dev.lab.nix-closure=1) so the setup
+      # layer descriptor is annotated (build.lab.nix-closure=1) so the setup
       # action can locate it in the manifest and fetch THAT BLOB ALONE by
       # digest (registries serve blobs individually), then import db-correctly
       # and signature-preservingly via `tar -xO nix-closure.xz | xz -d |
@@ -158,23 +186,27 @@
           # garbage-collects blobs the layout does not reference yet and
           # would silently drop it (verified).
           regctl blob put ocidir://build <closure-layer.tar >/dev/null
-          # Append the closure layer to config and manifest. jq -c plus
-          # printf %s keep the config blob bytes, its digest, and the
-          # manifest size field in exact agreement (a stray newline breaks
-          # docker pull).
-          image_config=$(jq -c --arg d "$layer_digest" '
+          # Append the closure layer to config and manifest, and stamp the
+          # static metadata: config labels (ghcr's repo auto-link source) and
+          # manifest annotations. jq -c plus printf %s keep the config blob
+          # bytes, its digest, and the manifest size field in exact agreement
+          # (a stray newline breaks docker pull).
+          image_config=$(jq -c --arg d "$layer_digest" --argjson meta ${lib.escapeShellArg ociMetadataJson} '
             .rootfs.diff_ids += [$d]
             | .history += [{ created: "1970-01-01T00:00:00Z", created_by: "nix-closure layer (publish-oci)" }]
+            | .config.Labels = ((.config.Labels // {}) + $meta)
           ' <<<"$image_config")
           config_digest=$(printf %s "$image_config" | regctl blob put ocidir://build)
           jq -c \
             --arg cd "$config_digest" --argjson cs "$(printf %s "$image_config" | wc -c)" \
-            --arg ld "$layer_digest" --argjson ls "$layer_size" '
+            --arg ld "$layer_digest" --argjson ls "$layer_size" \
+            --argjson meta ${lib.escapeShellArg ociMetadataJson} '
             .config = { mediaType: "application/vnd.oci.image.config.v1+json", digest: $cd, size: $cs }
             | .layers += [{
                 mediaType: "application/vnd.oci.image.layer.v1.tar", digest: $ld, size: $ls,
-                annotations: { "dev.lab.nix-closure": "1", "org.opencontainers.image.title": "nix-closure.xz" }
+                annotations: { "build.lab.nix-closure": "1", "org.opencontainers.image.title": "nix-closure.xz" }
               }]
+            | .annotations = ((.annotations // {}) + $meta)
           ' <<<"$manifest" \
             | regctl manifest put ocidir://build:final \
                 --content-type application/vnd.oci.image.manifest.v1+json >/dev/null
@@ -228,10 +260,11 @@
           : "''${GITHUB_TOKEN:?publish-oci-index: GITHUB_TOKEN is required to push}"
           oras login "''${repo%%/*}" -u "$GITHUB_ACTOR" --password-stdin <<<"$GITHUB_TOKEN" >&2
           write_docker_auth "''${repo%%/*}"
-          # The created annotation is pinned so the index bytes (and digest)
-          # are a pure function of the platform manifest digests.
+          # The index carries only the static metadata set (created pinned to
+          # the epoch; see ociMetadata) so the index bytes (and digest) are a
+          # pure function of the platform manifest digests.
           oras manifest index create "$repo:$tag" "$@" \
-            --annotation org.opencontainers.image.created=1970-01-01T00:00:00Z >&2
+            ${ociAnnotationFlags} >&2
           oras manifest fetch --descriptor "$repo:$tag" | jq -r .digest
         '';
       };

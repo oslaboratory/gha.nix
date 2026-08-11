@@ -149,14 +149,16 @@ runs:
             gh attestation verify "oci://$repo@$digest" --repo oslaboratory/gha.nix
             echo "GHA_CACHE_T_VERIFY_DONE=$(now_ms)" >>"$work/times.env"
             # One manifest per platform; the closure travels as the layer
-            # annotated dev.lab.nix-closure=1. Fetch that blob alone --
+            # annotated build.lab.nix-closure=1. Fetch that blob alone --
             # never the runnable image's rootfs layers.
+            # Transitional: also accept the old dev.lab.nix-closure name; drop
+            # it after the first publish carrying build.lab lands.
             layer=$(curl -fsSL -H "Authorization: Bearer $token" \
               -H 'Accept: application/vnd.oci.image.manifest.v1+json' \
               "https://ghcr.io/v2/${name}/manifests/${digest}" \
-              | jq -r '.layers[] | select(.annotations["dev.lab.nix-closure"] == "1") | .digest')
+              | jq -r '.layers[] | select(.annotations["build.lab.nix-closure"] == "1" or .annotations["dev.lab.nix-closure"] == "1") | .digest')
             [ -n "$layer" ] || {
-              echo "manifest $digest has no layer annotated dev.lab.nix-closure=1" >&2
+              echo "manifest $digest has no layer annotated build.lab.nix-closure=1" >&2
               exit 1
             }
             # curl drops the Authorization header on ghcr.io's cross-host
