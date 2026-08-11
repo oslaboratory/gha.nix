@@ -12,7 +12,7 @@ inputs:
       extra-system-features = recursive-nix
   image:
     description: >-
-      OCI reference override whose artifact selection the caller controls;
+      GHCR reference override whose artifact selection the caller controls;
       provenance is still required from the action repository. By default the
       action derives ghcr.io/<action-repository>/cache:sha-<action-commit>, so
       action code and daemon binary come from the same source revision.
@@ -124,10 +124,10 @@ runs:
       env:
         FLAKE: ${{ inputs.flake }}
       run: node "$GITHUB_ACTION_PATH/actions/nix-setup/import.mjs"
-    # Relative uses: resolves inside the repository this action lives in --
-    # the runner materializes the whole gha.nix repo under _actions for
-    # remote consumers, and the local checkout serves dogfood runs.
-    - uses: ./actions/cache-daemon
+    # Self-repository uses: resolves inside the repository this action lives
+    # in, at the same commit the caller pinned. A `./` reference resolves
+    # against the caller's workspace and breaks remote consumers.
+    - uses: $/actions/cache-daemon
       with:
         daemon-path: ${{ steps.import.outputs.daemon-path }}
         strict: ${{ inputs.strict }}

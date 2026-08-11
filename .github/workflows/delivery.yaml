@@ -39,8 +39,6 @@ jobs:
     outputs:
       checks: ${{ steps.prepare.outputs.checks }}
       packages: ${{ steps.prepare.outputs.packages }}
-      checks_any: ${{ steps.prepare.outputs.checks_any }}
-      packages_any: ${{ steps.prepare.outputs.packages_any }}
     steps:
       - &checkout
         uses: actions/checkout@v6
@@ -59,43 +57,34 @@ jobs:
           probe-with: nix develop --command nix-eval-jobs --expr {}
       - id: prepare
         run: |
-          # Cache-aware checks matrix: nix-eval-jobs evaluates every canonical
-          # check and (--check-cache-status) tags each with `isCached`, true when
-          # its output is already in a substituter (the GHA cache, configured by
-          # nix-setup just above). We drop those so we don't spin up a runner to
-          # re-realize an output that already exists. Keep `isCached != true`
-          # (not `== false`) so eval-error lines, which carry no `isCached`, stay
-          # in the matrix and surface their failure instead of being skipped.
+          # Cache-aware checks matrix: derivation-only checks can be skipped when
+          # already present in the substituter, but coverage must always run its
+          # workflow lane because the external Code Quality upload is a per-run
+          # side effect and is not preserved by the Nix cache. Eval-error lines
+          # carry no `isCached`, so they stay in the matrix and surface failure.
           # Runner arm-8: checks run against a warm cache (substitution-bound,
           # not compile-bound); bump to arm-16 if coverage times regress.
           checks_json=$(nix-eval-jobs --flake '.#checks.aarch64-linux' --check-cache-status \
             | jq -sc '{
                 include: [
                   .[]
-                  | select(.isCached != true)
+                  | select(.isCached != true or .attr == "coverage")
                   | {
                       runner: "depot-ubuntu-24.04-arm-8",
                       attr: ("checks.aarch64-linux." + .attr),
                     }
                 ]
               }')
+          if ! jq -e '[.include[].attr] | index("checks.aarch64-linux.coverage") != null' <<<"$checks_json" >/dev/null; then
+            echo "::error::coverage check missing from matrix"
+            exit 1
+          fi
           echo "checks=$checks_json" >>"$GITHUB_OUTPUT"
-          # Boolean mirror of the matrix above so the `checks` job can cleanly
-          # skip (not fail) when the cache emptied the include list.
-          printf 'checks_any=%s\n' "$(jq -e '(.include | length) > 0' <<<"$checks_json" >/dev/null && echo true || echo false)" >>"$GITHUB_OUTPUT"
-          # Cache-aware packages matrix. The builtins eval below produces the full
-          # candidate matrix WITH the passthru flags (security.{sbom,provenance})
-          # the per-package jobs need -- flags nix-eval-jobs does not surface. We then
-          # separately ask nix-eval-jobs --check-cache-status (per system) which package
-          # outputs are already in a substituter (the GHA cache, configured by nix-setup above)
-          # and drop those entries entirely. A cache hit means the artifact is
-          # byte-identical to the run that built it, so its supply-chain
-          # (SBOM/provenance/attestation/dependency-snapshot) was already produced
-          # there; re-running the whole job is redundant. From this runner we can
-          # still evaluate + cache-query other systems' outputs (no building).
-          # Use `isCached == true` for the cached set so eval-error lines (which carry no
-          # `isCached`) are NOT treated as cached and stay in the matrix to surface.
-          all=$(nix eval --impure --json --expr '
+          # Package jobs have external per-run side effects -- closure artifacts,
+          # SARIF, dependency snapshots, and signed attestations -- that a cached
+          # Nix output cannot preserve. Always schedule every package; `nix build`
+          # still substitutes cached outputs, so expensive build work is reused.
+          packages_json=$(nix eval --impure --json --expr '
             let
               flake = builtins.getFlake (toString ./.);
               runners = {
@@ -124,30 +113,16 @@ jobs:
             in
             { include = builtins.concatMap forSys (builtins.attrNames (flake.packages or { })); }
           ')
-          systems=$(nix eval --impure --json --expr \
-            'builtins.attrNames (builtins.getFlake (toString ./.)).packages' | jq -r '.[]')
-          cached=$(
-            for sys in $systems; do
-              nix-eval-jobs --flake ".#packages.$sys" --check-cache-status \
-                | jq -rc --arg sys "$sys" 'select(.isCached == true) | "\($sys)/\(.attr)"'
-            done | jq -Rsc 'split("\n") | map(select(length > 0))'
-          )
-          packages_json=$(jq -nc --argjson all "$all" --argjson cached "$cached" '
-            { include: [ $all.include[] | select((.system + "/" + .name) as $k | ($cached | index($k)) | not) ] }
-          ')
           echo "packages=$packages_json" >>"$GITHUB_OUTPUT"
-          # Boolean mirror of the matrix above so the `packages` job can cleanly
-          # skip (not fail) when the cache emptied the include list.
-          printf 'packages_any=%s\n' "$(jq -e '(.include | length) > 0' <<<"$packages_json" >/dev/null && echo true || echo false)" >>"$GITHUB_OUTPUT"
+          if ! jq -e '(.include | length) > 0' <<<"$packages_json" >/dev/null; then
+            echo "::error::no deliverable packages discovered"
+            exit 1
+          fi
 
   # All flake checks (clippy, test, coverage, fmt, ...), one job per
   # check, run once on canonical aarch64-linux (the arm Depot runner).
   checks:
     needs: prepare
-    # Skip cleanly (result: skipped, which the gate tolerates) when the cache
-    # collapsed the matrix to an empty include; an empty matrix would otherwise
-    # fail the job instead of skipping it.
-    if: needs.prepare.outputs.checks_any == 'true'
     runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
@@ -193,10 +168,6 @@ jobs:
   # snapshot) are gated to a single canonical system to avoid duplicates.
   packages:
     needs: prepare
-    # Skip cleanly (result: skipped, which the gate tolerates) when the cache
-    # collapsed the matrix to an empty include; an empty matrix would otherwise
-    # fail the job instead of skipping it.
-    if: needs.prepare.outputs.packages_any == 'true'
     runs-on: ${{ matrix.runner }}
     permissions:
       contents: write # dependency-graph snapshot submission
@@ -266,12 +237,11 @@ jobs:
           sarif_file: grype.sarif
           category: grype-${{ matrix.name }}-${{ matrix.system }}
 
-      # Dependency graph submission only makes sense for real refs, so skip PRs.
-      # Submit per system with a system-qualified correlator so the snapshots
-      # don't overwrite each other. syft leaves job/ref/sha empty, so inject the
-      # API-required fields from the workflow env before POSTing.
+      # The cargo dependency graph is platform-independent and shared by the
+      # package variants, so submit it once from the canonical package/system.
+      # syft leaves job/ref/sha empty; inject the API-required fields before POST.
       - name: Submit ${{ matrix.name }} dependency snapshot
-        if: matrix.security.sbom && github.event_name != 'pull_request'
+        if: matrix.security.sbom && github.event_name != 'pull_request' && matrix.system == 'x86_64-linux' && matrix.name == 'gha-cache-cli'
         run: |
           # The SBOM derivation installs the cargo document at a stable,
           # name-independent path, so nothing here depends on crate vs attr
@@ -314,29 +284,29 @@ jobs:
   # CI-gated automerge) should require *this* job instead.
   gate:
     if: always()
-    needs: [checks, packages, github-runner]
+    needs: [prepare, checks, packages, github-runner]
     runs-on: depot-ubuntu-22.04 # smallest runner; just inspects job results
     steps:
       # No checkout/nix here, so override the default nix-develop shell.
       - name: Require all matrix jobs to have succeeded
         shell: bash
         run: |
-          # `checks` reports `skipped` when every check was cache-present and the
-          # matrix collapsed to zero jobs; that's a pass. Only a real failure or
-          # cancellation should fail the gate.
-          for r in "${{ needs.checks.result }}" "${{ needs.packages.result }}" "${{ needs.github-runner.result }}"; do
-            case "$r" in
-              success | skipped) ;;
-              *)
-                echo "::error::dependency result: $r"
-                exit 1
-                ;;
-            esac
+          # A failed prepare skips every dependent job. Every dependency has a
+          # guaranteed non-empty matrix or fixed runner and therefore must succeed.
+          for fixed in \
+            "prepare:${{ needs.prepare.result }}" \
+            "checks:${{ needs.checks.result }}" \
+            "packages:${{ needs.packages.result }}" \
+            "github-runner:${{ needs.github-runner.result }}"; do
+            if [[ "${fixed#*:}" != success ]]; then
+              echo "::error::dependency $fixed"
+              exit 1
+            fi
           done
 
-  # Ship one OCI manifest per platform to stable staging tags, then assemble
-  # both an immutable sha-<commit> index and the moving latest alias. All
-  # assembly mechanics -- closure export, deterministic layer tar, runnable
+  # Ship one OCI manifest per platform to stable staging tags, assemble the
+  # immutable sha-<commit> index, verify it end to end, and only then promote
+  # the moving latest alias consumed by normal delivery and fleet jobs.
   # rootfs, annotated closure layer, darwin manifest synthesis, push -- live in
   # the flake as `apps.<system>.publish-oci` (nix/lib/dist.nix), where every
   # store path, tool, and artifact name is known.
@@ -371,13 +341,6 @@ jobs:
           - system: aarch64-darwin
             runner: depot-macos-latest
             platform: darwin/arm64
-    # Matrix legs share one outputs map (last writer per key wins), so each
-    # leg writes only its own digest_<system> key; publish-index reads all
-    # three.
-    outputs:
-      digest_x86_64-linux: ${{ steps.push.outputs.digest_x86_64-linux }}
-      digest_aarch64-linux: ${{ steps.push.outputs.digest_aarch64-linux }}
-      digest_aarch64-darwin: ${{ steps.push.outputs.digest_aarch64-darwin }}
     steps:
       - *checkout
       - *nix-setup
@@ -394,7 +357,14 @@ jobs:
           digest=$(nix run .#publish-oci -- \
             ghcr.io/oslaboratory/gha.nix/cache "${{ matrix.system }}" "${{ matrix.platform }}")
           echo "digest=$digest" >>"$GITHUB_OUTPUT"
-          echo "digest_${{ matrix.system }}=$digest" >>"$GITHUB_OUTPUT"
+          printf '%s\n' "$digest" >"${{ matrix.system }}.digest"
+      # Matrix job outputs collide nondeterministically at fan-in. Persist each
+      # platform digest as a uniquely named one-line artifact instead.
+      - uses: actions/upload-artifact@v7
+        with:
+          name: oci-manifest-${{ matrix.system }}
+          path: ${{ matrix.system }}.digest
+          retention-days: 1
       # Attest the *platform manifest* digest so a consumer can
       # `gh attestation verify oci://ghcr.io/oslaboratory/gha.nix/cache@<digest>
       # --repo oslaboratory/gha.nix` before importing the closure.
@@ -408,13 +378,14 @@ jobs:
           subject-digest: ${{ steps.push.outputs.digest }}
           push-to-registry: true
 
-  # Fan-in: one multi-arch index over the three platform manifests just pushed
+  # Fan-in: one immutable multi-arch index over the three platform manifests
   # (assembled by `apps.<system>.publish-oci-index`, nix/lib/dist.nix). The
-  # immutable sha-<commit> tag binds action code to its daemon artifact; latest
-  # remains a convenience alias for humans.
+  # sha-<commit> tag binds action code to its daemon artifact.
   publish-index:
     needs: publish
     runs-on: depot-ubuntu-24.04-arm-4 # IO-bound: index assembly + push only
+    outputs:
+      digest: ${{ steps.index.outputs.digest }}
     permissions:
       contents: read
       packages: write # ghcr.io index push
@@ -423,22 +394,22 @@ jobs:
     steps:
       - *checkout
       - *nix-setup
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: oci-manifest-*
+          path: manifest-digests
+          merge-multiple: true
       - name: Create multi-arch index
         id: index
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          x86_64_linux=$(cat manifest-digests/x86_64-linux.digest)
+          aarch64_linux=$(cat manifest-digests/aarch64-linux.digest)
+          aarch64_darwin=$(cat manifest-digests/aarch64-darwin.digest)
           digest=$(nix run .#publish-oci-index -- \
             ghcr.io/oslaboratory/gha.nix/cache "sha-$GITHUB_SHA" \
-            "${{ needs.publish.outputs.digest_x86_64-linux }}" \
-            "${{ needs.publish.outputs.digest_aarch64-linux }}" \
-            "${{ needs.publish.outputs.digest_aarch64-darwin }}")
-          latest_digest=$(nix run .#publish-oci-index -- \
-            ghcr.io/oslaboratory/gha.nix/cache latest \
-            "${{ needs.publish.outputs.digest_x86_64-linux }}" \
-            "${{ needs.publish.outputs.digest_aarch64-linux }}" \
-            "${{ needs.publish.outputs.digest_aarch64-darwin }}")
-          test "$digest" = "$latest_digest"
+            "$x86_64_linux" "$aarch64_linux" "$aarch64_darwin")
           echo "digest=$digest" >>"$GITHUB_OUTPUT"
       - name: Attest index provenance
         uses: actions/attest-build-provenance@v4
@@ -447,9 +418,9 @@ jobs:
           subject-digest: ${{ steps.index.outputs.digest }}
           push-to-registry: true
 
-  # Clean-room proof of the public contract: unlike the earlier jobs, this uses
-  # no image override, so it must resolve sha-$GITHUB_SHA, verify the registry
-  # attestation bundle and source digest, import the closure, and start the daemon.
+  # Clean-room proof of the public contract: invoke through the repository ref
+  # with no checkout or image override, verify the published attestation and
+  # source revision, import the closure, and start the nested daemon action.
   verify-published:
     needs: publish-index
     runs-on: ubuntu-24.04
@@ -457,7 +428,34 @@ jobs:
       contents: read
       packages: read
     steps:
-      - *checkout
-      - uses: ./
+      - uses: oslaboratory/gha.nix@main
       - name: Probe revision-pinned cache daemon
         run: gha-cache status
+
+  # Advance the fleet default only after the revision-pinned public action has
+  # imported and started the exact immutable artifact published above.
+  promote-latest:
+    needs: [publish-index, verify-published]
+    runs-on: depot-ubuntu-24.04-arm-4
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - *checkout
+      - *nix-setup
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: oci-manifest-*
+          path: manifest-digests
+          merge-multiple: true
+      - name: Promote verified index to latest
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          x86_64_linux=$(cat manifest-digests/x86_64-linux.digest)
+          aarch64_linux=$(cat manifest-digests/aarch64-linux.digest)
+          aarch64_darwin=$(cat manifest-digests/aarch64-darwin.digest)
+          digest=$(nix run .#publish-oci-index -- \
+            ghcr.io/oslaboratory/gha.nix/cache latest \
+            "$x86_64_linux" "$aarch64_linux" "$aarch64_darwin")
+          test "$digest" = "${{ needs.publish-index.outputs.digest }}"

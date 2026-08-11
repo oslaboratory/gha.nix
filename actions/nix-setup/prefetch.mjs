@@ -28,13 +28,17 @@ import {
   appendFileSync,
   closeSync,
   createWriteStream,
+  mkdtempSync,
   mkdirSync,
   openSync,
   statSync,
+  renameSync,
+  rmSync,
   writeFileSync,
 } from "node:fs";
 import { spawn, spawnSync } from "node:child_process";
-import { Readable } from "node:stream";
+import { createHash } from "node:crypto";
+import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 
 const fatal = (msg) => {
@@ -50,8 +54,17 @@ if (major < 20 || (major === 20 && minor < 11)) {
 const self = import.meta.filename;
 const mode = process.argv[2] ?? "launch";
 
+// Status is the cross-process completion barrier. Publish it by rename so the
+// import process can never observe the empty/truncated middle of a write.
+const writeStatus = (work, status) => {
+  const tmp = `${work}/status.${process.pid}.tmp`;
+  writeFileSync(tmp, `${status}\n`);
+  renameSync(tmp, `${work}/status`);
+};
+
 const SHA = /^[0-9a-f]{40}$/iu;
 const REPOSITORY = /^[a-z0-9_.-]+\/[a-z0-9_.-]+$/iu;
+const DIGEST = /^sha256:[0-9a-f]{64}$/u;
 
 const resolveSource = async (env) => {
   const repository = env.ACTION_REPOSITORY || env.CALLER_REPOSITORY || "";
@@ -106,8 +119,9 @@ if (mode === "launch") {
     "darwin/arm64": "darwin/arm64",
   }[`${process.platform}/${process.arch}`];
   if (!platform) fatal(`unsupported runner platform: ${process.platform}/${process.arch}`);
-  const work = `${RUNNER_TEMP}/gha-cache-prefetch`;
-  mkdirSync(work, { recursive: true });
+  // Each invocation owns its protocol files. A fixed directory can expose a
+  // stale `ok` and closure to a second action invocation in the same job.
+  const work = mkdtempSync(`${RUNNER_TEMP}/gha-cache-prefetch-`);
   appendFileSync(GITHUB_ENV, `GHA_CACHE_PREFETCH_DIR=${work}\n`);
   appendFileSync(`${work}/times.env`, `GHA_CACHE_T_FETCH_START=${Date.now()}\n`);
   // Detached with all stdio closed, so the step exits immediately: the
@@ -139,9 +153,9 @@ if (mode === "wait") {
     try {
       size = statSync(`${WORK}/status`).size;
     } catch {}
-    if (size === 0) writeFileSync(`${WORK}/status`, "ok\n");
+    if (size === 0) writeStatus(WORK, "ok");
   } else {
-    writeFileSync(`${WORK}/status`, "fail\n");
+    writeStatus(WORK, "fail");
   }
   process.exit(0);
 }
@@ -171,10 +185,13 @@ for (const [key, value] of Object.entries({
 
 const mark = (name) => appendFileSync(`${WORK}/times.env`, `GHA_CACHE_T_${name}=${Date.now()}\n`);
 
-// IMAGE is repo[:tag][@sha256:...]; a digest pin wins over a tag.
-const { repo, tag, pin } = IMAGE.match(
-  /^(?<repo>.+?)(?::(?<tag>[\w][\w.-]*))?(?:@(?<pin>sha256:[0-9a-f]{64}))?$/u,
-).groups;
+// Only GHCR references are supported: the token and registry endpoints below
+// are deliberately fixed to ghcr.io. A digest pin wins over a tag.
+const imageMatch = IMAGE.match(
+  /^(?<repo>ghcr\.io\/[a-z0-9_.-]+(?:\/[a-z0-9_.-]+)+)(?::(?<tag>[\w][\w.-]*))?(?:@(?<pin>sha256:[0-9a-f]{64}))?$/u,
+);
+if (!imageMatch) fatal(`invalid ghcr.io image reference: ${IMAGE}`);
+const { repo, tag, pin } = imageMatch.groups;
 const ref = pin ?? tag ?? "latest";
 const name = repo.replace(/^ghcr\.io\//u, "");
 const [os, arch] = PLATFORM.split("/");
@@ -207,7 +224,7 @@ if (!indexRes.ok) {
   console.error(await indexRes.text());
   const missing = indexRes.status === 403 || indexRes.status === 404;
   if (missing && FLAKE) {
-    writeFileSync(`${WORK}/status`, "bootstrap\n");
+    writeStatus(WORK, "bootstrap");
     process.exit(0);
   }
   fatal(
@@ -221,7 +238,7 @@ const index = await indexRes.json();
 const digest = index.manifests?.find(
   (entry) => entry.platform?.os === os && entry.platform?.architecture === arch,
 )?.digest;
-if (!digest) fatal(`index ${ref} has no manifest for platform ${PLATFORM}`);
+if (!DIGEST.test(digest)) fatal(`index ${ref} has no valid manifest digest for ${PLATFORM}`);
 mark("RESOLVE_DONE");
 
 // Verify provenance before downloading anything: the attestation signs the
@@ -237,7 +254,20 @@ const verifyArgs = [
   "--bundle-from-oci",
 ];
 if (SOURCE_DIGEST) verifyArgs.push("--source-digest", SOURCE_DIGEST);
-const gh = spawnSync("gh", verifyArgs, { stdio: "inherit" });
+// gh's OCI client authenticates through the Docker credential store. Keep a
+// temporary pull credential inside the invocation-private (0700) work tree.
+const dockerConfig = `${WORK}/docker`;
+mkdirSync(dockerConfig, { recursive: true });
+writeFileSync(
+  `${dockerConfig}/config.json`,
+  JSON.stringify({ auths: { "ghcr.io": { auth: basic } } }),
+  { mode: 0o600 },
+);
+const gh = spawnSync("gh", verifyArgs, {
+  stdio: "inherit",
+  env: { ...process.env, DOCKER_CONFIG: dockerConfig },
+});
+rmSync(dockerConfig, { force: true, recursive: true });
 if (gh.error) fatal(`failed to spawn gh: ${gh.error}`);
 if (gh.status !== 0) fatal(`gh attestation verify failed for oci://${repo}@${digest}`);
 mark("VERIFY_DONE");
@@ -253,9 +283,16 @@ if (!manifestRes.ok) {
     `platform manifest fetch failed with HTTP ${manifestRes.status}\n${await manifestRes.text()}`,
   );
 }
-const manifest = await manifestRes.json();
+const manifestBytes = Buffer.from(await manifestRes.arrayBuffer());
+const manifestDigest = `sha256:${createHash("sha256").update(manifestBytes).digest("hex")}`;
+if (manifestDigest !== digest) {
+  fatal(`platform manifest digest ${manifestDigest} does not match signed digest ${digest}`);
+}
+const manifest = JSON.parse(manifestBytes);
 const layer = manifest.layers?.find((l) => l.annotations?.["build.lab.nix-closure"] === "1");
-if (!layer) fatal(`manifest ${digest} has no layer annotated build.lab.nix-closure=1`);
+if (!layer || !DIGEST.test(layer.digest) || !Number.isSafeInteger(layer.size) || layer.size < 0) {
+  fatal(`manifest ${digest} has no valid layer annotated build.lab.nix-closure=1`);
+}
 
 // Blob-derived identity from the layer descriptor, handed to the import
 // step as shell-safe KEY='VALUE' lines to verify the imported store
@@ -277,12 +314,31 @@ writeFileSync(
     .join(""),
 );
 
-// Stream the closure straight to disk -- it is tens of MB. fetch follows
-// ghcr.io's 307 to the signed CDN URL and drops the Authorization header
-// across origins, which is exactly right.
+// Stream the closure straight to disk while verifying the descriptor digest
+// and size locally. fetch follows ghcr.io's 307 to the signed CDN URL and
+// drops the Authorization header across origins, which is exactly right.
 const blobRes = await registry(`blobs/${layer.digest}`, "application/octet-stream");
 if (!blobRes.ok) fatal(`closure blob download failed with HTTP ${blobRes.status}`);
-await pipeline(Readable.fromWeb(blobRes.body), createWriteStream(`${WORK}/closure.tar`));
+const blobHash = createHash("sha256");
+let blobSize = 0;
+const verifyBlob = new Transform({
+  transform(chunk, _encoding, callback) {
+    blobHash.update(chunk);
+    blobSize += chunk.length;
+    callback(null, chunk);
+  },
+});
+await pipeline(
+  Readable.fromWeb(blobRes.body),
+  verifyBlob,
+  createWriteStream(`${WORK}/closure.tar`),
+);
+const blobDigest = `sha256:${blobHash.digest("hex")}`;
+if (blobDigest !== layer.digest || blobSize !== layer.size) {
+  fatal(
+    `closure blob integrity mismatch: got ${blobDigest} (${blobSize} bytes), expected ${layer.digest} (${layer.size} bytes)`,
+  );
+}
 mark("DOWNLOAD_DONE");
 
-writeFileSync(`${WORK}/status`, "ok\n");
+writeStatus(WORK, "ok");

@@ -30,6 +30,12 @@
   },
   "packageRules": [
     {
+      "description": "Keep the clean-room self-smoke on current main; a digest pin would test stale action code.",
+      "matchManagers": ["github-actions"],
+      "matchPackageNames": ["oslaboratory/gha.nix"],
+      "enabled": false
+    },
+    {
       "description": "One nightly PR carrying every update type across all managers.",
       "matchPackageNames": ["*"],
       "groupName": "all dependencies"

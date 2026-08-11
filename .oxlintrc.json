@@ -12,6 +12,7 @@
     "style": "off"
   },
   "rules": {
+    "eslint/max-lines": ["error", { "max": 300, "skipBlankLines": true, "skipComments": true }],
     "eslint/no-await-in-loop": "off"
   }
 }
