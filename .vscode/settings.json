@@ -1,4 +1,4 @@
 {
   "direnv.restart.automatic": false,
-  "direnv.watchForChanges": true,
+  "direnv.watchForChanges": true
 }

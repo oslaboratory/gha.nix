@@ -29,6 +29,16 @@
           ];
           shellcheck.enable = true;
 
+          # oxlint is not in git-hooks.nix's builtin set; plain custom hook.
+          # Rules live in .oxlintrc.json; --deny-warnings keeps the hook
+          # binary: any finding fails the commit.
+          oxlint = {
+            enable = true;
+            name = "oxlint";
+            entry = "${pkgs.oxlint}/bin/oxlint --deny-warnings";
+            files = "\\.(c|m)?js$";
+          };
+
           deadnix.enable = true;
           statix.enable = true;
         };
