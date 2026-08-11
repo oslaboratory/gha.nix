@@ -6,7 +6,7 @@
   ];
 
   perSystem =
-    { pkgs, ... }:
+    { lib, pkgs, ... }:
     {
       pre-commit.settings = {
         package = pkgs.prek;
@@ -29,9 +29,12 @@
           ];
           shellcheck.enable = true;
 
-          # oxlint is not in git-hooks.nix's builtin set; plain custom hook.
-          # Rules live in .oxlintrc.json; --deny-warnings keeps the hook
-          # binary: any finding fails the commit.
+          deadnix.enable = true;
+          statix.enable = true;
+        }
+        // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+          # nixpkgs' OXC build invokes process probes forbidden by the Darwin
+          # sandbox. Canonical Linux CI owns JS linting until upstream fixes it.
           oxlint = {
             enable = true;
             name = "oxlint";
@@ -39,8 +42,6 @@
             files = "\\.(c|m)?js$";
           };
 
-          deadnix.enable = true;
-          statix.enable = true;
         };
       };
     };

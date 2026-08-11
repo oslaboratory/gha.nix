@@ -6,21 +6,28 @@
   ];
 
   perSystem =
-    { rustToolchain, ... }:
+    {
+      lib,
+      pkgs,
+      rustToolchain,
+      ...
+    }:
     {
       treefmt = {
         projectRootFile = "flake.nix";
 
         programs = {
           nixfmt.enable = true;
-          # Owns .js/.mjs formatting; oxlint (git hook) owns linting.
-          oxfmt.enable = true;
 
           rustfmt = {
             enable = true;
             package = rustToolchain;
             edition = "2024";
           };
+        }
+        // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+          # See git-hooks.nix: nixpkgs' OXC source build is not Darwin-sandbox safe.
+          oxfmt.enable = true;
         };
       };
     };
