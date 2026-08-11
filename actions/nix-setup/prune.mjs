@@ -26,74 +26,93 @@ if (major < 20) {
 const { PROBE_WITH, HOME } = process.env;
 if (!HOME) fatal("missing required environment variable HOME");
 
-// Settings unknown to any nix that will read the config in this job. The
-// installed nix and the one a devshell pins can disagree, and a setting
-// only the latter rejects still warns on every step. Only stderr is
-// inspected -- the warnings land there -- and probe failures are ignored,
-// matching the old `... 2>&1 >/dev/null || true`.
-const unknownSettings = () => {
-  const probes = [["nix", ["--version"]]];
-  if (PROBE_WITH) {
-    const [cmd, ...args] = PROBE_WITH.match(/\S+/gu) ?? [];
-    probes.push([cmd, args]);
-  }
+// Ask one libnix-backed command which settings it rejects. Probe failures stay
+// ignored, matching the old `... 2>&1 >/dev/null || true`; only its warnings
+// are relevant here.
+const probeUnknown = (cmd, args) => {
+  const probe = spawnSync(cmd, args, { encoding: "utf8" });
   const found = new Set();
-  for (const [cmd, args] of probes) {
-    const probe = spawnSync(cmd, args, { encoding: "utf8" });
-    for (const m of (probe.stderr ?? "").matchAll(/unknown setting '([^']*)'/gu)) {
-      found.add(m[1]);
-    }
+  for (const match of (probe.stderr ?? "").matchAll(/unknown setting '([^']*)'/gu)) {
+    found.add(match[1]);
   }
   return [...found].toSorted();
 };
 
-// Every candidate config is searched because the installer splits settings
-// across nix.conf and nix.custom.conf. Through sudo: /etc/nix contents are
-// root-written; a missing ~/.config/nix only costs a discarded stderr line.
-const confFiles = () => {
-  const find = spawnSync(
-    "sudo",
-    ["find", "/etc/nix", `${HOME}/.config/nix`, "-maxdepth", "1", "-name", "*.conf"],
-    { encoding: "utf8" },
-  );
-  return (find.stdout ?? "").split("\n").filter(Boolean);
-};
+// Enumerate once: repeated `find` plus per-setting reads dominated the cheap
+// installed-Nix cleanup when an installer emitted several warnings.
+const find = spawnSync(
+  "sudo",
+  ["find", "/etc/nix", `${HOME}/.config/nix`, "-maxdepth", "1", "-name", "*.conf"],
+  { encoding: "utf8" },
+);
+const confFiles = (find.stdout ?? "").split("\n").filter(Boolean);
 
-// Read-modify-write through `sudo cat` / `sudo tee`, never an in-place
-// stream edit: the files are root-owned, and BSD sed on macOS runners
-// requires an argument to -i, so a GNU-style `sed -i` silently no-ops
-// there (the bash predecessor used `perl -ni` for the same reason).
-const dropSetting = (conf, setting) => {
-  const read = spawnSync("sudo", ["cat", conf], { encoding: "utf8" });
-  if (read.status !== 0) return;
-  const quoted = setting.replaceAll(/[.*+?^${}()|[\]\\]/gu, "\\$&");
-  const assignment = new RegExp(`^\\s*${quoted}\\s*=`, "u");
-  const lines = read.stdout.split("\n");
-  const kept = lines.filter((line) => !assignment.test(line));
-  if (kept.length === lines.length) return;
-  const write = spawnSync("sudo", ["tee", conf], {
-    input: kept.join("\n"),
-    stdio: ["pipe", "ignore", "inherit"],
+// Read and rewrite each root-owned config once per warning batch, not once per
+// setting. BSD sed portability is why this remains sudo cat/tee.
+const dropSettings = (settings) => {
+  const assignments = settings.map((setting) => {
+    const quoted = setting.replaceAll(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+    return [setting, new RegExp(`^\\s*${quoted}\\s*=`, "u")];
   });
-  if (write.status !== 0) fatal(`failed to rewrite ${conf}`);
+  const removed = new Set();
+
+  for (const conf of confFiles) {
+    const read = spawnSync("sudo", ["cat", conf], { encoding: "utf8" });
+    if (read.status !== 0) continue;
+    const lines = read.stdout.split("\n");
+    const kept = lines.filter((line) => {
+      for (const [setting, assignment] of assignments) {
+        if (assignment.test(line)) {
+          removed.add(setting);
+          return false;
+        }
+      }
+      return true;
+    });
+    if (kept.length === lines.length) continue;
+    const write = spawnSync("sudo", ["tee", conf], {
+      input: kept.join("\n"),
+      stdio: ["pipe", "ignore", "inherit"],
+    });
+    if (write.status !== 0) fatal(`failed to rewrite ${conf}`);
+  }
+  return removed;
 };
 
-// Bounded passes: dropping one setting can surface the next warning batch.
-for (let pass = 0; pass < 5; pass++) {
-  const unknown = unknownSettings();
-  if (unknown.length === 0) break;
-  for (const setting of unknown) {
-    for (const conf of confFiles()) dropSetting(conf, setting);
-  }
-}
-
-// Fail loudly rather than ship a log full of warnings again.
-const remaining = unknownSettings();
-if (remaining.length > 0) {
-  console.log("::error::nix still reports unknown settings after pruning:");
-  console.log(remaining.join("\n"));
-  spawnSync("sudo", ["grep", "-rn", remaining[0], "/etc/nix", `${HOME}/.config/nix`], {
+const failUnknown = (source, settings) => {
+  console.log(`::error::${source} reports unknown settings absent from writable nix.conf files:`);
+  console.log(settings.join("\n"));
+  spawnSync("sudo", ["grep", "-rn", "--", settings[0], "/etc/nix", `${HOME}/.config/nix`], {
     stdio: ["ignore", "inherit", "ignore"],
   });
   process.exit(1);
+};
+
+const pruneReported = (source, settings) => {
+  if (settings.length === 0) return;
+  const removed = dropSettings(settings);
+  const missing = settings.filter((setting) => !removed.has(setting));
+  if (missing.length > 0) failUnknown(source, missing);
+};
+
+// Installed Nix is cheap to rerun, so retain bounded passes in case removing a
+// malformed setting exposes another warning batch.
+let systemUnknown = [];
+for (let pass = 0; pass < 5; pass++) {
+  systemUnknown = probeUnknown("nix", ["--version"]);
+  if (systemUnknown.length === 0) break;
+  pruneReported("nix", systemUnknown);
+}
+if (systemUnknown.length > 0) {
+  systemUnknown = probeUnknown("nix", ["--version"]);
+  if (systemUnknown.length > 0) failUnknown("nix", systemUnknown);
+}
+
+// A caller-supplied probe may realize a full devshell and cost tens of seconds.
+// libstore reports every unknown key at initialization, so run it once after
+// installed-Nix cleanup and prove each reported assignment was actually removed.
+const customProbe = PROBE_WITH?.match(/\S+/gu);
+if (customProbe?.length) {
+  const [cmd, ...args] = customProbe;
+  pruneReported(cmd, probeUnknown(cmd, args));
 }
