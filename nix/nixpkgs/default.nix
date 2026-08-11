@@ -1,10 +1,7 @@
 { config, inputs, ... }:
 
-let
-  overlays = import ./overlays { inherit inputs; };
-in
 {
-  flake.overlays = overlays;
+  flake.overlays = import ./overlays { inherit inputs; };
 
   perSystem =
     { system, ... }:

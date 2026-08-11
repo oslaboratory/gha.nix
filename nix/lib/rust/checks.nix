@@ -11,18 +11,15 @@
     }:
     let
       # The nightly fuzz check builds std from source (`-Zbuild-std`), so it
-      # needs std's own lockfile in addition to ours. Centralised here so
-      # the one brittle toolchain-relative path lives in a single place; pass any
-      # extra workspace lockfiles (e.g. the fuzz crate's) as `extraLocks`.
-      vendorNightlyDeps =
-        extraLocks:
-        craneLibNightly.vendorMultipleCargoDeps {
-          cargoLockList = [
-            ../../../Cargo.lock
-            "${nightlyToolchain}/lib/rustlib/src/rust/library/Cargo.lock"
-          ]
-          ++ extraLocks;
-        };
+      # needs std's own lockfile in addition to ours; the fuzz crate shares
+      # the root lockfile, so no further entries are needed. Centralised here
+      # so the one brittle toolchain-relative path lives in a single place.
+      vendorNightlyDeps = craneLibNightly.vendorMultipleCargoDeps {
+        cargoLockList = [
+          ../../../Cargo.lock
+          "${nightlyToolchain}/lib/rustlib/src/rust/library/Cargo.lock"
+        ];
+      };
     in
     {
       checks = {
@@ -97,7 +94,7 @@
               pkgs.cargo-fuzz
               pkgs.llvm
             ];
-            cargoVendorDir = vendorNightlyDeps [ ];
+            cargoVendorDir = vendorNightlyDeps;
 
             buildPhaseCargoCommand = ''
               export HOME=$(mktemp -d)

@@ -14,17 +14,14 @@
       # system feature); it is best supported on Linux:
       #   extra-experimental-features = nix-command recursive-nix
       #   extra-system-features = recursive-nix
-      withTools =
-        attrs:
-        {
-          requiredSystemFeatures = [ "recursive-nix" ];
-          NIX_CONFIG = "extra-experimental-features = nix-command recursive-nix";
-          nativeBuildInputs = [
-            tools
-            pkgs.nix
-          ];
-        }
-        // attrs;
+      withTools = {
+        requiredSystemFeatures = [ "recursive-nix" ];
+        NIX_CONFIG = "extra-experimental-features = nix-command recursive-nix";
+        nativeBuildInputs = [
+          tools
+          pkgs.nix
+        ];
+      };
 
       mkSbom = import ./sbom.nix { inherit pkgs withTools; };
       mkProvenance = import ./provenance.nix { inherit pkgs withTools; };

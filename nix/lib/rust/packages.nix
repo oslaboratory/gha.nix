@@ -15,8 +15,6 @@
     let
       inherit (pkgs) lib;
 
-      root = workspaceRoot;
-
       # Expand a workspace `members` entry (path or trailing `/*` glob) to paths.
       expandMember =
         pattern:
@@ -26,7 +24,7 @@
           in
           map (name: "${dir}/${name}") (
             builtins.attrNames (
-              lib.filterAttrs (_: type: type == "directory") (builtins.readDir (root + "/${dir}"))
+              lib.filterAttrs (_: type: type == "directory") (builtins.readDir (workspaceRoot + "/${dir}"))
             )
           )
         else
@@ -38,7 +36,7 @@
       readCrate =
         path:
         let
-          manifest = lib.importTOML (root + "/${path}/Cargo.toml");
+          manifest = lib.importTOML (workspaceRoot + "/${path}/Cargo.toml");
           version = manifest.package.version or null;
         in
         {
@@ -59,15 +57,12 @@
       # The installed entrypoint: the sole binary, or the one named by `default-run`.
       mainProgram =
         crate:
-        let
-          defaultRun = crate.manifest.package.default-run or null;
-        in
-        if defaultRun != null then
-          defaultRun
-        else if builtins.length crate.manifest.bin == 1 then
-          (builtins.head crate.manifest.bin).name
-        else
-          throw "crate '${crate.pname}' declares multiple [[bin]] targets; set `default-run` in its Cargo.toml";
+        crate.manifest.package.default-run or (
+          if builtins.length crate.manifest.bin == 1 then
+            (builtins.head crate.manifest.bin).name
+          else
+            throw "crate '${crate.pname}' declares multiple [[bin]] targets; set `default-run` in its Cargo.toml"
+        );
 
       # Host target triple, used to locate cargo's release output directory.
       inherit (pkgs.stdenv.hostPlatform.rust) rustcTarget;

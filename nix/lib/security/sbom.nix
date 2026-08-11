@@ -26,7 +26,7 @@ let
   # on every system and per-system build provenance stays in
   # `security.provenance`; darwin just omits the (largely redundant) nix layer.
   # --exclude-cpe-matching avoids the networked cpedict download.
-  nixSbom = pkgs.runCommand "${pname}-sbom-nix" (withTools { }) ''
+  nixSbom = pkgs.runCommand "${pname}-sbom-nix" withTools ''
     export HOME="$(mktemp -d)"
     mkdir -p "$out"
     cd "$out"
