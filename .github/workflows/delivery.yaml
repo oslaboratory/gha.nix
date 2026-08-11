@@ -248,27 +248,39 @@ jobs:
           sarif_file: grype.sarif
           category: grype-${{ matrix.name }}-${{ matrix.system }}
 
-      # The cargo dependency graph is platform-independent and shared by the
-      # package variants, so submit it once from the canonical package/system.
-      # Same-repository PRs submit against their head commit so the organization
-      # license policy can evaluate them; fork PRs keep their read-only token.
-      # syft leaves job/ref/sha empty; inject the API-required fields before POST.
+      # Submit the merged cargo plus Nix-closure dependency graph from the
+      # canonical Linux package. Same-repository PRs target their immutable head
+      # commit so organization policy evaluates the PR; fork PRs stay read-only.
+      # syft leaves job/ref/sha empty, so attach complete run and PR context.
       - name: Submit ${{ matrix.name }} dependency snapshot
         if: matrix.security.sbom && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && matrix.system == 'x86_64-linux' && matrix.name == 'gha-cache-cli'
         env:
           SNAPSHOT_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
           SNAPSHOT_REF: ${{ github.event_name == 'pull_request' && format('refs/heads/{0}', github.event.pull_request.head.ref) || github.ref }}
+          SNAPSHOT_PR_NUMBER: ${{ github.event.pull_request.number }}
+          SNAPSHOT_PR_HEAD: ${{ github.event.pull_request.head.label }}
+          SNAPSHOT_JOB_URL: ${{ format('{0}/{1}/actions/runs/{2}', github.server_url, github.repository, github.run_id) }}
         run: |
-          # The SBOM derivation installs the cargo document at a stable,
-          # name-independent path, so nothing here depends on crate vs attr
-          # naming.
-          syft convert result-sbom/cargo/sbom.cdx.json -o github-json=snapshot.json
+          syft convert result-sbom/sbom.cdx.json -o github-json=snapshot.json
           jq \
             --arg sha "$SNAPSHOT_SHA" \
             --arg ref "$SNAPSHOT_REF" \
-            --arg id "$GITHUB_RUN_ID" \
+            --arg id "$GITHUB_RUN_ID:$GITHUB_RUN_ATTEMPT:$GITHUB_JOB:${{ matrix.name }}:${{ matrix.system }}" \
             --arg correlator "$GITHUB_JOB-${{ matrix.name }}-${{ matrix.system }}" \
-            '.sha = $sha | .ref = $ref | .job.id = $id | .job.correlator = $correlator' \
+            --arg job_url "$SNAPSHOT_JOB_URL" \
+            --arg event_name "$GITHUB_EVENT_NAME" \
+            --arg pull_request "$SNAPSHOT_PR_NUMBER" \
+            --arg pull_request_head "$SNAPSHOT_PR_HEAD" \
+            '
+              .sha = $sha
+              | .ref = $ref
+              | .job.id = $id
+              | .job.correlator = $correlator
+              | .job.html_url = $job_url
+              | .metadata.event_name = $event_name
+              | if $pull_request == "" then . else .metadata.pull_request = $pull_request end
+              | if $pull_request_head == "" then . else .metadata.pull_request_head = $pull_request_head end
+            ' \
             snapshot.json > submission.json
           gh api --method POST "repos/$GITHUB_REPOSITORY/dependency-graph/snapshots" --input submission.json
 
@@ -433,9 +445,9 @@ jobs:
           subject-digest: ${{ steps.index.outputs.digest }}
           push-to-registry: true
 
-  # Clean-room proof of the public contract: invoke through the repository ref
-  # with no checkout or image override, verify the published attestation and
-  # source revision, import the closure, and start the nested daemon action.
+  # Clean-room proof of the public contract. Check out the workflow commit by
+  # immutable SHA, then invoke that exact action locally so its derived
+  # cache:sha-<commit> image is the index this run just published and attested.
   verify-published:
     needs: publish-index
     runs-on: ubuntu-24.04
@@ -443,10 +455,12 @@ jobs:
       contents: read
       packages: read
     steps:
-      - uses: oslaboratory/gha.nix@main
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ./
       - name: Probe revision-pinned cache daemon
-        # This job intentionally has no checkout, so the repository-wide
-        # nix-develop default cannot resolve a flake here.
         shell: bash
         run: gha-cache status
 
