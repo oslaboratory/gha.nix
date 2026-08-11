@@ -250,17 +250,22 @@ jobs:
 
       # The cargo dependency graph is platform-independent and shared by the
       # package variants, so submit it once from the canonical package/system.
+      # Same-repository PRs submit against their head commit so the organization
+      # license policy can evaluate them; fork PRs keep their read-only token.
       # syft leaves job/ref/sha empty; inject the API-required fields before POST.
       - name: Submit ${{ matrix.name }} dependency snapshot
-        if: matrix.security.sbom && github.event_name != 'pull_request' && matrix.system == 'x86_64-linux' && matrix.name == 'gha-cache-cli'
+        if: matrix.security.sbom && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && matrix.system == 'x86_64-linux' && matrix.name == 'gha-cache-cli'
+        env:
+          SNAPSHOT_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+          SNAPSHOT_REF: ${{ github.event_name == 'pull_request' && format('refs/heads/{0}', github.event.pull_request.head.ref) || github.ref }}
         run: |
           # The SBOM derivation installs the cargo document at a stable,
           # name-independent path, so nothing here depends on crate vs attr
           # naming.
           syft convert result-sbom/cargo/sbom.cdx.json -o github-json=snapshot.json
           jq \
-            --arg sha "$GITHUB_SHA" \
-            --arg ref "$GITHUB_REF" \
+            --arg sha "$SNAPSHOT_SHA" \
+            --arg ref "$SNAPSHOT_REF" \
             --arg id "$GITHUB_RUN_ID" \
             --arg correlator "$GITHUB_JOB-${{ matrix.name }}-${{ matrix.system }}" \
             '.sha = $sha | .ref = $ref | .job.id = $id | .job.correlator = $correlator' \
