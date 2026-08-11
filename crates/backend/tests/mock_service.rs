@@ -67,6 +67,15 @@ struct MockState {
     /// Respond 429 (Retry-After: 7) to this many upcoming `CreateCacheEntry`
     /// calls.
     rate_limit_creates: AtomicU32,
+    /// Respond `{"ok": false}` (HTTP 200) to this many upcoming
+    /// `FinalizeCacheEntryUpload` calls while still committing the entry,
+    /// simulating losing a finalize-time race to a sibling job that
+    /// uploaded identical content-addressed bytes.
+    finalize_lose_race: AtomicU32,
+    /// Respond `{"ok": false}` (HTTP 200) to this many upcoming
+    /// `FinalizeCacheEntryUpload` calls WITHOUT committing the entry: a
+    /// genuine finalize failure, not a race.
+    finalize_reject: AtomicU32,
     counter: AtomicU32,
 }
 
@@ -203,6 +212,23 @@ fn handle_rpc(state: &MockState, rpc: &str, body: &[u8]) -> Response<Full<Bytes>
                 declared, stored as u64,
                 "finalize size must equal uploaded bytes"
             );
+            if state.finalize_lose_race.load(Ordering::SeqCst) > 0 {
+                state.finalize_lose_race.fetch_sub(1, Ordering::SeqCst);
+                // The racing sibling committed first: the entry is
+                // retrievable, but this caller's finalize is rejected.
+                entries.insert(id, EntryState::Finalized { blob });
+                return json_response(
+                    StatusCode::OK,
+                    &serde_json::json!({"ok": false, "message": "cache entry already finalized"}),
+                );
+            }
+            if state.finalize_reject.load(Ordering::SeqCst) > 0 {
+                state.finalize_reject.fetch_sub(1, Ordering::SeqCst);
+                return json_response(
+                    StatusCode::OK,
+                    &serde_json::json!({"ok": false, "message": "finalize rejected"}),
+                );
+            }
             entries.insert(id, EntryState::Finalized { blob });
             json_response(
                 StatusCode::OK,
@@ -383,6 +409,8 @@ async fn start_mock() -> Arc<MockState> {
         blocks: Mutex::new(HashMap::new()),
         events: Mutex::new(Vec::new()),
         rate_limit_creates: AtomicU32::new(0),
+        finalize_lose_race: AtomicU32::new(0),
+        finalize_reject: AtomicU32::new(0),
         counter: AtomicU32::new(0),
     });
     let accept_state = state.clone();
@@ -765,4 +793,59 @@ async fn lookup_miss_and_narinfo_wider_than_probe_window() {
         "expected probe, remainder, and stream GETs: {ranges:?}"
     );
     assert_eq!(ranges[ranges.len() - 3].as_deref(), Some("bytes=0-15"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn finalize_race_with_committed_sibling_is_already_exists() {
+    let state = start_mock().await;
+    let client = client_for(&state);
+    // The next finalize returns HTTP 200 `ok: false` while the entry IS
+    // committed (the racing sibling won with identical bytes).
+    state.finalize_lose_race.store(1, Ordering::SeqCst);
+
+    let nar = payload(512);
+    let narinfo = narinfo_for(HASH_A, 900);
+    let outcome = client
+        .upload(HASH_A, &narinfo, nar.as_slice(), nar.len() as u64)
+        .await
+        .unwrap();
+    assert_eq!(
+        outcome,
+        UploadOutcome::AlreadyExists,
+        "a key committed by a racing sibling is success, not failure"
+    );
+
+    // The recovery lookup is the final RPC on the wire.
+    assert_eq!(
+        rpc_paths(&state.events()),
+        vec![
+            format!("{RPC_BASE}CreateCacheEntry"),
+            format!("{RPC_BASE}FinalizeCacheEntryUpload"),
+            format!("{RPC_BASE}GetCacheEntryDownloadURL"),
+        ]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn finalize_not_ok_without_entry_stays_an_error() {
+    let state = start_mock().await;
+    let client = client_for(&state);
+    // The next finalize returns HTTP 200 `ok: false` and the entry stays
+    // uncommitted: no race, a genuine failure.
+    state.finalize_reject.store(1, Ordering::SeqCst);
+
+    let nar = payload(512);
+    let narinfo = narinfo_for(HASH_B, 900);
+    let err = client
+        .upload(HASH_B, &narinfo, nar.as_slice(), nar.len() as u64)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            &err,
+            BackendError::InvalidResponse(msg)
+                if msg.contains("FinalizeCacheEntryUpload not ok")
+        ),
+        "unexpected error: {err:?}"
+    );
 }

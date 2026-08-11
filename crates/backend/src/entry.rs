@@ -387,10 +387,30 @@ impl CacheEntryClient {
             Err(e) => return Err(self.noting_rate_limit(e)),
         };
         if !finalized.ok {
-            return Err(BackendError::InvalidResponse(format!(
-                "FinalizeCacheEntryUpload not ok for {key}: {}",
-                finalized.message
-            )));
+            // Finalize-time race: parallel jobs building overlapping store
+            // paths can each pass CreateCacheEntry for the same (key,
+            // version) -- both reserve before either commits -- and the
+            // service rejects the loser's finalize with a 200 `ok: false`.
+            // Identical key means identical content-addressed narinfo/NAR
+            // bytes, so if the entry now exists the winner's commit
+            // satisfies this upload. Only when the entry is also absent is
+            // the failed finalize a real error.
+            match self
+                .twirp
+                .get_cache_entry_download_url(&key, &version)
+                .await
+            {
+                Ok(resp) if resp.ok && !resp.signed_download_url.is_empty() => {
+                    tracing::debug!(%key, "finalize lost a commit race; entry present");
+                    return Ok(UploadOutcome::AlreadyExists);
+                }
+                _ => {
+                    return Err(BackendError::InvalidResponse(format!(
+                        "FinalizeCacheEntryUpload not ok for {key}: {}",
+                        finalized.message
+                    )));
+                }
+            }
         }
         tracing::info!(%key, entry_id = %finalized.entry_id, bytes = total, "uploaded packed entry");
         Ok(UploadOutcome::Uploaded)
