@@ -7,31 +7,31 @@ edition = "2024"
 version = "0.1.0"
 
 [workspace.dependencies]
-anyhow = "1"
-clap = "4"
-data-encoding = "2"
-ed25519-dalek = "2"
-http-body-util = "0.1"
-hyper = "1"
-hyper-util = "0.1"
-rand = "0.9"
+anyhow = "1.0.104"
+clap = "4.6.6"
+data-encoding = "2.11.1"
+ed25519-dalek = "3.0.0"
+http-body-util = "0.1.4"
+hyper = "1.11.0"
+hyper-util = "0.1.20"
+rand = "0.10.2"
 # rustls-only TLS; the default-features cut drops native-tls and HTTP/2,
 # neither needed by the Azure Blob endpoints. Trust roots come from the
 # runner system store; the nix build sandbox supplies them via SSL_CERT_FILE
 # from cacert (see nix/lib/rust/source.nix).
-reqwest = { version = "0.13.0", default-features = false, features = [
+reqwest = { version = "0.13.4", default-features = false, features = [
   "rustls",
 ] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-sha2 = "0.10"
-tokio = "1"
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-zstd = "0.13"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.151"
+sha2 = "0.11.0"
+tokio = "1.53.1"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+zstd = "0.13.3"
 # Raw io_uring bindings for the optional Linux file-read fast path. Runtime
 # probing selects a blocking pread fallback when unavailable.
-io-uring = "0.7"
+io-uring = "0.7.13"
 gha-cache-backend = { path = "crates/backend" }
 gha-cache-cli = { path = "crates/cli" }
 gha-cache-daemon = { path = "crates/daemon" }

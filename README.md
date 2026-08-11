@@ -14,12 +14,13 @@ permissions:
   packages: read # pulls the daemon artifact from ghcr.io
 
 steps:
-  - uses: oslaboratory/gha.nix@main
+  - uses: oslaboratory/gha.nix@<40-character-commit-sha>
 ```
 
 That is the whole integration. Every `nix build` / `nix develop` in the job
 transparently reads and feeds the repo-scoped Actions cache.
-The action resolves the immutable runtime commit behind `main` and imports that
+The commit pin is required because `gha.nix` is internal: a workflow token cannot
+resolve a moving ref such as `main` in another repository. The action imports that
 commit's matching provenance-attested daemon artifact, so action code and daemon
 code stay revision-aligned.
 

@@ -16,6 +16,7 @@
   "internalChecksFilter": "strict",
   "automerge": true,
   "automergeType": "pr",
+  "automergeStrategy": "squash",
   "platformAutomerge": true,
   "osvVulnerabilityAlerts": true,
   "vulnerabilityAlerts": {

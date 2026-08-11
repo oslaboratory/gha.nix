@@ -41,7 +41,7 @@ jobs:
       packages: ${{ steps.prepare.outputs.packages }}
     steps:
       - &checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - &nix-setup
         uses: ./
         with:
@@ -149,9 +149,9 @@ jobs:
       # ...) runs inside the build, exactly as `nix flake check` realises it.
       - name: ${{ matrix.attr }}
         run: nix build ".#${{ matrix.attr }}" --out-link result-check --print-build-logs
-      # Some checks (e.g. coverage) emit reports into their output; publish them
-      # when present. Checks that produce nothing are silently skipped.
-      - uses: actions/upload-artifact@v7
+      # Coverage and docs are the only checks whose outputs are worth publishing.
+      # Add future report-producing checks to this explicit allowlist.
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         if: matrix.attr == 'checks.aarch64-linux.coverage' || matrix.attr == 'checks.aarch64-linux.docs'
         with:
           name: ${{ matrix.attr }}
@@ -165,7 +165,7 @@ jobs:
       # excluded by construction of that whitelist.
       - name: Upload coverage to GitHub Code Quality
         if: matrix.attr == 'checks.aarch64-linux.coverage' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))
-        uses: actions/upload-code-coverage@v1
+        uses: actions/upload-code-coverage@1c15be36fc3733ba839b1dd643bd9556e4426dc1 # v1
         with:
           file: result-check/cobertura.xml
           language: Rust
@@ -205,7 +205,7 @@ jobs:
         run: |
           nix build ".#packages.${{ matrix.system }}.${{ matrix.name }}" --out-link result-pkg
           nix-store --export $(nix-store -qR result-pkg) | xz -T0 >"${{ matrix.name }}-${{ matrix.system }}.closure.xz"
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
           name: ${{ matrix.name }}-${{ matrix.system }}
           path: ${{ matrix.name }}-${{ matrix.system }}.closure.xz
@@ -216,7 +216,7 @@ jobs:
         if: matrix.security.sbom
         run: nix build ".#packages.${{ matrix.system }}.${{ matrix.name }}.security.sbom" --out-link result-sbom
       - if: matrix.security.sbom
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
           name: ${{ matrix.name }}-sbom-${{ matrix.system }}
           path: result-sbom/
@@ -225,7 +225,7 @@ jobs:
         if: matrix.security.provenance
         run: nix build ".#packages.${{ matrix.system }}.${{ matrix.name }}.security.provenance" --out-link result-prov
       - if: matrix.security.provenance
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
           name: ${{ matrix.name }}-provenance-${{ matrix.system }}
           path: result-prov/provenance.json
@@ -238,39 +238,56 @@ jobs:
         if: matrix.security.sbom
         run: nix run ".#packages.${{ matrix.system }}.${{ matrix.name }}.security.sarif" > grype.sarif
       - if: matrix.security.sbom
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
           name: ${{ matrix.name }}-sarif-${{ matrix.system }}
           path: grype.sarif
       - if: matrix.security.sbom
-        uses: github/codeql-action/upload-sarif@v4
+        uses: github/codeql-action/upload-sarif@5595ccaf912efad79be6eef63a5619ff05969be3 # v4
         with:
           sarif_file: grype.sarif
           category: grype-${{ matrix.name }}-${{ matrix.system }}
 
-      # The cargo dependency graph is platform-independent and shared by the
-      # package variants, so submit it once from the canonical package/system.
-      # syft leaves job/ref/sha empty; inject the API-required fields before POST.
+      # Submit the merged cargo plus Nix-closure dependency graph from the
+      # canonical Linux package. Same-repository PRs target their immutable head
+      # commit so organization policy evaluates the PR; fork PRs stay read-only.
+      # syft leaves job/ref/sha empty, so attach complete run and PR context.
       - name: Submit ${{ matrix.name }} dependency snapshot
-        if: matrix.security.sbom && github.event_name != 'pull_request' && matrix.system == 'x86_64-linux' && matrix.name == 'gha-cache-cli'
+        if: matrix.security.sbom && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && matrix.system == 'x86_64-linux' && matrix.name == 'gha-cache-cli'
+        env:
+          SNAPSHOT_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+          SNAPSHOT_REF: ${{ github.event_name == 'pull_request' && format('refs/heads/{0}', github.event.pull_request.head.ref) || github.ref }}
+          SNAPSHOT_PR_NUMBER: ${{ github.event.pull_request.number }}
+          SNAPSHOT_PR_HEAD: ${{ github.event.pull_request.head.label }}
+          SNAPSHOT_JOB_URL: ${{ format('{0}/{1}/actions/runs/{2}', github.server_url, github.repository, github.run_id) }}
         run: |
-          # The SBOM derivation installs the cargo document at a stable,
-          # name-independent path, so nothing here depends on crate vs attr
-          # naming.
-          syft convert result-sbom/cargo/sbom.cdx.json -o github-json=snapshot.json
+          syft convert result-sbom/sbom.cdx.json -o github-json=snapshot.json
           jq \
-            --arg sha "$GITHUB_SHA" \
-            --arg ref "$GITHUB_REF" \
-            --arg id "$GITHUB_RUN_ID" \
+            --arg sha "$SNAPSHOT_SHA" \
+            --arg ref "$SNAPSHOT_REF" \
+            --arg id "$GITHUB_RUN_ID:$GITHUB_RUN_ATTEMPT:$GITHUB_JOB:${{ matrix.name }}:${{ matrix.system }}" \
             --arg correlator "$GITHUB_JOB-${{ matrix.name }}-${{ matrix.system }}" \
-            '.sha = $sha | .ref = $ref | .job.id = $id | .job.correlator = $correlator' \
+            --arg job_url "$SNAPSHOT_JOB_URL" \
+            --arg event_name "$GITHUB_EVENT_NAME" \
+            --arg pull_request "$SNAPSHOT_PR_NUMBER" \
+            --arg pull_request_head "$SNAPSHOT_PR_HEAD" \
+            '
+              .sha = $sha
+              | .ref = $ref
+              | .job.id = $id
+              | .job.correlator = $correlator
+              | .job.html_url = $job_url
+              | .metadata.event_name = $event_name
+              | if $pull_request == "" then . else .metadata.pull_request = $pull_request end
+              | if $pull_request_head == "" then . else .metadata.pull_request_head = $pull_request_head end
+            ' \
             snapshot.json > submission.json
           gh api --method POST "repos/$GITHUB_REPOSITORY/dependency-graph/snapshots" --input submission.json
 
       # The canonical package is PGO-optimized; this attestation covers the
       # shipped (PGO) binaries directly.
       - name: Attest ${{ matrix.name }} build provenance
-        uses: actions/attest-build-provenance@v4
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
         with:
           # Attest every executable installed by the package (glob expanded by
           # the action), so multi-binary packages are fully covered.
@@ -370,7 +387,7 @@ jobs:
           printf '%s\n' "$digest" >"${{ matrix.system }}.digest"
       # Matrix job outputs collide nondeterministically at fan-in. Persist each
       # platform digest as a uniquely named one-line artifact instead.
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
           name: oci-manifest-${{ matrix.system }}
           path: ${{ matrix.system }}.digest
@@ -379,7 +396,7 @@ jobs:
       # `gh attestation verify oci://ghcr.io/oslaboratory/gha.nix/cache@<digest>
       # --repo oslaboratory/gha.nix` before importing the closure.
       - name: Attest platform manifest provenance
-        uses: actions/attest-build-provenance@v4
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
         with:
           # Fully qualified: the attest action parses the first path segment
           # as the registry, so a bare `oslaboratory/...` sends it looking for
@@ -404,7 +421,7 @@ jobs:
     steps:
       - *checkout
       - *nix-setup
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
         with:
           pattern: oci-manifest-*
           path: manifest-digests
@@ -422,15 +439,15 @@ jobs:
             "$x86_64_linux" "$aarch64_linux" "$aarch64_darwin")
           echo "digest=$digest" >>"$GITHUB_OUTPUT"
       - name: Attest index provenance
-        uses: actions/attest-build-provenance@v4
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
         with:
           subject-name: ghcr.io/oslaboratory/gha.nix/cache
           subject-digest: ${{ steps.index.outputs.digest }}
           push-to-registry: true
 
-  # Clean-room proof of the public contract: invoke through the repository ref
-  # with no checkout or image override, verify the published attestation and
-  # source revision, import the closure, and start the nested daemon action.
+  # Clean-room proof of the public contract. Check out the workflow commit by
+  # immutable SHA, then invoke that exact action locally so its derived
+  # cache:sha-<commit> image is the index this run just published and attested.
   verify-published:
     needs: publish-index
     runs-on: ubuntu-24.04
@@ -438,10 +455,12 @@ jobs:
       contents: read
       packages: read
     steps:
-      - uses: oslaboratory/gha.nix@main
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ./
       - name: Probe revision-pinned cache daemon
-        # This job intentionally has no checkout, so the repository-wide
-        # nix-develop default cannot resolve a flake here.
         shell: bash
         run: gha-cache status
 
@@ -456,7 +475,7 @@ jobs:
     steps:
       - *checkout
       - *nix-setup
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
         with:
           pattern: oci-manifest-*
           path: manifest-digests
