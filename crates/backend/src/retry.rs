@@ -87,8 +87,7 @@ where
 
 /// Apply +-50% jitter to `d` so concurrent workers do not retry in lockstep.
 fn jittered(d: Duration) -> Duration {
-    use rand::Rng as _;
-    d.mul_f64(rand::rng().random_range(0.5..1.5))
+    d.mul_f64(rand::random_range(0.5..1.5))
 }
 
 /// Write-side circuit breaker.
