@@ -1,0 +1,5 @@
+# The Actions runner downloads `uses:` actions as git archives; export-subst
+# makes GitHub stamp the resolved commit into this file at download time, so
+# the action knows its own SHA at runtime with no API call or token (see
+# actions/nix-setup/prefetch.mjs resolveSource).
+/actions/nix-setup/COMMIT export-subst

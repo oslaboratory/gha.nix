@@ -1,6 +1,6 @@
 name: nix-setup
 description: >-
-  Install Nix (vanilla upstream, recursive-nix enabled), import the gha-cache
+  Install Nix (vanilla upstream, recursive-nix enabled), import the gha-nix-cache
   daemon closure from its provenance-verified OCI artifact, and start the
   GitHub Actions-backed binary cache daemon. Zero required inputs.
 
@@ -44,6 +44,11 @@ inputs:
       Retention window for passively captured GitHub cache entries; 0 disables
       capture and cleanup. Forced to 0 for fork and Dependabot pull requests.
     default: "2"
+  passive-cleanup:
+    description: >-
+      Set to false to skip post-step deletion of expired passive entries so a
+      scheduled actions/retention workflow owns eviction; capture is unaffected.
+    default: "true"
   # The inputs below are forwarded verbatim to actions/cache-daemon, which
   # documents them and owns their defaults: an omitted input forwards as
   # empty, which the daemon treats as absent and replaces with its own
@@ -71,7 +76,7 @@ inputs:
 
 outputs:
   daemon-path:
-    description: Imported nix store path of the gha-cache-cli package.
+    description: Imported nix store path of the gha-nix-cache package.
     value: ${{ steps.import.outputs.daemon-path }}
 
 runs:
@@ -114,7 +119,7 @@ runs:
         # GitHub-hosted tops out ~125 MB/s to Azure) -- substitution is
         # IO-bound, so buy parallelism and keep the JIT cache visible:
         #   http-connections 64 (default 25): parallel narinfo/NAR fetches
-        #     across cache.nixos.org + the local gha-cache daemon.
+        #     across cache.nixos.org + the local gha-nix-cache daemon.
         #   max-substitution-jobs 32 (default 16): more concurrent path
         #     substitutions; saturates the proxy instead of the RTT.
         #   download-buffer-size 128 MiB (default 64): smooths fast-network/
@@ -159,11 +164,14 @@ runs:
         installCommand: ${{ inputs.cachix-install-command }}
         useDaemon: ${{ inputs.cachix-skip-push != 'true' && (inputs.cachix-auth-token != '' || inputs.cachix-signing-key != '') }}
     # The child is an ABI-only Node trampoline. Pin it immutably because current
-    # Depot runners predate GitHub's `$/` self-repository syntax; bump this SHA
-    # only when actions/cache-daemon itself changes.
-    - uses: oslaboratory/gha.nix/actions/cache-daemon@7cd4052085864f2bb5281bd1300ad1e557d299c1
+    # Depot runners (2.335.1) predate GitHub's `$/` self-repository syntax
+    # (runner >= 2.336.0). The pinned revision probes <daemon-path>/bin for the
+    # closure's single program, so binary renames need no pin bump; bump only
+    # when the trampoline's own ABI changes.
+    - uses: oslaboratory/gha.nix/actions/cache-daemon@9987d66c6b9acbc28b1e173a63f9445131f964a4
       env:
         INPUT_PASSIVE-RETENTION-DAYS: ${{ github.event_name == 'pull_request' && (github.event.pull_request.head.repo.fork || github.actor == 'dependabot[bot]') && '0' || inputs.passive-retention-days }}
+        INPUT_PASSIVE-CLEANUP: ${{ inputs.passive-cleanup }}
         GITHUB_TOKEN: ${{ github.token }}
         GITHUB_REPOSITORY: ${{ github.repository }}
       with:

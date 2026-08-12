@@ -1,21 +1,21 @@
 name: cache-daemon
 description: >-
-  Start the gha-cache daemon (Nix binary-cache bridge over the GitHub Actions
+  Start the gha-nix-cache daemon (Nix binary-cache bridge over the GitHub Actions
   cache service) and drain its upload queue in the post step. Must be a node
   action: only node steps receive ACTIONS_RUNTIME_TOKEN/ACTIONS_RESULTS_URL.
   index.mjs is a hand-authored trampoline; all logic is in the Rust
   binary's action-start/action-stop commands.
 
 # The Rust binary parses INPUT_* itself and treats empty as absent
-# (crates/cli/src/github.rs env_value), so every non-empty default below
-# mirrors a compiled-in fallback and must match crates/cli/src/action.rs
-# (state-file: crates/daemon/src/state.rs DEFAULT_PATH). nix-setup forwards
+# (src/github.rs env_value), so every non-empty default below mirrors a
+# compiled-in fallback and must match src/action.rs (state-file:
+# src/daemon/state.rs DEFAULT_PATH). nix-setup forwards
 # these inputs verbatim -- possibly empty -- and relies on those fallbacks.
 inputs:
   daemon-path:
     description: >-
-      Nix store path of the gha-cache-cli package; the daemon binary is
-      <daemon-path>/bin/gha-cache.
+      Nix store path of the gha-nix-cache package; the daemon binary is
+      <daemon-path>/bin/gha-nix-cache.
     required: true
   strict:
     description: Fail the job on cache setup or drain failures.
@@ -26,7 +26,7 @@ inputs:
   startup-budget-ms:
     description: >-
       Bring-up budget in milliseconds, measured from the composite
-      wrapper's pre-installer mark (GHA_CACHE_T_START) to full daemon
+      wrapper's pre-installer mark (GHA_NIX_CACHE_T_START) to full daemon
       configuration. Always reported via a workflow notice and a step
       summary row; only enforced when enforce-budget is true.
     default: "10000"
@@ -37,13 +37,18 @@ inputs:
     default: "false"
   state-file:
     description: Daemon state file path (port, token, pid).
-    default: "/etc/nix/gha-cache/state.json"
+    default: "/etc/nix/gha-nix-cache/state.json"
   passive-retention-days:
     description: >-
       Delete passive cache entries not accessed within this many days. Zero
       disables passive capture and cleanup. Requires GITHUB_TOKEN with
       actions: write when enabled.
     default: "2"
+  passive-cleanup:
+    description: >-
+      Set to false to skip post-step deletion of expired passive entries;
+      passive capture is unaffected.
+    default: "true"
   summary:
     description: >-
       Render the drain-time cache metrics table into GITHUB_STEP_SUMMARY

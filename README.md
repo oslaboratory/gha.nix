@@ -34,16 +34,18 @@ steps:
 
 Leaving `cachix-name` empty (the default) disables Cachix.
 
-`actions: write` lets the post step remove expired passive entries. Passive capture
-and cleanup are automatically disabled for fork and Dependabot pull requests,
-whose tokens cannot delete cache entries.
+`actions: write` lets the post step remove expired passive entries. Set
+`passive-cleanup: false` when a scheduled retention workflow owns eviction instead.
+Passive capture and inline cleanup are automatically disabled for fork and
+Dependabot pull requests, whose tokens cannot delete cache entries.
 
 That is the whole integration. Every `nix build` / `nix develop` in the job
 transparently reads and feeds the repo-scoped Actions cache.
-The commit pin is required because `gha.nix` is internal: a workflow token cannot
-resolve a moving ref such as `main` in another repository. The action imports that
-commit's matching provenance-attested daemon artifact, so action code and daemon
-code stay revision-aligned.
+Branch refs like `@main` work too: the runner downloads the action as a git
+archive, and an `export-subst` stamp tells the action its own resolved commit,
+which selects that commit's provenance-attested daemon artifact. Pinning by
+40-character SHA is still recommended so action code, artifact, and attestation
+stay immutable under review.
 
 ## Inputs
 
@@ -61,6 +63,7 @@ code stay revision-aligned.
 | `cachix-bin`                     | `""`                          | Custom Cachix binary path                                         |
 | `cachix-install-command`         | `""`                          | Custom Cachix installation command                                |
 | `passive-retention-days`         | `2`                           | Passive retention; `0` disables it, as enforced for untrusted PRs |
+| `passive-cleanup`                | `true`                        | Set `false` when scheduled retention owns eviction                |
 | `strict`                         | `true`                        | Cache errors fail the job instead of degrading                    |
 | `sign-key`                       | `""`                          | Optional ed25519 secret key path for narinfo signing              |
 | `startup-budget-ms`              | `10000`                       | Bring-up budget; measured phases print every run                  |
@@ -70,7 +73,7 @@ code stay revision-aligned.
 | `annotations`                    | `warnings`                    | `off` / `errors` / `warnings` workflow annotations                |
 | `log-level`                      | auto                          | `error..trace`; defaults to debug under `ACTIONS_STEP_DEBUG`      |
 
-Output: `daemon-path`, store path of the imported gha-cache package.
+Output: `daemon-path`, store path of the imported gha-nix-cache package.
 
 ## How it works
 
@@ -96,9 +99,27 @@ cache (cache.nixos.org) already serves are never ingested under either tier:
 the daemon answers 404 for them, so the repo budget is spent only on paths no
 public cache has.
 
-**Drain.** The post step finishes uploads, removes passive cache IDs whose
-`last_accessed_at` exceeds the configured retention, and writes substitution hit
-rates, upload volumes, and latency percentiles to the job's step summary.
+**Drain.** The post step finishes uploads and writes substitution hit rates, upload
+volumes, and latency percentiles to the job's step summary. By default it also
+removes passive cache IDs whose `last_accessed_at` exceeds the configured retention.
+Set `passive-cleanup: false` to preserve capture while moving eviction to the
+`actions/retention` action in a scheduled workflow:
+
+```yaml
+name: nix-cache-retention
+on:
+  schedule:
+    - cron: "17 4 * * *"
+permissions:
+  contents: read
+  packages: read
+  actions: write
+jobs:
+  retention:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: oslaboratory/gha.nix/actions/retention@<40-character-commit-sha>
+```
 
 Nothing here is rebuilt silently: a missing artifact may fall back to the
 bootstrap flake, but verification, download, or import failures are fatal.

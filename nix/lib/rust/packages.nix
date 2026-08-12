@@ -8,59 +8,27 @@
       pkgs,
       mkSecurityPassthrough,
       rustToolchainFor,
-      workspace,
-      workspaceRoot,
+      manifest,
       ...
     }:
     let
       inherit (pkgs) lib;
 
-      # Expand a workspace `members` entry (path or trailing `/*` glob) to paths.
-      expandMember =
-        pattern:
-        if lib.hasSuffix "/*" pattern then
-          let
-            dir = lib.removeSuffix "/*" pattern;
-          in
-          map (name: "${dir}/${name}") (
-            builtins.attrNames (
-              lib.filterAttrs (_: type: type == "directory") (builtins.readDir (workspaceRoot + "/${dir}"))
-            )
-          )
-        else
-          [ pattern ];
-
-      # Resolve pname/version straight from the manifest, falling back to the
-      # workspace version when the crate inherits it (`version.workspace = true`)
-      # - this avoids crane's placeholder-version warning from inherited fields.
-      readCrate =
-        path:
-        let
-          manifest = lib.importTOML (workspaceRoot + "/${path}/Cargo.toml");
-          version = manifest.package.version or null;
-        in
-        {
-          inherit manifest path;
-          pname = manifest.package.name;
-          version = if builtins.isString version then version else workspace.package.version;
-        };
-
-      # Use `default-members` when declared, falling back to `members` (the
-      # workspace no longer distinguishes the two).
-      defaultMembers = workspace.default-members or workspace.members or [ ];
-      crates = map readCrate (lib.concatMap expandMember defaultMembers);
-
-      # A crate is exposed as a package when it declares binary targets.
-      isBinaryCrate = crate: crate.manifest.bin or [ ] != [ ];
+      package = {
+        inherit manifest;
+        path = ".";
+        pname = manifest.package.name;
+        inherit (manifest.package) version;
+      };
 
       # The installed entrypoint: the sole binary, or the one named by `default-run`.
       mainProgram =
-        crate:
-        crate.manifest.package.default-run or (
-          if builtins.length crate.manifest.bin == 1 then
-            (builtins.head crate.manifest.bin).name
+        package:
+        package.manifest.package.default-run or (
+          if builtins.length package.manifest.bin == 1 then
+            (builtins.head package.manifest.bin).name
           else
-            throw "crate '${crate.pname}' declares multiple [[bin]] targets; set `default-run` in its Cargo.toml"
+            throw "package '${package.pname}' declares multiple [[bin]] targets; set `default-run` in Cargo.toml"
         );
 
       # Host target triple, used to locate cargo's release output directory.
@@ -81,8 +49,8 @@
       # which is exactly right for a binary rustup dist that cross-targets musl.
       craneLibStatic = (inputs.crane.mkLib pkgs.pkgsStatic).overrideToolchain (_p: staticToolchain);
 
-      # The profiling workload for a binary is declared per-bin in its crate's
-      # Cargo.toml so PGO data collection is designed alongside the binary:
+      # The profiling workload is declared per-bin in the root Cargo.toml so PGO
+      # data collection is designed alongside the binary:
       #
       #   [[package.metadata.pgo.<bin-name>.runs]]
       #   args  = ["--name", "world"]   # argv the instrumented binary is run with
@@ -99,9 +67,9 @@
           pgoMeta = crate.manifest.package.metadata.pgo or { };
         in
         (pgoMeta.${bin} or { }).runs or (throw ''
-          crate '${crate.pname}' ships PGO by default but declares no profiling
+          package '${crate.pname}' ships PGO by default but declares no profiling
           workload for bin '${bin}'; add [[package.metadata.pgo.${bin}.runs]]
-          to ${crate.path}/Cargo.toml'');
+          to Cargo.toml'');
 
       pgoWorkloadCommand =
         target: bin: run:
@@ -316,6 +284,6 @@
         );
     in
     {
-      packages = builtins.listToAttrs (lib.concatMap buildCrate (lib.filter isBinaryCrate crates));
+      packages = builtins.listToAttrs (buildCrate package);
     };
 }

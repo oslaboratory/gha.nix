@@ -450,49 +450,14 @@ dependencies = [
 ]
 
 [[package]]
-name = "gha-cache-backend"
+name = "gha-nix-cache"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "bytes",
- "data-encoding",
- "gha-cache-nar",
- "http-body-util",
- "hyper",
- "hyper-util",
- "parking_lot",
- "rand",
- "reqwest",
- "serde",
- "serde_json",
- "sha2",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "gha-cache-cli"
-version = "0.1.0"
-dependencies = [
- "anyhow",
  "clap",
- "gha-cache-daemon",
- "reqwest",
- "serde",
- "serde_json",
- "tokio",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "gha-cache-daemon"
-version = "0.1.0"
-dependencies = [
- "anyhow",
  "data-encoding",
  "ed25519-dalek",
- "gha-cache-backend",
- "gha-cache-nar",
  "http-body-util",
  "hyper",
  "hyper-util",
@@ -507,15 +472,6 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "zstd",
-]
-
-[[package]]
-name = "gha-cache-nar"
-version = "0.1.0"
-dependencies = [
- "data-encoding",
- "ed25519-dalek",
- "sha2",
 ]
 
 [[package]]

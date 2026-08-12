@@ -53,13 +53,13 @@ jobs:
           # is available before builds; verify-published below exercises this
           # commit's immutable artifact after publication completes.
           image: ghcr.io/oslaboratory/gha.nix/cache:latest
-          flake: .#gha-cache-cli
-          # Temporary main-branch safety valve: the current single-ledger daemon
-          # treats best-effort passive backlog as fatal when a cold store delta
-          # exceeds the drain deadline. PR #10 replaces this with independent
-          # durable/passive ledgers, then re-enables passive capture while the
-          # scheduled retention workflow owns eviction.
-          passive-retention-days: "0"
+          flake: .#gha-nix-cache
+          # Independent ledgers keep unfinished best-effort passive work
+          # nonfatal; the scheduled retention workflow owns entry eviction.
+          passive-cleanup: "false"
+          # The fixed native GitHub-hosted lane observes transport health but
+          # must not fail on shared cache-service quota/rate pressure.
+          strict: ${{ github.job != 'github-runner' }}
           # The organization cache is private; fork and Dependabot PRs have no secret.
           cachix-name: ${{ secrets.CACHIX_AUTH_TOKEN != '' && 'osventuresllc' || '' }}
           cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
@@ -73,7 +73,7 @@ jobs:
           # Cache-aware checks matrix. nix-eval-jobs' embedded libnix reported
           # false misses for this localhost substituter (run 31520207516 then
           # substituted the same outputs), so use it only for one-pass evaluation
-          # and ask the installed Nix directly whether every output is in gha-cache.
+          # and ask the installed Nix directly whether every output is in gha-nix-cache.
           # Coverage always runs because its Code Quality upload is a per-run side
           # effect. Eval-error lines have no outputs and therefore stay in the matrix.
           cache_url=$(nix config show --json \
@@ -267,7 +267,7 @@ jobs:
       # commit so organization policy evaluates the PR; fork PRs stay read-only.
       # syft leaves job/ref/sha empty, so attach complete run and PR context.
       - name: Submit ${{ matrix.name }} dependency snapshot
-        if: matrix.security.sbom && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && matrix.system == 'x86_64-linux' && matrix.name == 'gha-cache-cli'
+        if: matrix.security.sbom && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && matrix.system == 'x86_64-linux' && matrix.name == 'gha-nix-cache'
         env:
           SNAPSHOT_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
           SNAPSHOT_REF: ${{ github.event_name == 'pull_request' && format('refs/heads/{0}', github.event.pull_request.head.ref) || github.ref }}
@@ -321,8 +321,13 @@ jobs:
       - *nix-setup
       # Actionlint already runs inside the pre-commit derivation; do not repeat it
       # after paying for this runner solely to exercise the cache endpoint.
+      # This lane proves the native GitHub-hosted cache transport, not upload
+      # capacity. GitHub's shared cache service may rate-limit a cold passive
+      # backlog; passive failures are nonfatal in the class-aware daemon, and
+      # strict=false also prevents transient durable quota pressure from making
+      # this observational probe flaky.
       - name: Probe cache daemon
-        run: gha-cache status
+        run: gha-nix-cache status
 
   # Single fixed status check that aggregates the dynamic check/package matrices.
   # The matrix job names vary per run, so branch protection (and Renovate's
@@ -486,7 +491,7 @@ jobs:
           cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
       - name: Probe revision-pinned cache daemon
         shell: bash
-        run: gha-cache status
+        run: gha-nix-cache status
 
   # Advance the fleet default only after the revision-pinned public action has
   # imported and started the exact immutable artifact published above.

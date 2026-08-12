@@ -24,7 +24,7 @@
         #   $out/cobertura.xml  - Cobertura XML (GitHub Code Quality upload)
         #   $out/html/          - browsable HTML report
         # Dependency/stdlib sources under /nix/store are excluded so only
-        # workspace code is reported.
+        # package code is reported.
         coverage = craneLib.mkCargoDerivation (
           commonArgs
           // {
@@ -43,7 +43,7 @@
 
               # Rewrite absolute sandbox paths to repo-relative so the reports
               # map onto the repository when uploaded (Codecov / GitHub Code
-              # Quality). The build runs from the workspace root ($PWD).
+              # Quality). The build runs from the repository root ($PWD).
               for f in "$out/lcov.info" "$out/cobertura.xml"; do
                 sed "s|$PWD/||g" "$f" >"$f.tmp" && mv "$f.tmp" "$f"
               done
