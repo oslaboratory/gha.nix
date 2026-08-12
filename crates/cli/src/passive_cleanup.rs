@@ -25,16 +25,30 @@ pub(crate) fn cleanup(retention_days: u64) -> anyhow::Result<usize> {
         return Ok(0);
     }
 
-    let config = CleanupConfig::from_env()?;
+    run_with_budget(
+        &CleanupConfig::from_env()?,
+        retention_days,
+        SystemTime::now(),
+    )
+}
+
+/// Build the runtime and run [`cleanup_at`] under [`CLEANUP_BUDGET`]. The
+/// timeout future MUST be constructed inside `block_on`: `tokio::time::timeout`
+/// registers its timer with the current reactor at creation, and evaluating it
+/// as the `block_on` argument panics with "there is no reactor running".
+fn run_with_budget(
+    config: &CleanupConfig,
+    retention_days: u64,
+    now: SystemTime,
+) -> anyhow::Result<usize> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .context("building passive cache cleanup runtime")?;
     runtime
-        .block_on(tokio::time::timeout(
-            CLEANUP_BUDGET,
-            cleanup_at(&config, retention_days, SystemTime::now()),
-        ))
+        .block_on(async {
+            tokio::time::timeout(CLEANUP_BUDGET, cleanup_at(config, retention_days, now)).await
+        })
         .context("passive cache cleanup exceeded its 60s budget")?
 }
 
@@ -513,12 +527,11 @@ mod tests {
         .unwrap()
     }
 
+    /// Every test runs the PRODUCTION runtime + budget wrapper, so a timer
+    /// constructed outside the reactor (the verify-published panic) fails
+    /// here instead of in the post step of every consumer.
     fn run_cleanup(config: &CleanupConfig, days: u64) -> anyhow::Result<usize> {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(cleanup_at(config, days, now()))
+        run_with_budget(config, days, now())
     }
 
     #[test]
