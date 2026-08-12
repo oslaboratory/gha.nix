@@ -31,6 +31,7 @@ import {
   mkdtempSync,
   mkdirSync,
   openSync,
+  readFileSync,
   statSync,
   renameSync,
   rmSync,
@@ -66,6 +67,24 @@ const SHA = /^[0-9a-f]{40}$/iu;
 const REPOSITORY = /^[a-z0-9_.-]+\/[a-z0-9_.-]+$/iu;
 const DIGEST = /^sha256:[0-9a-f]{64}$/u;
 
+// The runner downloads `uses:` actions as git archives, and `.gitattributes`
+// marks COMMIT (next to this script) export-subst, so GitHub stamps the
+// resolved commit into it at download time. That lets a branch ref like
+// `@main` self-identify with no API call and no cross-repo token. A plain
+// git checkout (`uses: ./`, local dev) leaves the literal `$Format:%H$`
+// placeholder, which fails the SHA shape test and falls back to ref
+// resolution below.
+const archiveStampedSha = () => {
+  try {
+    const stamped = readFileSync(`${import.meta.dirname}/COMMIT`, "utf8")
+      .trim()
+      .toLowerCase();
+    return SHA.test(stamped) ? stamped : "";
+  } catch {
+    return "";
+  }
+};
+
 const resolveSource = async (env) => {
   const repository = env.ACTION_REPOSITORY || env.CALLER_REPOSITORY || "";
   if (!REPOSITORY.test(repository)) fatal(`invalid action repository: ${repository || "<empty>"}`);
@@ -77,6 +96,7 @@ const resolveSource = async (env) => {
   const ref = env.ACTION_REF || env.CALLER_SHA;
   if (!ref) fatal("missing action ref and caller SHA");
   let sha = ref.toLowerCase();
+  if (!SHA.test(sha) && env.ACTION_REF) sha = archiveStampedSha() || sha;
   if (!SHA.test(sha)) {
     const api = (env.GITHUB_API_URL || "https://api.github.com").replace(/\/+$/u, "");
     const url = `${api}/repos/${repository}/commits/${encodeURIComponent(ref)}`;

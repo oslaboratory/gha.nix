@@ -41,10 +41,11 @@ Dependabot pull requests, whose tokens cannot delete cache entries.
 
 That is the whole integration. Every `nix build` / `nix develop` in the job
 transparently reads and feeds the repo-scoped Actions cache.
-The commit pin is required because `gha.nix` is internal: a workflow token cannot
-resolve a moving ref such as `main` in another repository. The action imports that
-commit's matching provenance-attested daemon artifact, so action code and daemon
-code stay revision-aligned.
+Branch refs like `@main` work too: the runner downloads the action as a git
+archive, and an `export-subst` stamp tells the action its own resolved commit,
+which selects that commit's provenance-attested daemon artifact. Pinning by
+40-character SHA is still recommended so action code, artifact, and attestation
+stay immutable under review.
 
 ## Inputs
 
