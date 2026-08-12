@@ -108,7 +108,6 @@ const fn is_repository_byte(byte: u8) -> bool {
 
 #[derive(Deserialize)]
 struct CachePage {
-    total_count: usize,
     actions_caches: Vec<CacheEntry>,
 }
 
@@ -157,7 +156,6 @@ async fn list_stale_ids(
     let mut stale_ids = Vec::new();
     let mut seen_ids = HashSet::new();
     let mut previous_access = None;
-    let mut listed = 0usize;
     let mut complete = false;
 
     for page_number in 1..=MAX_LIST_PAGES {
@@ -167,9 +165,6 @@ async fn list_stale_ids(
             "GitHub returned more than {PAGE_SIZE} cache entries on one page"
         );
         let page_len = page.actions_caches.len();
-        listed = listed
-            .checked_add(page_len)
-            .context("GitHub cache listing count overflowed")?;
 
         for cache in page.actions_caches {
             anyhow::ensure!(
@@ -209,7 +204,11 @@ async fn list_stale_ids(
             stale_ids.push(cache.id);
         }
 
-        if complete || page_len < PAGE_SIZE || listed >= page.total_count {
+        // A short page is the end of the listing. The reported total_count is
+        // deliberately NOT a terminator: it changes while scanning, and a
+        // boundary entry repeated across pages would inflate a raw running
+        // count past it, ending the scan with unread pages of stale entries.
+        if complete || page_len < PAGE_SIZE {
             complete = true;
             break;
         }
@@ -616,6 +615,47 @@ mod tests {
             .filter(|request| request.starts_with("DELETE /repos/owner/repo/actions/caches/"))
             .count();
         assert_eq!(deletions, 100);
+    }
+
+    #[test]
+    fn duplicate_inflated_count_does_not_end_the_scan_early() {
+        // total_count is 200 and a boundary duplicate makes two full pages
+        // carry 200 raw but only 199 unique entries; a raw-count terminator
+        // would stop here and strand ID 200 on the unread third page.
+        let stale = |id: u64| {
+            serde_json::json!({
+                "id": id,
+                "key": format!("nix/passive/v1/{id}"),
+                "last_accessed_at": "2026-08-01T00:00:00Z"
+            })
+        };
+        let page_one = serde_json::json!({
+            "total_count": 200,
+            "actions_caches": (1..=100).map(stale).collect::<Vec<_>>()
+        })
+        .to_string();
+        let page_two = serde_json::json!({
+            "total_count": 200,
+            "actions_caches": std::iter::once(stale(100))
+                .chain((101..=199).map(stale))
+                .collect::<Vec<_>>()
+        })
+        .to_string();
+        let page_three = serde_json::json!({
+            "total_count": 200,
+            "actions_caches": [stale(200)]
+        })
+        .to_string();
+        let mut responses = vec![
+            response("200 OK", &page_one, &[]),
+            response("200 OK", &page_two, &[]),
+            response("200 OK", &page_three, &[]),
+        ];
+        responses.extend((0..200).map(|_| response("204 No Content", "", &[])));
+        let (base, server) = start_mock(responses);
+
+        assert_eq!(run_cleanup(&config(base), 2).unwrap(), 200);
+        assert_eq!(server.join().unwrap().len(), 203);
     }
 
     #[test]
