@@ -566,7 +566,7 @@ fn wait_ready(state_file: &Path, budget: Duration, log_path: &Path) -> anyhow::R
 }
 
 /// Workflow command files use newlines as record boundaries. Paths written to
-/// GITHUB_STATE/GITHUB_ENV must therefore be one physical line; accepting a
+/// `GITHUB_STATE`/`GITHUB_ENV` must therefore be one physical line; accepting
 /// CR/LF would let a caller inject a second environment or state record.
 fn validate_workflow_file_value(path: &Path, name: &str) -> anyhow::Result<()> {
     let value = path
