@@ -177,11 +177,16 @@ async fn list_stale_ids(
                 "GitHub returned cache key {:?} outside passive prefix {PASSIVE_KEY_PREFIX:?}",
                 cache.key
             );
-            anyhow::ensure!(
-                seen_ids.insert(cache.id),
-                "GitHub returned duplicate cache ID {} while paginating",
-                cache.id
-            );
+            // Offset pagination over a mutable, last_accessed_at-sorted list:
+            // an insertion by a concurrent job pushes the tail of one page to
+            // the head of the next, so a repeated ID is expected, not corrupt.
+            if !seen_ids.insert(cache.id) {
+                tracing::debug!(
+                    id = cache.id,
+                    "cache ID repeated across pages; already processed"
+                );
+                continue;
+            }
             let accessed = parse_github_timestamp(&cache.last_accessed_at).with_context(|| {
                 format!("parsing last_accessed_at for GitHub cache ID {}", cache.id)
             })?;
@@ -570,6 +575,47 @@ mod tests {
 
         assert_eq!(run_cleanup(&config(base), 2).unwrap(), 0);
         assert_eq!(server.join().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn repeated_id_across_page_boundary_is_skipped_not_fatal() {
+        // A concurrent job inserting a passive entry mid-scan shifts the
+        // offset pages, so the tail of page 1 reappears as the head of page 2.
+        let stale = |id: u64| {
+            serde_json::json!({
+                "id": id,
+                "key": format!("nix/passive/v1/{id}"),
+                "last_accessed_at": "2026-08-01T00:00:00Z"
+            })
+        };
+        let page_one = serde_json::json!({
+            "total_count": 101,
+            "actions_caches": (1..=100).map(stale).collect::<Vec<_>>()
+        })
+        .to_string();
+        let page_two = serde_json::json!({
+            "total_count": 101,
+            "actions_caches": [
+                stale(100),
+                {"id": 101, "key": "nix/passive/v1/fresh", "last_accessed_at": "2026-08-10T00:00:00Z"}
+            ]
+        })
+        .to_string();
+        let mut responses = vec![
+            response("200 OK", &page_one, &[]),
+            response("200 OK", &page_two, &[]),
+        ];
+        responses.extend((0..100).map(|_| response("204 No Content", "", &[])));
+        let (base, server) = start_mock(responses);
+
+        assert_eq!(run_cleanup(&config(base), 2).unwrap(), 100);
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 102);
+        let deletions = requests[2..]
+            .iter()
+            .filter(|request| request.starts_with("DELETE /repos/owner/repo/actions/caches/"))
+            .count();
+        assert_eq!(deletions, 100);
     }
 
     #[test]
