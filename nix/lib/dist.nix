@@ -1,5 +1,5 @@
 # OCI distribution: artifacts and the publish apps that ship them. Everything
-# derives from the single canonical closure root (gha-cache-cli) so the
+# derives from the single canonical closure root (gha-nix-cache) so the
 # runnable image, the importable closure, and the pushed manifests can never
 # drift apart. The delivery workflow only runs `nix run .#publish-oci` /
 # `.#publish-oci-index`; every store path, tool, and artifact name below is
@@ -16,7 +16,7 @@
       # 12.9 MB / ~0.44 s for the dynamic closure, and runner bring-up is
       # budgeted in seconds. Darwin has no static build and keeps the
       # canonical dynamic closure.
-      shipped = if isLinux then config.packages.gha-cache-cli-static else config.packages.gha-cache-cli;
+      shipped = if isLinux then config.packages.gha-nix-cache-static else config.packages.gha-nix-cache;
 
       # The OCI platform string this system's manifest is published under.
       # publish-oci takes the platform as an argument (fixed CLI contract) but
@@ -76,7 +76,7 @@
       '';
 
       # Per-platform manifest assembly + push. Each platform manifest is a
-      # runnable image (docker run -> gha-cache entrypoint) whose last layer
+      # runnable image (docker run -> gha-nix-cache entrypoint) whose last layer
       # additionally carries the xz'd `nix-store --export` of the full shipped
       # closure, wrapped in a deterministic tar: every layer in a runnable
       # manifest must be an unpackable tar matching a config diff_id, so a raw
@@ -114,7 +114,7 @@
           usage() {
             echo "usage: publish-oci <image-repo> <tag> <platform>" >&2
             echo "  e.g. publish-oci ghcr.io/oslaboratory/gha.nix/cache ${system} ${ociPlatform}" >&2
-            echo "  GHA_CACHE_PUBLISH_DRY_RUN=1 stops before the registry push and" >&2
+            echo "  GHA_NIX_CACHE_PUBLISH_DRY_RUN=1 stops before the registry push and" >&2
             echo "  prints the digest it would have pushed (layout kept on disk)." >&2
           }
           if [ "$#" -ne 3 ]; then
@@ -128,7 +128,7 @@
             echo "publish-oci: this build ships ${ociPlatform} (system ${system}); got '$platform'" >&2
             exit 64
           fi
-          dry_run=''${GHA_CACHE_PUBLISH_DRY_RUN:-0}
+          dry_run=''${GHA_NIX_CACHE_PUBLISH_DRY_RUN:-0}
 
           workdir=$(mktemp -d)
           if [ "$dry_run" = 1 ]; then
@@ -191,7 +191,7 @@
                 # manifest skeleton; the closure layer appended below is the
                 # only layer. The entrypoint is descriptive metadata (nothing
                 # runs darwin containers) recording the in-closure binary path.
-                image_config=$(jq -nc --arg entry "${lib.getExe' shipped "gha-cache"}" '{
+                image_config=$(jq -nc --arg entry "${lib.getExe' shipped "gha-nix-cache"}" '{
                   architecture: "arm64", os: "darwin", created: "1970-01-01T00:00:00Z",
                   config: { Entrypoint: [$entry] },
                   rootfs: { type: "layers", diff_ids: [] }, history: []
@@ -374,7 +374,7 @@
             # Outbound TLS (GHA cache service, ghcr.io) needs a trust root.
             pkgs.dockerTools.caCertificates
           ];
-          config.Entrypoint = [ (lib.getExe' shipped "gha-cache") ];
+          config.Entrypoint = [ (lib.getExe' shipped "gha-nix-cache") ];
         };
         # The stream/import/convert dance publish-oci used to run at push
         # time, moved to build time: the OCI layout is a pure function of

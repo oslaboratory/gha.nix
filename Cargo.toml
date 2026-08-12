@@ -1,19 +1,35 @@
-[workspace]
-members = ["crates/*"]
-resolver = "3"
-
-[workspace.package]
-edition = "2024"
+[package]
+name = "gha-nix-cache"
 version = "0.1.0"
+edition = "2024"
 
-[workspace.dependencies]
+[[bin]]
+name = "gha-nix-cache"
+path = "src/main.rs"
+
+[features]
+default = ["uring"]
+uring = ["dep:io-uring"]
+
+# PGO training workload (consumed by nix/lib/rust/packages.nix): the hidden
+# `selftest` subcommand exercises the real hot paths -- NAR encode, zstd,
+# sha256, the hyper server surface, and the backend upload/download client
+# -- fully in-process, with no network and no GHA credentials, and exits
+# non-zero on any mismatch so a broken workload fails the build.
+[[package.metadata.pgo.gha-nix-cache.runs]]
+args = ["selftest"]
+
+[dependencies]
 anyhow = "1.0.104"
-clap = "4.6.6"
+# Named so block ids and chunk buffers can use the exact types already in the
+# dependency graph (reqwest/hyper pull both in); zero new compile units.
+bytes = "1.12.1"
+clap = { version = "4.6.6", features = ["derive", "env"] }
 data-encoding = "2.11.1"
 ed25519-dalek = "3.0.0"
 http-body-util = "0.1.4"
-hyper = "1.11.0"
-hyper-util = "0.1.20"
+hyper = { version = "1.11.0", features = ["http1", "server", "client"] }
+hyper-util = { version = "0.1.20", features = ["tokio"] }
 rand = "0.10.2"
 # rustls-only TLS; the default-features cut drops native-tls and HTTP/2,
 # neither needed by the Azure Blob endpoints. Trust roots come from the
@@ -25,19 +41,21 @@ reqwest = { version = "0.13.4", default-features = false, features = [
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
 sha2 = "0.11.0"
-tokio = "1.53.1"
+tokio = { version = "1.53.1", features = ["full"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 zstd = "0.13.3"
+
 # Raw io_uring bindings for the optional Linux file-read fast path. Runtime
 # probing selects a blocking pread fallback when unavailable.
-io-uring = "0.7.14"
-gha-cache-backend = { path = "crates/backend" }
-gha-cache-cli = { path = "crates/cli" }
-gha-cache-daemon = { path = "crates/daemon" }
-gha-cache-nar = { path = "crates/nar" }
+[target.'cfg(target_os = "linux")'.dependencies]
+io-uring = { version = "0.7.14", optional = true }
 
-[workspace.lints.clippy]
+[dev-dependencies]
+# Test-only: poison-free locks for the in-process mock cache service.
+parking_lot = "0.12.5"
+
+[lints.clippy]
 # Broad, opinionated groups sit at the lowest priority so more specific entries
 # win. `clippy::all` includes the `correctness` lints (deny-by-default in
 # clippy); since the group sets them to `warn`, we re-assert `correctness` at a
@@ -47,7 +65,7 @@ pedantic = { level = "warn", priority = -2 }
 correctness = { level = "deny", priority = -1 }
 
 [profile.release]
-# Whole-program optimization for the distributed `gha-cache` binary.
+# Whole-program optimization for the distributed `gha-nix-cache` binary.
 # `lto = "fat"` typically buys ~10-20% runtime and a smaller binary;
 # `codegen-units = 1` lets the optimizer see each crate as a whole. Both change
 # only codegen (never behavior) and add no dependencies. Cost: slower

@@ -3,26 +3,25 @@
     { craneLib, pkgs, ... }:
     let
       inherit (pkgs) lib;
-      workspaceRoot = ../../../.;
-      inherit (lib.importTOML (workspaceRoot + "/Cargo.toml")) workspace;
+      sourceRoot = ../../../.;
+      manifest = lib.importTOML (sourceRoot + "/Cargo.toml");
 
       src = lib.cleanSourceWith {
-        src = workspaceRoot;
+        src = sourceRoot;
         filter = craneLib.filterCargoSources;
       };
     in
     {
-      # Parse the root manifest once and share it (and the workspace root path)
-      # with the other Rust modules so they don't each re-import Cargo.toml.
+      # Parse the root manifest once and share it with the other Rust modules.
       _module.args = {
-        inherit workspace workspaceRoot;
+        inherit manifest;
 
         commonArgs = {
           inherit src;
           strictDeps = true;
 
-          pname = "gha-cache";
-          inherit (workspace.package) version;
+          pname = manifest.package.name;
+          inherit (manifest.package) version;
 
           # reqwest's rustls backend loads trust roots from the system store at
           # client construction (correct at runtime: runners and GHES carry

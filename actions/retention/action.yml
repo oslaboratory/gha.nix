@@ -1,0 +1,59 @@
+name: nix-cache-retention
+description: >-
+  Delete expired passive GitHub Actions cache entries. The workflow must grant
+  actions: write permission.
+
+inputs:
+  retention-days:
+    description: Delete passive entries not accessed within this many days.
+    default: "2"
+  image:
+    description: >-
+      GHCR reference override whose artifact selection the caller controls;
+      provenance is still required from the action repository.
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - id: prefetch
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        GITHUB_ACTOR: ${{ github.actor }}
+        ACTION_REPOSITORY: ${{ github.action_repository }}
+        ACTION_REF: ${{ github.action_ref }}
+        CALLER_REPOSITORY: ${{ github.repository }}
+        CALLER_SHA: ${{ github.sha }}
+        IMAGE: ${{ inputs.image }}
+        FLAKE: ""
+      run: node "$GITHUB_ACTION_PATH/../nix-setup/prefetch.mjs"
+    - uses: DeterminateSystems/nix-installer-action@33c9ab3ef95cd57c164d9d6eb1f9a46338538d41
+      with:
+        determinate: false
+        diagnostic-endpoint: ""
+        extra-conf: |
+          experimental-features = nix-command flakes recursive-nix
+          extra-system-features = recursive-nix
+          http-connections = 64
+          max-substitution-jobs = 32
+          download-buffer-size = 134217728
+          narinfo-cache-negative-ttl = 0
+    - name: Prune nix settings this Nix does not know
+      shell: bash
+      env:
+        PROBE_WITH: ""
+      run: node "$GITHUB_ACTION_PATH/../nix-setup/prune.mjs"
+    - id: import
+      shell: bash
+      env:
+        FLAKE: ""
+      run: node "$GITHUB_ACTION_PATH/../nix-setup/import.mjs"
+    - name: Delete expired passive cache entries
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ github.token }}
+        GITHUB_REPOSITORY: ${{ github.repository }}
+      run: >-
+        "${{ steps.import.outputs.daemon-path }}/bin/gha-nix-cache"
+        passive-cleanup --retention-days "${{ inputs.retention-days }}"

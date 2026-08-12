@@ -1,4 +1,4 @@
-// Import the published gha-cache daemon closure the prefetch already
+// Import the published gha-nix-cache daemon closure the prefetch already
 // verified, or build the bootstrap flake when nothing has been published
 // yet.
 //
@@ -6,7 +6,7 @@
 // TypeScript, no build step -- node builtins only, on the node >= 20 that
 // every fleet image ships.
 //
-// Consumes the prefetch protocol under $GHA_CACHE_PREFETCH_DIR (status,
+// Consumes the prefetch protocol under $GHA_NIX_CACHE_PREFETCH_DIR (status,
 // log, closure.tar, closure-meta.env, times.env) and hands the imported
 // store path to the cache-daemon action via $GITHUB_OUTPUT.
 
@@ -33,10 +33,10 @@ if (major < 20) {
 
 const {
   FLAKE,
-  GHA_CACHE_IMAGE: IMAGE,
+  GHA_NIX_CACHE_IMAGE: IMAGE,
   GITHUB_ENV,
   GITHUB_OUTPUT,
-  GHA_CACHE_PREFETCH_DIR,
+  GHA_NIX_CACHE_PREFETCH_DIR,
 } = process.env;
 for (const [key, value] of Object.entries({ GITHUB_ENV, GITHUB_OUTPUT })) {
   if (!value) fatal(`missing required environment variable ${key}`);
@@ -49,13 +49,13 @@ const catLog = (work) => {
   } catch {}
 };
 
-envAppend(`GHA_CACHE_T_INSTALLER_DONE=${Date.now()}`);
+envAppend(`GHA_NIX_CACHE_T_INSTALLER_DONE=${Date.now()}`);
 
 let tImport;
 let daemonPath;
 
 const buildFlake = () => {
-  envAppend("GHA_CACHE_SETUP_MODE=flake");
+  envAppend("GHA_NIX_CACHE_SETUP_MODE=flake");
   tImport = Date.now();
   const build = spawnSync("nix", ["build", FLAKE, "--no-link", "--print-out-paths"], {
     encoding: "utf8",
@@ -128,9 +128,9 @@ const importClosure = (work) => {
 };
 
 if (IMAGE) {
-  envAppend("GHA_CACHE_SETUP_MODE=image");
-  const work = GHA_CACHE_PREFETCH_DIR;
-  if (!work) fatal("missing required environment variable GHA_CACHE_PREFETCH_DIR");
+  envAppend("GHA_NIX_CACHE_SETUP_MODE=image");
+  const work = GHA_NIX_CACHE_PREFETCH_DIR;
+  if (!work) fatal("missing required environment variable GHA_NIX_CACHE_PREFETCH_DIR");
   const deadline = Date.now() + 120000;
   while (!existsSync(`${work}/status`)) {
     if (Date.now() >= deadline) {
@@ -158,8 +158,8 @@ if (IMAGE) {
   buildFlake();
 }
 
-envAppend(`GHA_CACHE_T_IMPORT_START=${tImport}`);
-envAppend(`GHA_CACHE_T_IMPORT_DONE=${Date.now()}`);
+envAppend(`GHA_NIX_CACHE_T_IMPORT_START=${tImport}`);
+envAppend(`GHA_NIX_CACHE_T_IMPORT_DONE=${Date.now()}`);
 
 // The published closure is a single-program package (dist.nix `shipped`,
 // meta.mainProgram). Validate that invariant instead of coupling import to a

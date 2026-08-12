@@ -1,5 +1,5 @@
 {
-  description = "gha-cache: GitHub Actions cache tooling";
+  description = "gha-nix-cache: Nix-native caching for GitHub Actions";
 
   inputs = {
     crane = {

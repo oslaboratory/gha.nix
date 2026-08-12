@@ -1,4 +1,4 @@
-// Prefetch the gha-cache daemon closure from its OCI artifact on ghcr.io.
+// Prefetch the gha-nix-cache daemon closure from its OCI artifact on ghcr.io.
 //
 // This file bootstraps the Rust binary, so it cannot be the Rust binary.
 // It is covenant-bound: one hand-authored file, zero npm dependencies, no
@@ -21,7 +21,7 @@
 //   log               stdout+stderr of `run`, redirected by `wait`
 //   closure.tar       the annotated closure layer blob
 //   closure-meta.env  shell-safe KEY='VALUE' identity annotations
-//   times.env         GHA_CACHE_T_*=epoch-ms marks (T_FETCH_START is
+//   times.env         GHA_NIX_CACHE_T_*=epoch-ms marks (T_FETCH_START is
 //                     launch's, written before the worker starts)
 
 import {
@@ -110,9 +110,9 @@ if (mode === "launch") {
   // Date.now() is already epoch-ms on both Linux and macOS runners (the
   // bash predecessor needed perl Time::HiRes for this: BSD date has no %N
   // and bash 3.2 no EPOCHREALTIME). action-start reads the same clock.
-  appendFileSync(GITHUB_ENV, `GHA_CACHE_T_START=${Date.now()}\n`);
+  appendFileSync(GITHUB_ENV, `GHA_NIX_CACHE_T_START=${Date.now()}\n`);
   const source = await resolveSource(process.env);
-  appendFileSync(GITHUB_ENV, `GHA_CACHE_IMAGE=${source.image}\n`);
+  appendFileSync(GITHUB_ENV, `GHA_NIX_CACHE_IMAGE=${source.image}\n`);
   const platform = {
     "linux/x64": "linux/amd64",
     "linux/arm64": "linux/arm64",
@@ -121,9 +121,9 @@ if (mode === "launch") {
   if (!platform) fatal(`unsupported runner platform: ${process.platform}/${process.arch}`);
   // Each invocation owns its protocol files. A fixed directory can expose a
   // stale `ok` and closure to a second action invocation in the same job.
-  const work = mkdtempSync(`${RUNNER_TEMP}/gha-cache-prefetch-`);
-  appendFileSync(GITHUB_ENV, `GHA_CACHE_PREFETCH_DIR=${work}\n`);
-  appendFileSync(`${work}/times.env`, `GHA_CACHE_T_FETCH_START=${Date.now()}\n`);
+  const work = mkdtempSync(`${RUNNER_TEMP}/gha-nix-cache-prefetch-`);
+  appendFileSync(GITHUB_ENV, `GHA_NIX_CACHE_PREFETCH_DIR=${work}\n`);
+  appendFileSync(`${work}/times.env`, `GHA_NIX_CACHE_T_FETCH_START=${Date.now()}\n`);
   // Detached with all stdio closed, so the step exits immediately: the
   // runner would otherwise hold the step open on the inherited pipes.
   spawn(process.execPath, [self, "wait"], {
@@ -183,7 +183,8 @@ for (const [key, value] of Object.entries({
   if (!value) fatal(`missing required environment variable ${key}`);
 }
 
-const mark = (name) => appendFileSync(`${WORK}/times.env`, `GHA_CACHE_T_${name}=${Date.now()}\n`);
+const mark = (name) =>
+  appendFileSync(`${WORK}/times.env`, `GHA_NIX_CACHE_T_${name}=${Date.now()}\n`);
 
 // Only GHCR references are supported: the token and registry endpoints below
 // are deliberately fixed to ghcr.io. A digest pin wins over a tag.
