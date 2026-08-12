@@ -128,6 +128,14 @@ async fn cleanup_at(
     }
 
     let cutoff = cutoff_timestamp(now, retention_days)?;
+    // The listed IDs are deleted unconditionally: the REST cache API offers
+    // no precondition (no If-Match / If-Unmodified-Since) and no GET-by-ID,
+    // so a re-list-and-confirm before each DELETE would still be a TOCTOU
+    // race while doubling the request budget. A restore landing in the
+    // seconds between listing and deletion evicts an entry that was already
+    // idle for the full retention window; the cost is one miss on a
+    // short-TTL locality copy that repopulates passively on next use --
+    // the same race GitHub's own 7-day eviction has.
     let stale_ids = list_stale_ids(config, cutoff).await?;
     let stale_count = stale_ids.len();
     let mut deleted_count = 0usize;
