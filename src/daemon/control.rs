@@ -16,23 +16,33 @@ use serde::{Deserialize, Serialize};
 /// on.
 const DRAIN_HEADROOM: Duration = Duration::from_secs(30);
 
-/// Report returned by `POST /api/drain`.
+/// One cache class's upload outcomes in a drain report.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutcomeReport {
+    pub uploaded: u64,
+    pub already_present: u64,
+    pub failed: u64,
+    pub pending: u64,
+    pub write_denied: u64,
+}
+
+/// Report returned by `POST /api/drain`. Top-level outcomes are durable;
+/// passive best-effort outcomes are reported separately.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DrainReport {
-    /// Entries uploaded and finalized this run.
     pub uploaded: u64,
-    /// Entries the cache (ours or upstream) already had.
     pub already_present: u64,
-    /// Paths that failed terminally.
     pub failed: u64,
-    /// Paths still unsettled when the deadline expired.
     pub pending: u64,
+    pub write_denied: u64,
+    pub passive: OutcomeReport,
     /// Failed hook POSTs counted from the failure file.
     pub hook_failures: u64,
 }
 
 impl DrainReport {
-    /// True when every enqueued path settled without a terminal failure.
+    /// True when durable work settled without a terminal failure. Passive
+    /// best-effort outcomes and hook failures are orthogonal.
     #[must_use]
     pub fn clean(&self) -> bool {
         self.failed == 0 && self.pending == 0
@@ -279,13 +289,16 @@ mod tests {
     async fn drain_parses_report_and_sends_bearer() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let report =
-            r#"{"uploaded":3,"already_present":1,"failed":0,"pending":0,"hook_failures":0}"#;
+        let report = r#"{"uploaded":3,"already_present":1,"failed":0,"pending":0,"write_denied":0,"passive":{"uploaded":0,"already_present":0,"failed":0,"pending":0,"write_denied":0},"hook_failures":0}"#;
         let server = tokio::spawn(one_shot(
             listener,
-            "HTTP/1.1 200 OK\r\nContent-Length: 75\r\nConnection: close\r\n\r\n{\"uploaded\":3,\"already_present\":1,\"failed\":0,\"pending\":0,\"hook_failures\":0}",
+            "HTTP/1.1 200 OK\r\nContent-Length: 177\r\nConnection: close\r\n\r\n{\"uploaded\":3,\"already_present\":1,\"failed\":0,\"pending\":0,\"write_denied\":0,\"passive\":{\"uploaded\":0,\"already_present\":0,\"failed\":0,\"pending\":0,\"write_denied\":0},\"hook_failures\":0}",
         ));
-        assert_eq!(report.len(), 75, "fixture length must match Content-Length");
+        assert_eq!(
+            report.len(),
+            177,
+            "fixture length must match Content-Length"
+        );
 
         let control = Control::new(port, "tok", Duration::from_secs(5)).unwrap();
         let parsed = control.drain(Duration::from_secs(1)).await.unwrap();
@@ -296,6 +309,8 @@ mod tests {
                 already_present: 1,
                 failed: 0,
                 pending: 0,
+                write_denied: 0,
+                passive: OutcomeReport::default(),
                 hook_failures: 0,
             }
         );
@@ -351,9 +366,18 @@ mod tests {
             already_present: 0,
             failed: 0,
             pending: 0,
+            write_denied: 0,
+            passive: OutcomeReport {
+                failed: 4,
+                pending: 9,
+                ..OutcomeReport::default()
+            },
             hook_failures: 5,
         };
-        assert!(base.clean());
+        assert!(
+            base.clean(),
+            "passive leftovers are best-effort and nonfatal"
+        );
         assert!(!DrainReport { failed: 1, ..base }.clean());
         assert!(!DrainReport { pending: 2, ..base }.clean());
     }

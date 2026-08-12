@@ -573,6 +573,8 @@ async fn api_drain(
         already_present = snap.already_present,
         failed = snap.failed,
         pending = snap.pending,
+        passive_failed = snap.passive.failed,
+        passive_pending = snap.passive.pending,
         hook_failures,
         "drain complete"
     );
@@ -583,6 +585,14 @@ async fn api_drain(
             already_present: snap.already_present,
             failed: snap.failed,
             pending: snap.pending,
+            write_denied: snap.write_denied,
+            passive: crate::daemon::control::OutcomeReport {
+                uploaded: snap.passive.uploaded,
+                already_present: snap.passive.already_present,
+                failed: snap.passive.failed,
+                pending: snap.passive.pending,
+                write_denied: snap.passive.write_denied,
+            },
             hook_failures,
         })
         .expect("DrainReport serialization is infallible"),
@@ -599,6 +609,13 @@ fn api_status(daemon: &crate::daemon::Daemon) -> Response<ResponseBody> {
             "failed": snap.failed,
             "pending": snap.pending,
             "write_denied": snap.write_denied,
+            "passive": {
+                "uploaded": snap.passive.uploaded,
+                "already_present": snap.passive.already_present,
+                "failed": snap.passive.failed,
+                "pending": snap.passive.pending,
+                "write_denied": snap.passive.write_denied,
+            },
             "hook_failures": state::count_hook_failures(&daemon.config.state_file),
         }),
     )

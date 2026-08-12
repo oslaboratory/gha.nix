@@ -579,6 +579,16 @@ async fn enqueue_drain_and_cold_serve_roundtrip() {
     assert_eq!(report["failed"].as_u64().unwrap(), 0, "report: {report}");
     assert_eq!(report["pending"].as_u64().unwrap(), 0, "report: {report}");
     assert_eq!(
+        report["passive"]["failed"].as_u64(),
+        Some(0),
+        "report: {report}"
+    );
+    assert_eq!(
+        report["passive"]["pending"].as_u64(),
+        Some(0),
+        "report: {report}"
+    );
+    assert_eq!(
         report["hook_failures"].as_u64().unwrap(),
         0,
         "report: {report}"
@@ -605,6 +615,32 @@ async fn enqueue_drain_and_cold_serve_roundtrip() {
     assert_cold_serve(&http, &cold_base, &store_path).await;
 
     let _ = std::fs::remove_dir_all(&tempdir);
+}
+
+/// POST /api/drain with a generous deadline and decode the report.
+async fn drain_report(http: &reqwest::Client, base: &str, token: &str) -> serde_json::Value {
+    let text = http
+        .post(format!("{base}/api/drain"))
+        .bearer_auth(token)
+        .body(r#"{"deadline_secs": 60}"#)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    serde_json::from_str(&text).unwrap()
+}
+
+/// The passive ledger must settle to zero failures and zero pending work.
+fn assert_no_passive_leftovers(report: &serde_json::Value) {
+    for field in ["failed", "pending"] {
+        assert_eq!(
+            report["passive"][field].as_u64(),
+            Some(0),
+            "passive {field}: {report}"
+        );
+    }
 }
 
 /// The plain `nix copy --to http://...` route: PUT the NAR (uncompressed),
@@ -696,19 +732,10 @@ async fn nix_copy_put_flow_recompresses_and_uploads() {
     assert_eq!(adjusted.url, format!("nar/{hash}.nar.zst"));
     assert_eq!(adjusted.nar_size, nar_size);
 
-    let report_text = http
-        .post(format!("{base}/api/drain"))
-        .bearer_auth(&warm.daemon.token)
-        .body(r#"{"deadline_secs": 60}"#)
-        .send()
-        .await
-        .unwrap()
-        .text()
-        .await
-        .unwrap();
-    let report: serde_json::Value = serde_json::from_str(&report_text).unwrap();
+    let report = drain_report(&http, &base, &warm.daemon.token).await;
     assert_eq!(report["uploaded"].as_u64().unwrap(), 1, "report: {report}");
     assert_eq!(report["failed"].as_u64().unwrap(), 0, "report: {report}");
+    assert_no_passive_leftovers(&report);
 
     // Cold instance: entry round-trips from the mock service.
     let cold = start_daemon(&mock, upstream, &tempdir).await;
@@ -773,6 +800,16 @@ async fn upstream_paths_are_never_uploaded() {
     );
     assert_eq!(report["failed"].as_u64().unwrap(), 0, "report: {report}");
     assert_eq!(report["pending"].as_u64().unwrap(), 0, "report: {report}");
+    assert_eq!(
+        report["passive"]["failed"].as_u64(),
+        Some(0),
+        "report: {report}"
+    );
+    assert_eq!(
+        report["passive"]["pending"].as_u64(),
+        Some(0),
+        "report: {report}"
+    );
 
     let _ = std::fs::remove_dir_all(&tempdir);
 }

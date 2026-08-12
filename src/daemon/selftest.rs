@@ -415,7 +415,9 @@ async fn upload_via_put(
     ensure!(
         report["uploaded"].as_u64() == Some(1)
             && report["failed"].as_u64() == Some(0)
-            && report["pending"].as_u64() == Some(0),
+            && report["pending"].as_u64() == Some(0)
+            && report["passive"]["failed"].as_u64() == Some(0)
+            && report["passive"]["pending"].as_u64() == Some(0),
         "drain report not clean: {report}"
     );
     Ok(())

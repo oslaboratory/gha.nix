@@ -201,7 +201,7 @@ impl Daemon {
         {
             let mut seen = self.accepted.lock().expect("accepted-path mutex poisoned");
             for path in paths {
-                self.counters.enqueued();
+                self.counters.enqueued(class);
                 match seen.accept(path.hash_part(), class) {
                     Acceptance::New => accepted.push(path),
                     Acceptance::Duplicate => {
@@ -210,7 +210,7 @@ impl Daemon {
                             ?class,
                             "duplicate enqueue; skipping"
                         );
-                        self.counters.settle(Outcome::Duplicate);
+                        self.counters.settle(class, Outcome::Duplicate);
                     }
                     Acceptance::Full => {
                         tracing::warn!(
@@ -218,7 +218,7 @@ impl Daemon {
                             limit = MAX_ACCEPTED_PATHS,
                             "accepted-path dedup set full; rejecting enqueue"
                         );
-                        self.counters.settle(Outcome::Failed);
+                        self.counters.settle(class, Outcome::Failed);
                     }
                 }
             }
@@ -235,7 +235,7 @@ impl Daemon {
         if self.queue.send(job).await.is_err() {
             tracing::warn!(count = n, "upload queue closed; dropping enqueue");
             for _ in 0..n {
-                self.counters.settle(Outcome::Failed);
+                self.counters.settle(class, Outcome::Failed);
             }
             return 0;
         }
@@ -244,7 +244,7 @@ impl Daemon {
 
     /// Enqueue a client-supplied prepared entry as durable.
     pub async fn enqueue_prepared(&self, prepared: PreparedUpload) {
-        self.counters.enqueued();
+        self.counters.enqueued(CacheClass::Durable);
         let acceptance = self
             .accepted
             .lock()
@@ -262,7 +262,7 @@ impl Daemon {
                 "prepared entry not accepted"
             );
             let _ = tokio::fs::remove_file(&prepared.file).await;
-            self.counters.settle(outcome);
+            self.counters.settle(CacheClass::Durable, outcome);
             return;
         }
 
@@ -275,7 +275,7 @@ impl Daemon {
         {
             tracing::warn!("upload queue closed; dropping prepared entry");
             let _ = tokio::fs::remove_file(&file).await;
-            self.counters.settle(Outcome::Failed);
+            self.counters.settle(CacheClass::Durable, Outcome::Failed);
         }
     }
 

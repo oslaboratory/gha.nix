@@ -358,9 +358,10 @@ fn report_bring_up(
 ///
 /// # Errors
 ///
-/// In strict mode: drain transport failures, unclean reports
-/// (`failed > 0 || pending > 0`), invalid retention input, and GitHub cleanup
-/// failures. Non-strict mode warns and succeeds.
+/// In strict mode: drain transport failures, durable outcome failures
+/// (`failed > 0 || pending > 0`), hook enqueue failures, invalid retention
+/// input, and GitHub cleanup failures. Passive upload outcomes only warn.
+/// Non-strict mode warns and succeeds.
 pub fn stop(args: &ActionStopArgs) -> anyhow::Result<()> {
     let strict = args
         .strict
@@ -414,6 +415,15 @@ pub fn stop(args: &ActionStopArgs) -> anyhow::Result<()> {
                 &format!("{} upload(s) failed terminally", report.failed),
             );
         }
+        if report.passive.failed > 0 || report.passive.pending > 0 {
+            warn_gated(
+                annotations,
+                &format!(
+                    "passive cache left failed={} pending={} (best-effort; job remains successful)",
+                    report.passive.failed, report.passive.pending
+                ),
+            );
+        }
         if report.hook_failures > 0 {
             annotate_drain(
                 annotations,
@@ -424,14 +434,17 @@ pub fn stop(args: &ActionStopArgs) -> anyhow::Result<()> {
     }
 
     let drain_problem = match drain_outcome {
-        Ok(report) if report.clean() => None,
+        Ok(report) if report.clean() && report.hook_failures == 0 => None,
         Ok(report) => Some(format!(
-            "drain left failed={} pending={} (uploaded={} already_present={} hook_failures={})",
+            "drain left failed={} pending={} (uploaded={} already_present={} write_denied={} hook_failures={}; passive failed={} pending={})",
             report.failed,
             report.pending,
             report.uploaded,
             report.already_present,
-            report.hook_failures
+            report.write_denied,
+            report.hook_failures,
+            report.passive.failed,
+            report.passive.pending
         )),
         Err(e) => Some(format!("drain failed: {e:#}")),
     };
@@ -736,10 +749,22 @@ struct UploadMetrics {
     uploaded: u64,
     already_present: u64,
     failed: u64,
+    pending: u64,
+    write_denied: u64,
+    passive: OutcomeMetrics,
     bytes_raw: u64,
     bytes_compressed: u64,
     durable_ms: Percentiles,
     queue_wait_ms: Percentiles,
+}
+
+#[derive(Debug, Deserialize)]
+struct OutcomeMetrics {
+    uploaded: u64,
+    already_present: u64,
+    failed: u64,
+    pending: u64,
+    write_denied: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -861,18 +886,28 @@ fn write_metrics_summary(m: &Metrics) -> anyhow::Result<()> {
                 fmt_p(m.serve.nar.latency_ms.p99)
             ),
             String::new(),
-            "| uploaded | deduped | failed | raw -> zstd | durable p50/p90/p99 | queue wait p50/p90/p99 |"
+            "| class | uploaded | deduped | failed | pending | write denied | raw -> zstd | durable p50/p90/p99 | queue wait p50/p90/p99 |"
                 .to_owned(),
-            "| --- | --- | --- | --- | --- | --- |".to_owned(),
+            "| --- | --- | --- | --- | --- | --- | --- | --- | --- |".to_owned(),
             format!(
-                "| {} | {} | {} | {} -> {} ({ratio}) | {} | {} |",
+                "| durable | {} | {} | {} | {} | {} | {} -> {} ({ratio}) | {} | {} |",
                 up.uploaded,
                 up.already_present,
                 up.failed,
+                up.pending,
+                up.write_denied,
                 fmt_bytes(up.bytes_raw),
                 fmt_bytes(up.bytes_compressed),
                 fmt_percentiles(&up.durable_ms),
                 fmt_percentiles(&up.queue_wait_ms)
+            ),
+            format!(
+                "| passive | {} | {} | {} | {} | {} | n/a | n/a | n/a |",
+                up.passive.uploaded,
+                up.passive.already_present,
+                up.passive.failed,
+                up.passive.pending,
+                up.passive.write_denied
             ),
             String::new(),
             format!(

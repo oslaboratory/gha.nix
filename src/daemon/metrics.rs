@@ -322,6 +322,15 @@ impl Metrics {
                 "uploaded": outcomes.uploaded,
                 "already_present": outcomes.already_present,
                 "failed": outcomes.failed,
+                "pending": outcomes.pending,
+                "write_denied": outcomes.write_denied,
+                "passive": {
+                    "uploaded": outcomes.passive.uploaded,
+                    "already_present": outcomes.passive.already_present,
+                    "failed": outcomes.passive.failed,
+                    "pending": outcomes.passive.pending,
+                    "write_denied": outcomes.passive.write_denied,
+                },
                 "bytes_raw": load(&self.upload_bytes_raw),
                 "bytes_compressed": load(&self.upload_bytes_compressed),
                 "durable_ms": self.durable.snapshot(),
@@ -421,6 +430,13 @@ mod tests {
             failed: 3,
             pending: 0,
             write_denied: 0,
+            passive: counters::ClassSnapshot {
+                uploaded: 4,
+                already_present: 5,
+                failed: 6,
+                pending: 7,
+                write_denied: 8,
+            },
         };
         let value = metrics.report(&outcomes, 7);
 
@@ -441,6 +457,11 @@ mod tests {
             "/upload/uploaded",
             "/upload/already_present",
             "/upload/failed",
+            "/upload/passive/uploaded",
+            "/upload/passive/already_present",
+            "/upload/passive/failed",
+            "/upload/passive/pending",
+            "/upload/passive/write_denied",
             "/upload/bytes_raw",
             "/upload/bytes_compressed",
             "/upload/durable_ms/p50",
@@ -463,6 +484,11 @@ mod tests {
         assert_eq!(value["upload"]["uploaded"], 1);
         assert_eq!(value["upload"]["already_present"], 2);
         assert_eq!(value["upload"]["failed"], 3);
+        assert_eq!(value["upload"]["passive"]["uploaded"], 4);
+        assert_eq!(value["upload"]["passive"]["already_present"], 5);
+        assert_eq!(value["upload"]["passive"]["failed"], 6);
+        assert_eq!(value["upload"]["passive"]["pending"], 7);
+        assert_eq!(value["upload"]["passive"]["write_denied"], 8);
         assert_eq!(value["upload"]["bytes_raw"], 1000);
         assert_eq!(value["upload"]["bytes_compressed"], 300);
         assert_eq!(value["twirp"]["calls"], 3);

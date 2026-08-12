@@ -226,7 +226,7 @@ async fn handle_path_batch(
                 ?class,
                 "upstream already has it; skipping upload"
             );
-            daemon.counters.settle(Outcome::AlreadyPresent);
+            daemon.counters.settle(class, Outcome::AlreadyPresent);
         } else {
             remaining.push((path, enqueued_at, class));
         }
@@ -256,7 +256,7 @@ async fn handle_path_batch(
                 path = path.as_str(),
                 "nix path-info has no valid record; failing path"
             );
-            daemon.counters.settle(Outcome::Failed);
+            daemon.counters.settle(class, Outcome::Failed);
         }
     }
 }
@@ -287,12 +287,12 @@ async fn upload_path(
         Ok(Ok(encoded)) => encoded,
         Ok(Err(e)) => {
             tracing::warn!(path = path.as_str(), error = %e, "NAR encode failed");
-            daemon.counters.settle(Outcome::Failed);
+            daemon.counters.settle(class, Outcome::Failed);
             return;
         }
         Err(join) => {
             tracing::warn!(path = path.as_str(), error = %join, "NAR encode task panicked");
-            daemon.counters.settle(Outcome::Failed);
+            daemon.counters.settle(class, Outcome::Failed);
             return;
         }
     };
@@ -307,7 +307,7 @@ async fn upload_path(
             want_size = info.nar_size,
             "NAR digest mismatch vs nix path-info; refusing to upload corrupt entry"
         );
-        daemon.counters.settle(Outcome::Failed);
+        daemon.counters.settle(class, Outcome::Failed);
         let _ = tokio::fs::remove_file(&spool_file).await;
         return;
     }
@@ -392,7 +392,7 @@ async fn finish_upload(
                     Outcome::WriteDenied
                 }
             };
-            daemon.counters.settle(settled);
+            daemon.counters.settle(class, settled);
             daemon
                 .local_narinfos
                 .write()
@@ -402,7 +402,7 @@ async fn finish_upload(
         Err(e) => {
             daemon.metrics.twirp_failure(&e);
             tracing::warn!(hash = %hash_part, error = %e, "upload failed");
-            daemon.counters.settle(Outcome::Failed);
+            daemon.counters.settle(class, Outcome::Failed);
         }
     }
     let _ = tokio::fs::remove_file(file).await;
@@ -417,12 +417,12 @@ pub async fn drain(daemon: &crate::daemon::Daemon, deadline: Duration) -> Snapsh
         .is_err()
     {
         tracing::warn!("passive store delta enqueue exceeded the drain deadline");
-        daemon.counters.record_failure();
+        daemon.counters.record_failure(CacheClass::Passive);
         return daemon.counters.snapshot();
     }
     loop {
         let snap = daemon.counters.snapshot();
-        if snap.pending == 0 || Instant::now() >= end {
+        if (snap.pending == 0 && snap.passive.pending == 0) || Instant::now() >= end {
             return snap;
         }
         tokio::time::sleep_until((Instant::now() + Duration::from_millis(50)).min(end)).await;
@@ -444,12 +444,12 @@ async fn enqueue_passive_delta(daemon: &crate::daemon::Daemon) {
         Ok(Ok(paths)) => paths,
         Ok(Err(error)) => {
             tracing::warn!(%error, "passive store delta scan failed");
-            daemon.counters.record_failure();
+            daemon.counters.record_failure(CacheClass::Passive);
             return;
         }
         Err(error) => {
             tracing::warn!(%error, "passive store delta scan task panicked");
-            daemon.counters.record_failure();
+            daemon.counters.record_failure(CacheClass::Passive);
             return;
         }
     };

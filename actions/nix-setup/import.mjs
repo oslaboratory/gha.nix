@@ -15,8 +15,10 @@ import {
   appendFileSync,
   constants,
   existsSync,
+  mkdirSync,
   readFileSync,
   readdirSync,
+  symlinkSync,
 } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -36,9 +38,16 @@ const {
   GHA_NIX_CACHE_IMAGE: IMAGE,
   GITHUB_ENV,
   GITHUB_OUTPUT,
+  GITHUB_PATH,
+  RUNNER_TEMP,
   GHA_NIX_CACHE_PREFETCH_DIR,
 } = process.env;
-for (const [key, value] of Object.entries({ GITHUB_ENV, GITHUB_OUTPUT })) {
+for (const [key, value] of Object.entries({
+  GITHUB_ENV,
+  GITHUB_OUTPUT,
+  GITHUB_PATH,
+  RUNNER_TEMP,
+})) {
   if (!value) fatal(`missing required environment variable ${key}`);
 }
 
@@ -161,10 +170,11 @@ if (IMAGE) {
 envAppend(`GHA_NIX_CACHE_T_IMPORT_START=${tImport}`);
 envAppend(`GHA_NIX_CACHE_T_IMPORT_DONE=${Date.now()}`);
 
-// The published closure is a single-program package (dist.nix `shipped`,
-// meta.mainProgram). Validate that invariant instead of coupling import to a
-// binary name: the pinned cache-daemon trampoline applies the same contract
-// before exec, so a binary rename remains usable across artifact revisions.
+// The closure ships exactly one program (dist.nix `shipped`, meta.mainProgram);
+// probe for it instead of hardcoding the binary name, so this action revision
+// can drive an older, differently-named artifact during a rename transition.
+// A canonical `gha-nix-cache` alias on PATH gives workflows a stable name that
+// the action code owns, regardless of the artifact's vintage.
 const binDir = `${daemonPath}/bin`;
 const programs = readdirSync(binDir).filter((name) => {
   try {
@@ -180,4 +190,10 @@ if (programs.length !== 1) {
   );
   process.exit(1);
 }
+const aliasDir = `${RUNNER_TEMP}/gha-nix-cache-bin`;
+mkdirSync(aliasDir, { recursive: true });
+if (!existsSync(`${aliasDir}/gha-nix-cache`)) {
+  symlinkSync(`${binDir}/${programs[0]}`, `${aliasDir}/gha-nix-cache`);
+}
+appendFileSync(GITHUB_PATH, `${aliasDir}\n`);
 appendFileSync(GITHUB_OUTPUT, `daemon-path=${daemonPath}\n`);
