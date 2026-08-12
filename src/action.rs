@@ -202,6 +202,7 @@ pub fn start(args: &ActionStartArgs) -> anyhow::Result<()> {
         .clone()
         .or_else(|| env_value("INPUT_STATE-FILE").map(PathBuf::from))
         .unwrap_or_else(|| PathBuf::from(state::DEFAULT_PATH));
+    validate_workflow_file_value(&state_file, "state-file")?;
     let sign_key = args
         .sign_key
         .clone()
@@ -562,6 +563,20 @@ fn wait_ready(state_file: &Path, budget: Duration, log_path: &Path) -> anyhow::R
         overdue("not healthy")?;
         std::thread::sleep(READY_POLL);
     }
+}
+
+/// Workflow command files use newlines as record boundaries. Paths written to
+/// GITHUB_STATE/GITHUB_ENV must therefore be one physical line; accepting a
+/// CR/LF would let a caller inject a second environment or state record.
+fn validate_workflow_file_value(path: &Path, name: &str) -> anyhow::Result<()> {
+    let value = path
+        .to_str()
+        .with_context(|| format!("{name} is not valid UTF-8"))?;
+    anyhow::ensure!(
+        !value.contains(['\r', '\n']),
+        "{name} must not contain carriage returns or newlines"
+    );
+    Ok(())
 }
 
 /// Create the state file's parent directory, escalating once via sudo
@@ -990,6 +1005,17 @@ mod tests {
             script.contains("'/tmp/gha cache'\"'\"'s/bin' hook --state-file '/tmp/state file'")
         );
         assert!(script.contains("'/tmp/cachix daemon'\"'\"'s/post-build-hook.sh'"));
+    }
+
+    #[test]
+    fn workflow_file_paths_reject_record_boundaries() {
+        assert!(validate_workflow_file_value(Path::new("/tmp/state"), "state-file").is_ok());
+        for path in ["/tmp/state\ninjected=value", "/tmp/state\rinjected=value"] {
+            let error = validate_workflow_file_value(Path::new(path), "state-file")
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("carriage returns or newlines"), "{error}");
+        }
     }
 
     #[test]
