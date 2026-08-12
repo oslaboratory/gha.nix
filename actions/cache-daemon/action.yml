@@ -38,6 +38,12 @@ inputs:
   state-file:
     description: Daemon state file path (port, token, pid).
     default: "/etc/nix/gha-cache/state.json"
+  passive-retention-days:
+    description: >-
+      Delete passive cache entries not accessed within this many days. Zero
+      disables passive capture and cleanup. Requires GITHUB_TOKEN with
+      actions: write when enabled.
+    default: "2"
   summary:
     description: >-
       Render the drain-time cache metrics table into GITHUB_STEP_SUMMARY

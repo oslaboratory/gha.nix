@@ -34,6 +34,8 @@ pub struct DaemonConfig {
     pub zstd_level: i32,
     /// Bound on concurrently in-flight uploads.
     pub upload_jobs: usize,
+    /// Capture store paths that appear during the job into the passive tier.
+    pub passive_cache: bool,
     /// Optional `nix-store --generate-binary-cache-key` secret key file
     /// (`name:base64(64 bytes)`); when set, served narinfos carry a `Sig`.
     pub sign_key: Option<PathBuf>,
@@ -58,6 +60,7 @@ impl Default for DaemonConfig {
             upstream: DEFAULT_UPSTREAM.to_owned(),
             zstd_level: DEFAULT_ZSTD_LEVEL,
             upload_jobs: DEFAULT_UPLOAD_JOBS,
+            passive_cache: false,
             sign_key: None,
             priority: DEFAULT_PRIORITY,
             uring_override: None,
@@ -172,6 +175,7 @@ mod tests {
         assert_eq!(config.upstream, "https://cache.nixos.org");
         assert_eq!(config.zstd_level, 3);
         assert_eq!(config.upload_jobs, 8);
+        assert!(!config.passive_cache);
         assert_eq!(config.priority, 10);
     }
 

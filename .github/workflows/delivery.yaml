@@ -36,6 +36,10 @@ jobs:
   prepare:
     # -4: eval-only (nix eval + substituter cache queries, no builds).
     runs-on: depot-ubuntu-24.04-4
+    permissions:
+      contents: read
+      packages: read
+      actions: write # passive-cache REST deletion
     outputs:
       checks: ${{ steps.prepare.outputs.checks }}
       packages: ${{ steps.prepare.outputs.packages }}
@@ -50,6 +54,9 @@ jobs:
           # commit's immutable artifact after publication completes.
           image: ghcr.io/oslaboratory/gha.nix/cache:latest
           flake: .#gha-cache-cli
+          # The organization cache is private; fork and Dependabot PRs have no secret.
+          cachix-name: ${{ secrets.CACHIX_AUTH_TOKEN != '' && 'osventuresllc' || '' }}
+          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
           # Probe the locked nix-eval-jobs package without realizing the full
           # project devshell. This checks config compatibility only; the prepare
           # command below still runs after the cache daemon starts and therefore
@@ -139,6 +146,7 @@ jobs:
       code-quality: write # coverage upload (only the coverage entry uses it)
       pull-requests: read # push-event PR lookup by the upload action
       packages: read # nix-setup pulls the cache artifact from ghcr.io
+      actions: write # passive-cache REST deletion
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.prepare.outputs.checks) }}
@@ -185,7 +193,7 @@ jobs:
       id-token: write # OIDC for signed attestations
       attestations: write # actions/attest-build-provenance
       security-events: write # code-scanning SARIF upload
-      actions: read # codeql-action reads workflow-run metadata
+      actions: write # passive-cache REST deletion; codeql reads workflow-run metadata
       packages: read # nix-setup pulls the cache artifact from ghcr.io
     env:
       GITHUB_TOKEN: ${{ github.token }}
@@ -298,6 +306,10 @@ jobs:
   github-runner:
     needs: prepare
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: read
+      actions: write # passive-cache REST deletion
     steps:
       - *checkout
       - *nix-setup
@@ -348,6 +360,7 @@ jobs:
       packages: write # ghcr.io push
       id-token: write # OIDC for the signed provenance attestation
       attestations: write # actions/attest-build-provenance
+      actions: write # passive-cache REST deletion
     strategy:
       fail-fast: false
       # Which package ships per platform (static musl on Linux, dynamic on
@@ -418,6 +431,7 @@ jobs:
       packages: write # ghcr.io index push
       id-token: write # OIDC for the signed provenance attestation
       attestations: write # actions/attest-build-provenance
+      actions: write # passive-cache REST deletion
     steps:
       - *checkout
       - *nix-setup
@@ -454,12 +468,16 @@ jobs:
     permissions:
       contents: read
       packages: read
+      actions: write # passive-cache REST deletion
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
       - uses: ./
+        with:
+          cachix-name: ${{ secrets.CACHIX_AUTH_TOKEN != '' && 'osventuresllc' || '' }}
+          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
       - name: Probe revision-pinned cache daemon
         shell: bash
         run: gha-cache status
@@ -472,6 +490,7 @@ jobs:
     permissions:
       contents: read
       packages: write
+      actions: write # passive-cache REST deletion
     steps:
       - *checkout
       - *nix-setup

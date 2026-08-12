@@ -40,6 +40,9 @@ const READY_POLL: Duration = Duration::from_millis(20);
 /// Default bring-up budget when the `startup-budget-ms` input is absent.
 const DEFAULT_BUDGET_MS: u64 = 10_000;
 
+/// Passive cache retention when `passive-retention-days` is absent.
+const DEFAULT_PASSIVE_RETENTION_DAYS: u64 = 2;
+
 /// Daemon-side deadline passed to `/api/drain` by `action-stop`.
 const DRAIN_DEADLINE: Duration = Duration::from_mins(1);
 
@@ -201,6 +204,7 @@ pub fn start(args: &ActionStartArgs) -> anyhow::Result<()> {
         .sign_key
         .clone()
         .or_else(|| env_value("INPUT_SIGN-KEY").map(PathBuf::from));
+    let passive_retention_days = passive_retention_days(args.passive_retention_days)?;
 
     ensure_parent_dir(&state_file)?;
     // A stale file from an earlier daemon must not satisfy the wait below.
@@ -220,6 +224,9 @@ pub fn start(args: &ActionStartArgs) -> anyhow::Result<()> {
         .stderr(log);
     if let Some(key) = &sign_key {
         daemon.arg("--sign-key").arg(key);
+    }
+    if passive_retention_days > 0 {
+        daemon.arg("--passive-cache");
     }
     // Spawned, never waited on: the daemon outlives this step and is
     // terminated by `action-stop` in the post phase.
@@ -340,14 +347,15 @@ fn report_bring_up(
 /// The `action-stop` body.
 ///
 /// Order is deliberate: drain first (uploads must finish while the runtime
-/// token is alive), then the metrics summary while the daemon still
-/// answers, then always print the log tail and signal the daemon.
-/// Strictness only decides the exit status.
+/// token is alive), clean stale passive entries through GitHub REST, then
+/// render metrics while the daemon still answers. The log tail and daemon
+/// termination always run before strictness decides the exit status.
 ///
 /// # Errors
 ///
-/// In strict mode: drain transport failures and unclean reports
-/// (`failed > 0 || pending > 0`). Non-strict mode warns and succeeds.
+/// In strict mode: drain transport failures, unclean reports
+/// (`failed > 0 || pending > 0`), invalid retention input, and GitHub cleanup
+/// failures. Non-strict mode warns and succeeds.
 pub fn stop(args: &ActionStopArgs) -> anyhow::Result<()> {
     let strict = args
         .strict
@@ -357,9 +365,11 @@ pub fn stop(args: &ActionStopArgs) -> anyhow::Result<()> {
     let summary = env_value("INPUT_SUMMARY").is_none_or(|v| v.trim().eq_ignore_ascii_case("true"));
     let state_file = env_value("STATE_state_file")
         .map_or_else(|| PathBuf::from(state::DEFAULT_PATH), PathBuf::from);
+    let retention_days = passive_retention_days(args.passive_retention_days);
 
     tracing::debug!(strict, summary, "draining upload queue");
-    let outcome = drain(&state_file);
+    let drain_outcome = drain(&state_file);
+    let cleanup_outcome = retention_days.and_then(crate::passive_cleanup::cleanup);
     // Metrics are collected by the daemon but rendered HERE: workflow
     // output is only interpreted on a step's stdout/summary, never on the
     // detached daemon's log file.
@@ -380,7 +390,7 @@ pub fn stop(args: &ActionStopArgs) -> anyhow::Result<()> {
     print_log_tail(&runner_temp().join(LOG_NAME), annotations);
     terminate_daemon(&state_file, annotations);
 
-    if let Ok(report) = &outcome {
+    if let Ok(report) = &drain_outcome {
         if report.failed > 0 {
             annotate_drain(
                 annotations,
@@ -397,17 +407,27 @@ pub fn stop(args: &ActionStopArgs) -> anyhow::Result<()> {
         }
     }
 
-    let problem = match outcome {
-        Ok(report) if report.clean() => return Ok(()),
-        Ok(report) => format!(
+    let drain_problem = match drain_outcome {
+        Ok(report) if report.clean() => None,
+        Ok(report) => Some(format!(
             "drain left failed={} pending={} (uploaded={} already_present={} hook_failures={})",
             report.failed,
             report.pending,
             report.uploaded,
             report.already_present,
             report.hook_failures
-        ),
-        Err(e) => format!("drain failed: {e:#}"),
+        )),
+        Err(e) => Some(format!("drain failed: {e:#}")),
+    };
+    let cleanup_problem = cleanup_outcome.err().map(|error| {
+        let problem = format!("passive cache cleanup failed: {error:#}");
+        annotate_drain(annotations, strict, &problem);
+        problem
+    });
+    let problem = match (drain_problem, cleanup_problem) {
+        (None, None) => return Ok(()),
+        (Some(problem), None) | (None, Some(problem)) => problem,
+        (Some(drain), Some(cleanup)) => format!("{drain}; {cleanup}"),
     };
     if strict {
         anyhow::bail!("gha.nix cache: {problem}");
@@ -435,6 +455,23 @@ fn annotate_drain(mode: github::Annotations, strict: bool, msg: &str) {
     } else {
         warn_gated(mode, msg);
     }
+}
+
+fn passive_retention_days(explicit: Option<u64>) -> anyhow::Result<u64> {
+    let input = env_value("INPUT_PASSIVE-RETENTION-DAYS");
+    parse_passive_retention_days(explicit, input.as_deref())
+}
+
+fn parse_passive_retention_days(explicit: Option<u64>, input: Option<&str>) -> anyhow::Result<u64> {
+    if let Some(days) = explicit {
+        return Ok(days);
+    }
+    input.map_or(Ok(DEFAULT_PASSIVE_RETENTION_DAYS), |value| {
+        value
+            .trim()
+            .parse()
+            .context("INPUT_PASSIVE-RETENTION-DAYS must be a non-negative integer")
+    })
 }
 
 /// Wait for the state file, then for a 200 from `/healthz`, polling at
@@ -522,27 +559,81 @@ fn register_substituter(port: u16) -> anyhow::Result<()> {
     ))
 }
 
-/// Install the stock-nix JIT path: a root-owned hook script the daemon can
-/// execute, plus the `post-build-hook` setting.
-///
-/// The setting goes in the RUNNER USER's config, not the system one: the
-/// nix-daemon parses `/etc/nix/nix.conf` once at startup and is already
-/// running by the time this action executes, so a system-scope write is
-/// silently ignored and no build ever triggers the hook (observed as a
-/// drain report of all zeros). Client-side settings from a trusted user are
-/// forwarded per connection, which takes effect immediately.
-///
-/// The script itself must stay root-readable under /etc/nix because the
-/// daemon runs it as root from a different mount namespace than $HOME.
+/// Shell-quote a path for the root-owned POSIX dispatcher.
+fn shell_quote(path: &Path) -> anyhow::Result<String> {
+    let value = path
+        .to_str()
+        .with_context(|| format!("non-UTF-8 hook path {}", path.display()))?;
+    Ok(format!("'{}'", value.replace('\'', "'\"'\"'")))
+}
+
+/// Render the stock-Nix dispatcher. gha-cache runs first, followed by Cachix
+/// when active; failure from either hook is propagated, with gha-cache taking
+/// precedence when both fail. The Cachix path is embedded because the system
+/// nix-daemon does not inherit the runner step's environment.
+fn post_build_hook_script(
+    binary: &Path,
+    state_file: &Path,
+    cachix_daemon_dir: Option<&Path>,
+) -> anyhow::Result<String> {
+    let tail = cachix_daemon_dir.map_or_else(
+        || Ok("exit \"$gha_cache_status\"\n".to_owned()),
+        |dir| {
+            let hook = shell_quote(&dir.join("post-build-hook.sh"))?;
+            Ok::<_, anyhow::Error>(format!(
+                "{hook}\ncachix_status=$?\nif [ \"$gha_cache_status\" -ne 0 ]; then\n  exit \"$gha_cache_status\"\nfi\nexit \"$cachix_status\"\n"
+            ))
+        },
+    )?;
+    Ok(format!(
+        "#!/bin/sh\n{} hook --state-file {}\ngha_cache_status=$?\n{tail}",
+        shell_quote(binary)?,
+        shell_quote(state_file)?
+    ))
+}
+
+/// Append the dispatcher override after every existing environment setting.
+fn nix_config_with_hook(existing: Option<&str>) -> String {
+    let mut config = existing.unwrap_or_default().to_owned();
+    if !config.is_empty() && !config.ends_with('\n') {
+        config.push('\n');
+    }
+    config.push_str("post-build-hook = ");
+    config.push_str(HOOK_SCRIPT);
+    config
+}
+
+/// Render GitHub's multiline workflow-file form with a collision-free delimiter.
+fn workflow_env_multiline(name: &str, value: &str) -> anyhow::Result<[String; 3]> {
+    let delimiter = (0..100)
+        .map(|suffix| format!("GHA_CACHE_{name}_{suffix}"))
+        .find(|candidate| !value.lines().any(|line| line == candidate))
+        .context("could not select a GITHUB_ENV multiline delimiter")?;
+    Ok([format!("{name}<<{delimiter}"), value.to_owned(), delimiter])
+}
+
+/// Install the stock-Nix JIT path and make its dispatcher the final, effective
+/// scalar hook through `NIX_CONFIG`. Determinate Nix never calls this function.
 fn install_post_build_hook(binary: &Path, state_file: &Path) -> anyhow::Result<()> {
-    let script = format!(
-        "#!/bin/sh\nexec {} hook --state-file {}\n",
-        binary.display(),
-        state_file.display()
-    );
-    sudo_write(HOOK_SCRIPT, &script)?;
+    let cachix_daemon_dir = env_value("CACHIX_DAEMON_DIR").map(PathBuf::from);
+    sudo_write(
+        HOOK_SCRIPT,
+        &post_build_hook_script(binary, state_file, cachix_daemon_dir.as_deref())?,
+    )?;
     sudo(&["chmod", "0755", HOOK_SCRIPT])?;
-    append_user_nix_conf(&format!("post-build-hook = {HOOK_SCRIPT}"))
+
+    let existing = match std::env::var("NIX_CONFIG") {
+        Ok(value) => Some(value),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotUnicode(_)) => {
+            anyhow::bail!("NIX_CONFIG is not valid UTF-8")
+        }
+    };
+    let config = nix_config_with_hook(existing.as_deref());
+    append_workflow_file(
+        "GITHUB_ENV",
+        &workflow_env_multiline("NIX_CONFIG", &config)?,
+    )
 }
 
 /// Drain the daemon and print the report JSON to the job log.
@@ -799,4 +890,120 @@ fn terminate_daemon(state_file: &Path, annotations: github::Annotations) {
     let _ = Command::new("kill")
         .args(["-TERM", &pid.to_string()])
         .status();
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use super::*;
+
+    #[test]
+    fn dispatcher_quotes_paths_and_chains_cachix() {
+        let script = post_build_hook_script(
+            Path::new("/tmp/gha cache's/bin"),
+            Path::new("/tmp/state file"),
+            Some(Path::new("/tmp/cachix daemon's")),
+        )
+        .expect("render dispatcher");
+
+        assert!(
+            script.contains("'/tmp/gha cache'\"'\"'s/bin' hook --state-file '/tmp/state file'")
+        );
+        assert!(script.contains("'/tmp/cachix daemon'\"'\"'s/post-build-hook.sh'"));
+    }
+
+    #[test]
+    fn nix_config_export_retains_prior_settings_and_appends_override() {
+        let prior = "experimental-features = nix-command\npost-build-hook = /cachix/hook";
+        let config = nix_config_with_hook(Some(prior));
+        assert_eq!(config, format!("{prior}\npost-build-hook = {HOOK_SCRIPT}"));
+
+        let lines = workflow_env_multiline("NIX_CONFIG", &config).expect("render export");
+        assert_eq!(lines[0], "NIX_CONFIG<<GHA_CACHE_NIX_CONFIG_0");
+        assert_eq!(lines[1], config);
+        assert_eq!(lines[2], "GHA_CACHE_NIX_CONFIG_0");
+    }
+
+    #[test]
+    fn dispatcher_without_cachix_preserves_gha_status() {
+        let script = post_build_hook_script(Path::new("false"), Path::new("/tmp/state"), None)
+            .expect("render dispatcher");
+        let status = Command::new("sh")
+            .arg("-c")
+            .arg(script)
+            .status()
+            .expect("run dispatcher");
+
+        assert_eq!(status.code(), Some(1));
+    }
+
+    #[test]
+    fn dispatcher_preserves_cachix_failure_status() {
+        let dir = std::env::temp_dir().join(format!(
+            "gha-cache-cachix-hook-{}-{}",
+            std::process::id(),
+            epoch_ms()
+        ));
+        std::fs::create_dir(&dir).expect("create Cachix test directory");
+        let cachix_hook = dir.join("post-build-hook.sh");
+        std::fs::write(&cachix_hook, "#!/bin/sh\nexit 23\n").expect("write Cachix hook");
+        let mut permissions = std::fs::metadata(&cachix_hook)
+            .expect("read Cachix hook metadata")
+            .permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&cachix_hook, permissions).expect("make Cachix hook executable");
+
+        let script = post_build_hook_script(Path::new("true"), Path::new("/tmp/state"), Some(&dir))
+            .expect("render dispatcher");
+        let status = Command::new("sh")
+            .arg("-c")
+            .arg(script)
+            .status()
+            .expect("run dispatcher");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(status.code(), Some(23));
+    }
+
+    #[test]
+    fn dispatcher_preserves_gha_failure_when_cachix_succeeds() {
+        let dir = std::env::temp_dir().join(format!(
+            "gha-cache-cachix-success-hook-{}-{}",
+            std::process::id(),
+            epoch_ms()
+        ));
+        std::fs::create_dir(&dir).expect("create Cachix test directory");
+        let cachix_hook = dir.join("post-build-hook.sh");
+        std::fs::write(&cachix_hook, "#!/bin/sh\nexit 0\n").expect("write Cachix hook");
+        let mut permissions = std::fs::metadata(&cachix_hook)
+            .expect("read Cachix hook metadata")
+            .permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&cachix_hook, permissions).expect("make Cachix hook executable");
+
+        let script =
+            post_build_hook_script(Path::new("false"), Path::new("/tmp/state"), Some(&dir))
+                .expect("render dispatcher");
+        let status = Command::new("sh")
+            .arg("-c")
+            .arg(script)
+            .status()
+            .expect("run dispatcher");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(status.code(), Some(1));
+    }
+
+    #[test]
+    fn passive_retention_input_defaults_and_zero_disables() {
+        assert_eq!(parse_passive_retention_days(None, None).unwrap(), 2);
+        assert_eq!(parse_passive_retention_days(None, Some("0")).unwrap(), 0);
+        assert_eq!(
+            parse_passive_retention_days(Some(7), Some("bad")).unwrap(),
+            7
+        );
+        assert!(parse_passive_retention_days(None, Some("-1")).is_err());
+        assert!(parse_passive_retention_days(None, Some("two")).is_err());
+    }
 }

@@ -22,6 +22,28 @@ inputs:
       Optional flake installable to build instead of importing the OCI image.
       Used only to bootstrap and dogfood gha.nix before publishing the image.
     default: ""
+  cachix-name:
+    description: Cachix cache name; leave empty to disable Cachix.
+    default: ""
+  cachix-auth-token:
+    description: Cachix auth token for private pulls or token-authenticated pushes.
+  cachix-signing-key:
+    description: Cachix signing key for signing-key-authenticated pushes.
+  cachix-extra-pull-names:
+    description: Comma-separated additional Cachix caches to use as substituters.
+  cachix-skip-push:
+    description: Set to true to disable pushing build results to Cachix.
+  cachix-skip-adding-substituter:
+    description: Set to true to avoid adding the named Cachix cache as a substituter.
+  cachix-bin:
+    description: Custom path to the Cachix binary.
+  cachix-install-command:
+    description: Custom command used to install Cachix when no binary is available.
+  passive-retention-days:
+    description: >-
+      Retention window for passively captured GitHub cache entries; 0 disables
+      capture and cleanup. Forced to 0 for fork and Dependabot pull requests.
+    default: "2"
   # The inputs below are forwarded verbatim to actions/cache-daemon, which
   # documents them and owns their defaults: an omitted input forwards as
   # empty, which the daemon treats as absent and replaces with its own
@@ -124,10 +146,26 @@ runs:
       env:
         FLAKE: ${{ inputs.flake }}
       run: node "$GITHUB_ACTION_PATH/actions/nix-setup/import.mjs"
+    - uses: cachix/cachix-action@18cf96c7c98e048e10a83abd92116114cd8504be
+      if: ${{ inputs.cachix-name != '' }}
+      with:
+        name: ${{ inputs.cachix-name }}
+        authToken: ${{ inputs.cachix-auth-token }}
+        signingKey: ${{ inputs.cachix-signing-key }}
+        extraPullNames: ${{ inputs.cachix-extra-pull-names }}
+        skipPush: ${{ inputs.cachix-skip-push }}
+        skipAddingSubstituter: ${{ inputs.cachix-skip-adding-substituter }}
+        cachixBin: ${{ inputs.cachix-bin }}
+        installCommand: ${{ inputs.cachix-install-command }}
+        useDaemon: ${{ inputs.cachix-skip-push != 'true' && (inputs.cachix-auth-token != '' || inputs.cachix-signing-key != '') }}
     # The child is an ABI-only Node trampoline. Pin it immutably because current
     # Depot runners predate GitHub's `$/` self-repository syntax; bump this SHA
     # only when actions/cache-daemon itself changes.
     - uses: oslaboratory/gha.nix/actions/cache-daemon@7cd4052085864f2bb5281bd1300ad1e557d299c1
+      env:
+        INPUT_PASSIVE-RETENTION-DAYS: ${{ github.event_name == 'pull_request' && (github.event.pull_request.head.repo.fork || github.actor == 'dependabot[bot]') && '0' || inputs.passive-retention-days }}
+        GITHUB_TOKEN: ${{ github.token }}
+        GITHUB_REPOSITORY: ${{ github.repository }}
       with:
         daemon-path: ${{ steps.import.outputs.daemon-path }}
         strict: ${{ inputs.strict }}

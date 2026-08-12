@@ -10,8 +10,8 @@ pub mod twirp;
 
 pub use blob::{BlobReader, BlobWriter, ByteStream};
 pub use entry::{
-    CacheEntryClient, FoundEntry, PackedError, PackedHeader, UploadOutcome, parse_packed_header,
-    write_packed_header,
+    CacheClass, CacheEntryClient, FoundEntry, PackedError, PackedHeader, UploadOutcome,
+    parse_packed_header, write_packed_header,
 };
 pub use env::{EnvError, RunnerEnv};
 pub use retry::WriteGate;

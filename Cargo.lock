@@ -476,6 +476,7 @@ dependencies = [
  "anyhow",
  "clap",
  "gha-cache-daemon",
+ "reqwest",
  "serde",
  "serde_json",
  "tokio",

@@ -5,19 +5,19 @@
 //! digest mismatches refuse the upload outright.
 
 use std::collections::{HashMap, HashSet};
-use std::fmt;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::task::{Context, Poll};
 use std::time::Duration;
+use std::{fmt, io};
 
 use tokio::io::{AsyncRead, ReadBuf};
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::time::Instant;
 
-use gha_cache_backend::UploadOutcome;
+use gha_cache_backend::{CacheClass, UploadOutcome};
 use gha_cache_nar::{NarInfo, StorePath, nix_base32_decode, nix_base32_encode};
 
 use crate::counters::{Outcome, Snapshot};
@@ -27,12 +27,94 @@ use crate::uring::DataPath;
 /// Max store paths batched into one `nix path-info --json` subprocess.
 const PATH_INFO_BATCH: usize = 32;
 
+/// Maximum top-level entries inspected in either store scan. Exceeding the
+/// bound fails the passive capture rather than classifying an incomplete scan.
+const MAX_STORE_SCAN_ENTRIES: usize = 1_000_000;
+/// Wall-clock bound for each startup or drain-time store scan.
+const STORE_SCAN_TIMEOUT: Duration = Duration::from_secs(10);
+/// Logical Nix store prefix used by [`StorePath`] validation.
+const STORE_PREFIX: &str = "/nix/store/";
+const STORE_ROOT: &str = "/nix/store";
+
+/// Valid store-path hashes present when the daemon started.
+#[derive(Debug)]
+pub(crate) struct StoreSnapshot {
+    hashes: HashSet<String>,
+}
+
+impl StoreSnapshot {
+    /// Capture only when passive caching is enabled; the disabled path does
+    /// not touch the store directory.
+    pub(crate) fn capture_if_enabled(enabled: bool, root: &Path) -> io::Result<Option<Self>> {
+        if enabled {
+            Self::capture(root).map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+    /// Capture the startup set without consulting Nix's `SQLite` database.
+    pub(crate) fn capture(root: &Path) -> io::Result<Self> {
+        let mut hashes = HashSet::new();
+        scan_store(root, |path| {
+            hashes.insert(path.hash_part().to_owned());
+        })?;
+        Ok(Self { hashes })
+    }
+
+    /// Return valid store paths that appeared after this snapshot.
+    pub(crate) fn delta(&self, root: &Path) -> io::Result<Vec<StorePath>> {
+        let mut paths = Vec::new();
+        scan_store(root, |path| {
+            if !self.hashes.contains(path.hash_part()) {
+                paths.push(path);
+            }
+        })?;
+        Ok(paths)
+    }
+}
+
+fn scan_store(root: &Path, mut visit: impl FnMut(StorePath)) -> io::Result<()> {
+    let started = std::time::Instant::now();
+    for (index, entry) in std::fs::read_dir(root)?.enumerate() {
+        if index >= MAX_STORE_SCAN_ENTRIES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("store scan exceeded {MAX_STORE_SCAN_ENTRIES} entries"),
+            ));
+        }
+        if started.elapsed() >= STORE_SCAN_TIMEOUT {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "store scan exceeded {} seconds",
+                    STORE_SCAN_TIMEOUT.as_secs()
+                ),
+            ));
+        }
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let mut candidate = String::with_capacity(STORE_PREFIX.len() + name.len());
+        candidate.push_str(STORE_PREFIX);
+        candidate.push_str(name);
+        if let Ok(path) = StorePath::parse(&candidate) {
+            visit(path);
+        }
+    }
+    Ok(())
+}
+
 /// One unit of queued work.
 #[derive(Debug)]
 pub enum Job {
-    /// Locally built store paths to encode and upload, stamped with their
-    /// enqueue time (feeds the queue-wait and durability histograms).
-    Paths(Vec<StorePath>, std::time::Instant),
+    /// Validated store paths to encode and upload under one retention class.
+    Paths {
+        paths: Vec<StorePath>,
+        class: CacheClass,
+        enqueued_at: std::time::Instant,
+    },
     /// A client-supplied entry already spooled and verified (`nix copy`
     /// PUT route); skips encoding entirely. Boxed: this variant is an
     /// order of magnitude larger than [`Job::Paths`].
@@ -55,89 +137,120 @@ pub struct PreparedUpload {
     pub enqueued_at: std::time::Instant,
 }
 
-/// Pipeline consumer: run until the queue closes.
+/// Pipeline consumer: run until the queue closes. Upload permits are acquired
+/// before spawning work, so the queue provides real end-to-end backpressure.
 pub async fn run(daemon: Arc<crate::Daemon>, mut rx: mpsc::Receiver<Job>) {
     let sem = Arc::new(Semaphore::new(daemon.config.upload_jobs.max(1)));
-    // Per-process dedup: a path enqueued twice (hook + event race, repeated
-    // builds) settles silently the second time.
-    let mut seen: HashSet<String> = HashSet::new();
     while let Some(job) = rx.recv().await {
-        let mut paths: Vec<(StorePath, std::time::Instant)> = Vec::new();
+        let mut paths: Vec<(StorePath, std::time::Instant, CacheClass)> = Vec::new();
         let mut prepared: Vec<PreparedUpload> = Vec::new();
-        absorb(&daemon, job, &mut seen, &mut paths, &mut prepared);
+        absorb(job, &mut paths, &mut prepared);
         while paths.len() < PATH_INFO_BATCH
             && let Ok(job) = rx.try_recv()
         {
-            absorb(&daemon, job, &mut seen, &mut paths, &mut prepared);
+            absorb(job, &mut paths, &mut prepared);
         }
         for p in prepared {
-            let daemon = Arc::clone(&daemon);
-            let sem = Arc::clone(&sem);
-            tokio::spawn(upload_prepared(daemon, sem, p));
+            let Ok(permit) = Arc::clone(&sem).acquire_owned().await else {
+                tracing::error!("upload semaphore closed; stopping pipeline");
+                return;
+            };
+            tokio::spawn(upload_prepared(Arc::clone(&daemon), permit, p));
         }
         if !paths.is_empty() {
-            tokio::spawn(handle_batch(Arc::clone(&daemon), Arc::clone(&sem), paths));
+            handle_batch(Arc::clone(&daemon), Arc::clone(&sem), paths).await;
         }
     }
 }
 
 fn absorb(
-    daemon: &crate::Daemon,
     job: Job,
-    seen: &mut HashSet<String>,
-    paths: &mut Vec<(StorePath, std::time::Instant)>,
+    paths: &mut Vec<(StorePath, std::time::Instant, CacheClass)>,
     prepared: &mut Vec<PreparedUpload>,
 ) {
     match job {
-        Job::Paths(list, enqueued_at) => {
-            for path in list {
-                if seen.insert(path.hash_part().to_owned()) {
-                    paths.push((path, enqueued_at));
-                } else {
-                    tracing::debug!(path = path.as_str(), "duplicate enqueue; skipping");
-                    daemon.counters.settle(Outcome::Duplicate);
-                }
-            }
-        }
-        Job::Prepared(p) => {
-            if seen.insert(p.hash_part.clone()) {
-                prepared.push(*p);
-            } else {
-                tracing::debug!(hash = %p.hash_part, "duplicate prepared entry; skipping");
-                let _ = std::fs::remove_file(&p.file);
-                daemon.counters.settle(Outcome::Duplicate);
-            }
-        }
+        Job::Paths {
+            paths: list,
+            class,
+            enqueued_at,
+        } => paths.extend(list.into_iter().map(|path| (path, enqueued_at, class))),
+        Job::Prepared(p) => prepared.push(*p),
     }
 }
 
 async fn handle_batch(
     daemon: Arc<crate::Daemon>,
     sem: Arc<Semaphore>,
-    paths: Vec<(StorePath, std::time::Instant)>,
+    paths: Vec<(StorePath, std::time::Instant, CacheClass)>,
 ) {
+    let mut paths = paths.into_iter();
+    loop {
+        let batch: Vec<_> = paths.by_ref().take(PATH_INFO_BATCH).collect();
+        if batch.is_empty() {
+            return;
+        }
+        handle_path_batch(Arc::clone(&daemon), Arc::clone(&sem), batch).await;
+    }
+}
+
+async fn handle_path_batch(
+    daemon: Arc<crate::Daemon>,
+    sem: Arc<Semaphore>,
+    paths: Vec<(StorePath, std::time::Instant, CacheClass)>,
+) {
+    // The cutoff applies to EVERY class: the server answers 404 for any
+    // narinfo the upstream has (see `server`), so an upstream path uploaded
+    // passively could never be served and would only spend the repo's cache
+    // budget on the nixpkgs closure. Probes run concurrently, bounded by the
+    // 32-path batch, so a drain-time passive delta cannot serialize hundreds
+    // of upstream round-trips.
+    let mut probes = tokio::task::JoinSet::new();
+    for (index, (path, _, _)) in paths.iter().enumerate() {
+        let daemon = Arc::clone(&daemon);
+        let hash = path.hash_part().to_owned();
+        probes.spawn(async move { (index, daemon.upstream.has(&hash).await) });
+    }
+    let mut upstream_has = vec![false; paths.len()];
+    while let Some(result) = probes.join_next().await {
+        // A panicked probe counts as absent: uploading a path the upstream
+        // may have is wasteful but correct (same policy as `UpstreamCutoff`).
+        if let Ok((index, present)) = result {
+            upstream_has[index] = present;
+        }
+    }
     let mut remaining = Vec::with_capacity(paths.len());
-    for (path, enqueued_at) in paths {
-        if daemon.upstream.has(path.hash_part()).await {
+    for (index, (path, enqueued_at, class)) in paths.into_iter().enumerate() {
+        if upstream_has[index] {
             tracing::debug!(
                 path = path.as_str(),
+                ?class,
                 "upstream already has it; skipping upload"
             );
             daemon.counters.settle(Outcome::AlreadyPresent);
         } else {
-            remaining.push((path, enqueued_at));
+            remaining.push((path, enqueued_at, class));
         }
     }
     if remaining.is_empty() {
         return;
     }
-    let batch: Vec<StorePath> = remaining.iter().map(|(p, _)| p.clone()).collect();
+    let batch: Vec<&StorePath> = remaining.iter().map(|(path, _, _)| path).collect();
     let info = query_path_info_resilient(&batch).await;
-    for (path, enqueued_at) in remaining {
+    drop(batch);
+    for (path, enqueued_at, class) in remaining {
         if let Some(pi) = info.get(path.as_str()) {
-            let daemon = Arc::clone(&daemon);
-            let sem = Arc::clone(&sem);
-            tokio::spawn(upload_path(daemon, sem, path, enqueued_at, pi.clone()));
+            let Ok(permit) = Arc::clone(&sem).acquire_owned().await else {
+                tracing::error!("upload semaphore closed; stopping path batch");
+                return;
+            };
+            tokio::spawn(upload_path(
+                Arc::clone(&daemon),
+                permit,
+                path,
+                class,
+                enqueued_at,
+                pi.clone(),
+            ));
         } else {
             tracing::warn!(
                 path = path.as_str(),
@@ -150,19 +263,20 @@ async fn handle_batch(
 
 async fn upload_path(
     daemon: Arc<crate::Daemon>,
-    sem: Arc<Semaphore>,
+    _permit: OwnedSemaphorePermit,
     path: StorePath,
+    class: CacheClass,
     enqueued_at: std::time::Instant,
     info: PathInfo,
 ) {
-    let _permit = sem
-        .acquire_owned()
-        .await
-        .expect("upload semaphore never closed");
     daemon.metrics.queue_waited(enqueued_at.elapsed());
+    let class_name = match class {
+        CacheClass::Durable => "durable",
+        CacheClass::Passive => "passive",
+    };
     let spool_file = daemon
         .spool_dir
-        .join(format!("pl-{}.nar.zst", path.hash_part()));
+        .join(format!("pl-{class_name}-{}.nar.zst", path.hash_part()));
     let encoded = {
         let source = PathBuf::from(path.as_str());
         let dest = spool_file.clone();
@@ -216,6 +330,7 @@ async fn upload_path(
     }
     finish_upload(
         &daemon,
+        class,
         path.hash_part(),
         &narinfo,
         &spool_file,
@@ -225,14 +340,15 @@ async fn upload_path(
     .await;
 }
 
-async fn upload_prepared(daemon: Arc<crate::Daemon>, sem: Arc<Semaphore>, p: PreparedUpload) {
-    let _permit = sem
-        .acquire_owned()
-        .await
-        .expect("upload semaphore never closed");
+async fn upload_prepared(
+    daemon: Arc<crate::Daemon>,
+    _permit: OwnedSemaphorePermit,
+    p: PreparedUpload,
+) {
     daemon.metrics.queue_waited(p.enqueued_at.elapsed());
     finish_upload(
         &daemon,
+        CacheClass::Durable,
         &p.hash_part,
         &p.narinfo,
         &p.file,
@@ -244,6 +360,7 @@ async fn upload_prepared(daemon: Arc<crate::Daemon>, sem: Arc<Semaphore>, p: Pre
 
 async fn finish_upload(
     daemon: &crate::Daemon,
+    class: CacheClass,
     hash_part: &str,
     narinfo: &NarInfo,
     file: &Path,
@@ -254,7 +371,7 @@ async fn finish_upload(
     let reader = spooled_reader(daemon.data_path.clone(), file.to_path_buf());
     match daemon
         .client
-        .upload(hash_part, narinfo, reader, zstd_len)
+        .upload(class, hash_part, narinfo, reader, zstd_len)
         .await
     {
         Ok(outcome) => {
@@ -291,18 +408,56 @@ async fn finish_upload(
     let _ = tokio::fs::remove_file(file).await;
 }
 
-/// Wait until `pending == 0` or `deadline` elapses; returns the final
-/// counter snapshot. Enqueues stay open throughout (builds may continue
-/// while the post step drains).
+/// Capture the passive store delta once, then wait until all accepted work is
+/// settled or the deadline elapses.
 pub async fn drain(daemon: &crate::Daemon, deadline: Duration) -> Snapshot {
     let end = Instant::now() + deadline;
+    if tokio::time::timeout_at(end, enqueue_passive_delta(daemon))
+        .await
+        .is_err()
+    {
+        tracing::warn!("passive store delta enqueue exceeded the drain deadline");
+        daemon.counters.record_failure();
+        return daemon.counters.snapshot();
+    }
     loop {
         let snap = daemon.counters.snapshot();
         if snap.pending == 0 || Instant::now() >= end {
             return snap;
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::sleep_until((Instant::now() + Duration::from_millis(50)).min(end)).await;
     }
+}
+
+async fn enqueue_passive_delta(daemon: &crate::Daemon) {
+    let snapshot = daemon
+        .passive_snapshot
+        .lock()
+        .expect("passive-snapshot mutex poisoned")
+        .take();
+    let Some(snapshot) = snapshot else {
+        return;
+    };
+
+    let scanned = tokio::task::spawn_blocking(move || snapshot.delta(Path::new(STORE_ROOT))).await;
+    let paths = match scanned {
+        Ok(Ok(paths)) => paths,
+        Ok(Err(error)) => {
+            tracing::warn!(%error, "passive store delta scan failed");
+            daemon.counters.record_failure();
+            return;
+        }
+        Err(error) => {
+            tracing::warn!(%error, "passive store delta scan task panicked");
+            daemon.counters.record_failure();
+            return;
+        }
+    };
+    let discovered = paths.len();
+    let accepted = daemon
+        .enqueue_paths_with_class(paths, CacheClass::Passive)
+        .await;
+    tracing::info!(discovered, accepted, "passive store delta captured");
 }
 
 /// `AsyncRead` over chunks produced by the blocking data path (`io_uring`
@@ -404,7 +559,7 @@ impl std::error::Error for PathInfoError {}
 /// Query `nix path-info --json` for a batch, falling back to per-path
 /// queries when the batch call fails (one bad path must not fail its
 /// batchmates). Paths absent from the result map are failures.
-async fn query_path_info_resilient(paths: &[StorePath]) -> HashMap<String, PathInfo> {
+async fn query_path_info_resilient(paths: &[&StorePath]) -> HashMap<String, PathInfo> {
     match query_path_info(paths).await {
         Ok(map) => map,
         Err(e) if paths.len() > 1 => {
@@ -427,7 +582,7 @@ async fn query_path_info_resilient(paths: &[StorePath]) -> HashMap<String, PathI
     }
 }
 
-async fn query_path_info(paths: &[StorePath]) -> Result<HashMap<String, PathInfo>, PathInfoError> {
+async fn query_path_info(paths: &[&StorePath]) -> Result<HashMap<String, PathInfo>, PathInfoError> {
     let mut cmd = tokio::process::Command::new("nix");
     cmd.args([
         "--extra-experimental-features",
@@ -580,6 +735,56 @@ mod tests {
 
     fn b32() -> String {
         nix_base32_encode(&[7_u8; 32])
+    }
+
+    #[test]
+    fn disabled_snapshot_does_not_read_store() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock after epoch")
+            .as_nanos();
+        let missing = std::env::temp_dir().join(format!(
+            "gha-cache-missing-store-{}-{nanos}",
+            std::process::id()
+        ));
+        assert!(
+            StoreSnapshot::capture_if_enabled(false, &missing)
+                .unwrap()
+                .is_none()
+        );
+        assert!(StoreSnapshot::capture_if_enabled(true, &missing).is_err());
+    }
+
+    #[test]
+    fn store_snapshot_returns_only_new_valid_top_level_paths() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock after epoch")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "gha-cache-store-snapshot-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let old = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-old";
+        let new = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-new";
+        std::fs::write(root.join(old), []).unwrap();
+        std::fs::write(root.join("not-a-store-path"), []).unwrap();
+
+        let snapshot = StoreSnapshot::capture(&root).unwrap();
+        std::fs::write(root.join(new), []).unwrap();
+        let nested = root.join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        std::fs::write(
+            nested.join("cccccccccccccccccccccccccccccccc-not-top-level"),
+            [],
+        )
+        .unwrap();
+
+        let delta = snapshot.delta(&root).unwrap();
+        assert_eq!(delta.len(), 1);
+        assert_eq!(delta[0].as_str(), format!("/nix/store/{new}"));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

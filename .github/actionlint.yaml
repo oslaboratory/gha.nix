@@ -8,3 +8,10 @@ self-hosted-runner:
     - depot-ubuntu-24.04-arm-4
     - depot-ubuntu-24.04-arm-8
     - depot-macos-latest
+
+# GitHub's upload-code-coverage action requires the new code-quality scope,
+# which actionlint has not added to its fixed permission allowlist yet.
+paths:
+  .github/workflows/delivery.yaml:
+    ignore:
+      - 'unknown permission scope "code-quality"'

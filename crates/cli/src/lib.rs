@@ -4,6 +4,7 @@
 pub mod action;
 pub mod github;
 pub mod hook;
+mod passive_cleanup;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -102,6 +103,9 @@ pub struct DaemonArgs {
         default_value_t = gha_cache_daemon::config::DEFAULT_PRIORITY
     )]
     pub priority: u32,
+    /// Capture store paths that appear during the job as passive cache entries.
+    #[arg(long, env = "GHA_CACHE_PASSIVE_CACHE", action = ArgAction::SetTrue)]
+    pub passive_cache: bool,
     /// Log verbosity. Precedence: this flag (`GHA_CACHE_LOG_LEVEL`) >
     /// `RUST_LOG` > `RUNNER_DEBUG=1` (debug) > info; the daemon's tracing
     /// init applies the fallbacks when the flag is absent.
@@ -142,6 +146,10 @@ pub struct ActionStartArgs {
     /// in flake (dogfood build) mode.
     #[arg(long, action = ArgAction::Set)]
     pub enforce_budget: Option<bool>,
+    /// Passive cache inactivity retention in days (INPUT_PASSIVE-RETENTION-DAYS
+    /// when absent; default 2). Zero disables capture and cleanup.
+    #[arg(long)]
+    pub passive_retention_days: Option<u64>,
 }
 
 /// `action-stop` flags.
@@ -151,6 +159,10 @@ pub struct ActionStopArgs {
     /// unreachable (`INPUT_STRICT` when absent; default true).
     #[arg(long, action = ArgAction::Set)]
     pub strict: Option<bool>,
+    /// Passive cache inactivity retention in days (INPUT_PASSIVE-RETENTION-DAYS
+    /// when absent; default 2). Zero disables cleanup.
+    #[arg(long)]
+    pub passive_retention_days: Option<u64>,
 }
 
 impl From<DaemonArgs> for DaemonConfig {
@@ -165,6 +177,7 @@ impl From<DaemonArgs> for DaemonConfig {
             sign_key: args.sign_key,
             priority: args.priority,
             log_level: args.log_level,
+            passive_cache: args.passive_cache,
             // GHA_CACHE_URING is a pure env override (no flag): it gates a
             // machine-level capability probe, not per-invocation behavior.
             uring_override: uring_override_from_env(
