@@ -57,6 +57,8 @@ inputs:
     description: Forwarded to cache-daemon.
   sign-key:
     description: Forwarded to cache-daemon.
+  state-file:
+    description: Forwarded daemon state-file override; empty uses the compiled default.
   startup-budget-ms:
     description: Forwarded to cache-daemon.
   enforce-budget:
@@ -178,6 +180,7 @@ runs:
         daemon-path: ${{ steps.import.outputs.daemon-path }}
         strict: ${{ inputs.strict }}
         sign-key: ${{ inputs.sign-key }}
+        state-file: ${{ inputs.state-file }}
         startup-budget-ms: ${{ inputs.startup-budget-ms }}
         enforce-budget: ${{ inputs.enforce-budget }}
         summary: ${{ inputs.summary }}

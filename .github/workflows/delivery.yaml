@@ -489,6 +489,10 @@ jobs:
         with:
           cachix-name: ${{ secrets.CACHIX_AUTH_TOKEN != '' && 'osventuresllc' || '' }}
           cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
+          # GitHub-hosted images may retain the previous action generation's
+          # /etc/nix state file. Give this clean-room probe a run-scoped path so
+          # `status` cannot open a stale port/token from the old namespace.
+          state-file: ${{ runner.temp }}/gha-nix-cache-verify/state.json
       - name: Probe revision-pinned cache daemon
         shell: bash
         run: gha-nix-cache status
