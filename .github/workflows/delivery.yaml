@@ -54,6 +54,12 @@ jobs:
           # commit's immutable artifact after publication completes.
           image: ghcr.io/oslaboratory/gha.nix/cache:latest
           flake: .#gha-cache-cli
+          # Temporary main-branch safety valve: the current single-ledger daemon
+          # treats best-effort passive backlog as fatal when a cold store delta
+          # exceeds the drain deadline. PR #10 replaces this with independent
+          # durable/passive ledgers, then re-enables passive capture while the
+          # scheduled retention workflow owns eviction.
+          passive-retention-days: "0"
           # The organization cache is private; fork and Dependabot PRs have no secret.
           cachix-name: ${{ secrets.CACHIX_AUTH_TOKEN != '' && 'osventuresllc' || '' }}
           cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
