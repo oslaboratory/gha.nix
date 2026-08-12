@@ -91,7 +91,10 @@ pull names.
 (twirp + Azure Block Blob). Built paths use the durable `nix/v1/<hash>` tier. A
 startup store snapshot and bounded drain-time delta also capture newly imported
 or substituted paths in `nix/passive/v1/<hash>`; lookups try durable, then
-passive. Passive entries default to two days of retention.
+passive. Passive entries default to two days of retention. Paths the upstream
+cache (cache.nixos.org) already serves are never ingested under either tier:
+the daemon answers 404 for them, so the repo budget is spent only on paths no
+public cache has.
 
 **Drain.** The post step finishes uploads, removes passive cache IDs whose
 `last_accessed_at` exceeds the configured retention, and writes substitution hit

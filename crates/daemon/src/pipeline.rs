@@ -178,10 +178,6 @@ fn absorb(
     }
 }
 
-fn uses_upstream_cutoff(class: CacheClass) -> bool {
-    class == CacheClass::Durable
-}
-
 async fn handle_batch(
     daemon: Arc<crate::Daemon>,
     sem: Arc<Semaphore>,
@@ -202,12 +198,33 @@ async fn handle_path_batch(
     sem: Arc<Semaphore>,
     paths: Vec<(StorePath, std::time::Instant, CacheClass)>,
 ) {
+    // The cutoff applies to EVERY class: the server answers 404 for any
+    // narinfo the upstream has (see `server`), so an upstream path uploaded
+    // passively could never be served and would only spend the repo's cache
+    // budget on the nixpkgs closure. Probes run concurrently, bounded by the
+    // 32-path batch, so a drain-time passive delta cannot serialize hundreds
+    // of upstream round-trips.
+    let mut probes = tokio::task::JoinSet::new();
+    for (index, (path, _, _)) in paths.iter().enumerate() {
+        let daemon = Arc::clone(&daemon);
+        let hash = path.hash_part().to_owned();
+        probes.spawn(async move { (index, daemon.upstream.has(&hash).await) });
+    }
+    let mut upstream_has = vec![false; paths.len()];
+    while let Some(result) = probes.join_next().await {
+        // A panicked probe counts as absent: uploading a path the upstream
+        // may have is wasteful but correct (same policy as `UpstreamCutoff`).
+        if let Ok((index, present)) = result {
+            upstream_has[index] = present;
+        }
+    }
     let mut remaining = Vec::with_capacity(paths.len());
-    for (path, enqueued_at, class) in paths {
-        if uses_upstream_cutoff(class) && daemon.upstream.has(path.hash_part()).await {
+    for (index, (path, enqueued_at, class)) in paths.into_iter().enumerate() {
+        if upstream_has[index] {
             tracing::debug!(
                 path = path.as_str(),
-                "upstream already has it; skipping durable upload"
+                ?class,
+                "upstream already has it; skipping upload"
             );
             daemon.counters.settle(Outcome::AlreadyPresent);
         } else {
@@ -768,12 +785,6 @@ mod tests {
         assert_eq!(delta.len(), 1);
         assert_eq!(delta[0].as_str(), format!("/nix/store/{new}"));
         std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn passive_paths_bypass_upstream_cutoff() {
-        assert!(uses_upstream_cutoff(CacheClass::Durable));
-        assert!(!uses_upstream_cutoff(CacheClass::Passive));
     }
 
     #[test]

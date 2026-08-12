@@ -659,6 +659,27 @@ mod tests {
     }
 
     #[test]
+    fn out_of_order_listing_is_rejected_before_any_deletion() {
+        let page = serde_json::json!({
+            "total_count": 2,
+            "actions_caches": [
+                {"id": 31, "key": "nix/passive/v1/late", "last_accessed_at": "2026-08-05T00:00:00Z"},
+                {"id": 32, "key": "nix/passive/v1/early", "last_accessed_at": "2026-08-01T00:00:00Z"}
+            ]
+        })
+        .to_string();
+        let (base, server) = start_mock(vec![response("200 OK", &page, &[])]);
+
+        let error = run_cleanup(&config(base), 2).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("not ordered by last_accessed_at")
+        );
+        assert_eq!(server.join().unwrap().len(), 1);
+    }
+
+    #[test]
     fn rejects_a_durable_key_without_deleting_it() {
         let page = serde_json::json!({
             "total_count": 1,

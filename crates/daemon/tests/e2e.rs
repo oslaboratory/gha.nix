@@ -300,6 +300,29 @@ async fn start_404_upstream() -> SocketAddr {
     addr
 }
 
+/// A stub upstream cache that has everything (200 to every request), for
+/// exercising the cutoff without touching `nix` or encoding a NAR.
+async fn start_200_upstream() -> SocketAddr {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let service = service_fn(|_req: Request<Incoming>| async {
+                    Ok::<_, Infallible>(empty_response(StatusCode::OK))
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await;
+            });
+        }
+    });
+    addr
+}
+
 // --- daemon harness ----------------------------------------------------
 
 struct RunningDaemon {
@@ -697,6 +720,57 @@ async fn nix_copy_put_flow_recompresses_and_uploads() {
     assert_eq!(nar_resp.status().as_u16(), 200);
     let round_tripped = zstd::decode_all(nar_resp.bytes().await.unwrap().as_ref()).unwrap();
     assert_eq!(round_tripped, raw_nar);
+
+    let _ = std::fs::remove_dir_all(&tempdir);
+}
+
+/// Paths the upstream cache already serves are never uploaded under any
+/// class: the enqueue settles as already-present before `nix path-info` or
+/// NAR encoding runs, so the mock cache service sees no traffic at all.
+#[tokio::test(flavor = "multi_thread")]
+async fn upstream_paths_are_never_uploaded() {
+    let mock = start_mock().await;
+    let upstream = start_200_upstream().await;
+    let tempdir = std::env::temp_dir().join(format!("gha-cache-e2e-cutoff-{}", std::process::id()));
+    std::fs::create_dir_all(&tempdir).unwrap();
+
+    let warm = start_daemon(&mock, upstream, &tempdir).await;
+    let http = reqwest::Client::new();
+    let base = format!("http://{}", warm.addr);
+
+    let enqueue_body = serde_json::json!({
+        "out_paths": ["/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-upstream-pkg"],
+        "drv_path": "",
+    })
+    .to_string();
+    let accepted = http
+        .post(format!("{base}/api/enqueue"))
+        .bearer_auth(&warm.daemon.token)
+        .body(enqueue_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(accepted.status().as_u16(), 202);
+
+    let report_text = http
+        .post(format!("{base}/api/drain"))
+        .bearer_auth(&warm.daemon.token)
+        .body(r#"{"deadline_secs": 60}"#)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let report: serde_json::Value = serde_json::from_str(&report_text).unwrap();
+    assert_eq!(report["uploaded"].as_u64().unwrap(), 0, "report: {report}");
+    assert_eq!(
+        report["already_present"].as_u64().unwrap(),
+        1,
+        "report: {report}"
+    );
+    assert_eq!(report["failed"].as_u64().unwrap(), 0, "report: {report}");
+    assert_eq!(report["pending"].as_u64().unwrap(), 0, "report: {report}");
 
     let _ = std::fs::remove_dir_all(&tempdir);
 }
