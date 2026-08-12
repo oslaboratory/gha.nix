@@ -23,21 +23,21 @@ pub mod uring;
 use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 use ed25519_dalek::SigningKey;
 use tokio::sync::{RwLock, mpsc, watch};
 
-use gha_cache_backend::{BackendError, CacheEntryClient, FoundEntry, RunnerEnv};
+use gha_cache_backend::{BackendError, CacheClass, CacheEntryClient, FoundEntry, RunnerEnv};
 use gha_cache_nar::StorePath;
 
 use config::DaemonConfig;
 use counters::{Counters, Outcome};
 use events::EventSource;
-use pipeline::{Job, PreparedUpload};
+use pipeline::{Job, PreparedUpload, StoreSnapshot};
 use spool::SpoolState;
 use state::StateFile;
 use uring::{DataPath, UringStatus};
@@ -48,6 +48,41 @@ const SAS_FRESH: Duration = Duration::from_mins(45);
 
 /// Queue depth between enqueue sources and the pipeline.
 const QUEUE_DEPTH: usize = 1024;
+
+/// Maximum distinct store-path hashes accepted during one daemon run. Once
+/// full, new work fails explicitly rather than growing memory without bound.
+const MAX_ACCEPTED_PATHS: usize = 1_000_000;
+const STORE_DIR: &str = "/nix/store";
+
+#[derive(Debug, Default)]
+struct AcceptedPaths {
+    classes: HashMap<String, CacheClass>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Acceptance {
+    New,
+    Duplicate,
+    Full,
+}
+
+impl AcceptedPaths {
+    fn accept(&mut self, hash_part: &str, class: CacheClass) -> Acceptance {
+        match self.classes.get_mut(hash_part) {
+            Some(accepted) if *accepted == CacheClass::Passive && class == CacheClass::Durable => {
+                *accepted = CacheClass::Durable;
+                return Acceptance::New;
+            }
+            Some(_) => return Acceptance::Duplicate,
+            None => {}
+        }
+        if self.classes.len() >= MAX_ACCEPTED_PATHS {
+            return Acceptance::Full;
+        }
+        self.classes.insert(hash_part.to_owned(), class);
+        Acceptance::New
+    }
+}
 
 /// Narinfo signing identity loaded from a
 /// `nix-store --generate-binary-cache-key` secret key file.
@@ -84,6 +119,10 @@ pub struct Daemon {
     pub metrics: Arc<metrics::Metrics>,
     /// Producer side of the pipeline queue.
     pub queue: mpsc::Sender<Job>,
+    /// Bounded cross-source dedup set; insertion happens before queueing.
+    accepted: Mutex<AcceptedPaths>,
+    /// Startup store snapshot, consumed exactly once by the final drain.
+    pub(crate) passive_snapshot: Mutex<Option<StoreSnapshot>>,
     /// Bearer token for `/api/*` (published via the state file).
     pub token: String,
     /// Narinfo texts servable locally: uploaded this run or accepted via
@@ -118,6 +157,8 @@ impl Daemon {
     ) -> io::Result<(Arc<Self>, mpsc::Receiver<Job>)> {
         let (data_path, uring_status) = DataPath::probe(config.uring_override);
         let signer = config.sign_key.as_deref().map(load_signer).transpose()?;
+        let passive_snapshot =
+            StoreSnapshot::capture_if_enabled(config.passive_cache, Path::new(STORE_DIR))?;
         let spool_dir = config.resolved_spool_dir();
         std::fs::create_dir_all(&spool_dir)?;
         let upstream = upstream::UpstreamCutoff::new(&config.upstream);
@@ -129,6 +170,8 @@ impl Daemon {
             counters: Counters::default(),
             metrics: Arc::new(metrics::Metrics::default()),
             queue,
+            accepted: Mutex::new(AcceptedPaths::default()),
+            passive_snapshot: Mutex::new(passive_snapshot),
             token: state::generate_token(),
             local_narinfos: RwLock::new(HashMap::new()),
             found: RwLock::new(HashMap::new()),
@@ -143,23 +186,53 @@ impl Daemon {
         Ok((daemon, rx))
     }
 
-    /// Enqueue locally built store paths; returns how many were accepted.
-    /// A closed queue (shutdown race) settles them as failed rather than
-    /// losing count.
+    /// Enqueue automatically discovered built paths as durable entries.
     pub async fn enqueue_paths(&self, paths: Vec<StorePath>) -> usize {
-        let n = paths.len();
+        self.enqueue_paths_with_class(paths, CacheClass::Durable)
+            .await
+    }
+
+    pub(crate) async fn enqueue_paths_with_class(
+        &self,
+        paths: Vec<StorePath>,
+        class: CacheClass,
+    ) -> usize {
+        let mut accepted = Vec::with_capacity(paths.len());
+        {
+            let mut seen = self.accepted.lock().expect("accepted-path mutex poisoned");
+            for path in paths {
+                self.counters.enqueued();
+                match seen.accept(path.hash_part(), class) {
+                    Acceptance::New => accepted.push(path),
+                    Acceptance::Duplicate => {
+                        tracing::debug!(
+                            path = path.as_str(),
+                            ?class,
+                            "duplicate enqueue; skipping"
+                        );
+                        self.counters.settle(Outcome::Duplicate);
+                    }
+                    Acceptance::Full => {
+                        tracing::warn!(
+                            path = path.as_str(),
+                            limit = MAX_ACCEPTED_PATHS,
+                            "accepted-path dedup set full; rejecting enqueue"
+                        );
+                        self.counters.settle(Outcome::Failed);
+                    }
+                }
+            }
+        }
+        let n = accepted.len();
         if n == 0 {
             return 0;
         }
-        for _ in 0..n {
-            self.counters.enqueued();
-        }
-        if self
-            .queue
-            .send(Job::Paths(paths, Instant::now()))
-            .await
-            .is_err()
-        {
+        let job = Job::Paths {
+            paths: accepted,
+            class,
+            enqueued_at: Instant::now(),
+        };
+        if self.queue.send(job).await.is_err() {
             tracing::warn!(count = n, "upload queue closed; dropping enqueue");
             for _ in 0..n {
                 self.counters.settle(Outcome::Failed);
@@ -169,10 +242,30 @@ impl Daemon {
         n
     }
 
-    /// Enqueue a client-supplied prepared entry (see
-    /// [`pipeline::PreparedUpload`]).
+    /// Enqueue a client-supplied prepared entry as durable.
     pub async fn enqueue_prepared(&self, prepared: PreparedUpload) {
         self.counters.enqueued();
+        let acceptance = self
+            .accepted
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .accept(&prepared.hash_part, CacheClass::Durable);
+        if acceptance != Acceptance::New {
+            let outcome = if acceptance == Acceptance::Duplicate {
+                Outcome::Duplicate
+            } else {
+                Outcome::Failed
+            };
+            tracing::debug!(
+                hash = %prepared.hash_part,
+                ?acceptance,
+                "prepared entry not accepted"
+            );
+            let _ = tokio::fs::remove_file(&prepared.file).await;
+            self.counters.settle(outcome);
+            return;
+        }
+
         let file = prepared.file.clone();
         if self
             .queue
@@ -373,6 +466,22 @@ async fn wait_for_signal() {
 mod tests {
     use super::*;
     use ed25519_dalek::Signer as _;
+
+    #[test]
+    fn acceptance_promotes_passive_to_durable_and_never_demotes() {
+        let mut accepted = AcceptedPaths::default();
+        let hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        assert_eq!(accepted.accept(hash, CacheClass::Passive), Acceptance::New);
+        assert_eq!(accepted.accept(hash, CacheClass::Durable), Acceptance::New);
+        assert_eq!(
+            accepted.accept(hash, CacheClass::Passive),
+            Acceptance::Duplicate
+        );
+        assert_eq!(
+            accepted.accept(hash, CacheClass::Durable),
+            Acceptance::Duplicate
+        );
+    }
 
     #[test]
     fn signer_file_roundtrips_through_nix_store_key_format() {

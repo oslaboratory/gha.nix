@@ -32,10 +32,28 @@ const PROBE_WINDOW: u64 = 64 * 1024;
 /// Compression label and salt baked into the version string.
 const VERSION_SUFFIX: &str = "|zstd|1.0";
 
-/// Cache key for a store path hash part: `nix/v1/<hash-part>`.
-#[must_use]
-fn cache_key(hash_part: &str) -> String {
-    format!("nix/v1/{hash_part}")
+/// Retention class for a packed cache entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CacheClass {
+    /// Built paths and explicit `nix copy` uploads.
+    Durable,
+    /// Paths discovered from the daemon's store delta.
+    Passive,
+}
+
+impl CacheClass {
+    /// Cache key for a store path hash part.
+    #[must_use]
+    pub fn key(self, hash_part: &str) -> String {
+        let prefix = match self {
+            Self::Durable => "nix/v1/",
+            Self::Passive => "nix/passive/v1/",
+        };
+        let mut key = String::with_capacity(prefix.len() + hash_part.len());
+        key.push_str(prefix);
+        key.push_str(hash_part);
+        key
+    }
 }
 
 /// Version discriminator for `key`: lowercase hex sha256 of
@@ -52,8 +70,10 @@ fn cache_key(hash_part: &str) -> String {
 /// discriminator).
 #[must_use]
 fn cache_version(key: &str) -> String {
-    let digest = Sha256::digest(format!("{key}{VERSION_SUFFIX}").as_bytes());
-    data_encoding::HEXLOWER.encode(&digest)
+    let mut hasher = Sha256::new();
+    hasher.update(key.as_bytes());
+    hasher.update(VERSION_SUFFIX.as_bytes());
+    data_encoding::HEXLOWER.encode(&hasher.finalize())
 }
 
 /// Parsed header of a packed entry.
@@ -231,18 +251,31 @@ impl CacheEntryClient {
         })
     }
 
-    /// Look up the packed entry for a store path hash part.
+    /// Look up a packed entry, preferring the durable class and falling back
+    /// to the passive class.
     ///
-    /// Returns `Ok(None)` on miss, including read-denied policy outcomes
-    /// and `not_found` envelopes (: `ok: false`
-    /// is a miss, not an error).
+    /// Returns `Ok(None)` when both classes miss, including read-denied policy
+    /// outcomes and `not_found` envelopes.
     ///
     /// # Errors
     ///
-    /// Transport, retry, and blob errors; also corruption of the packed
+    /// Transport, retry, and blob errors; also corruption of a found packed
     /// header ([`BackendError::Packed`]).
     pub async fn lookup(&self, hash_part: &str) -> Result<Option<FoundEntry>, BackendError> {
-        let key = cache_key(hash_part);
+        for class in [CacheClass::Durable, CacheClass::Passive] {
+            if let Some(found) = self.lookup_class(class, hash_part).await? {
+                return Ok(Some(found));
+            }
+        }
+        Ok(None)
+    }
+
+    async fn lookup_class(
+        &self,
+        class: CacheClass,
+        hash_part: &str,
+    ) -> Result<Option<FoundEntry>, BackendError> {
+        let key = class.key(hash_part);
         let version = cache_version(&key);
         let resp = match self
             .twirp
@@ -275,8 +308,6 @@ impl CacheEntryClient {
         let header = match parse_packed_header(&bytes) {
             Ok(header) => header,
             Err(PackedError::Truncated { have, need }) if got_full_window && need > have => {
-                // Narinfo longer than the probe window: one more ranged GET
-                // for exactly the missing remainder.
                 let remainder = self
                     .reader
                     .get_range(&sas_url, bytes.len() as u64..need as u64)
@@ -328,6 +359,7 @@ impl CacheEntryClient {
     /// entries are `Ok` outcomes, not errors.
     pub async fn upload(
         &self,
+        class: CacheClass,
         hash_part: &str,
         narinfo: &NarInfo,
         nar_zstd: impl AsyncRead + Send + Unpin,
@@ -343,7 +375,7 @@ impl CacheEntryClient {
                 retry_after: Some(remaining),
             });
         }
-        let key = cache_key(hash_part);
+        let key = class.key(hash_part);
         let version = cache_version(&key);
 
         let created = match self.twirp.create_cache_entry(&key, &version).await {
@@ -430,10 +462,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn key_shape() {
+    fn key_shapes_are_stable() {
+        let hash = "0123456789abcdfghijklmnpqrsvwxyz";
+        assert_eq!(CacheClass::Durable.key(hash), format!("nix/v1/{hash}"));
         assert_eq!(
-            cache_key("0123456789abcdfghijklmnpqrsvwxyz"),
-            "nix/v1/0123456789abcdfghijklmnpqrsvwxyz"
+            CacheClass::Passive.key(hash),
+            format!("nix/passive/v1/{hash}")
         );
     }
 

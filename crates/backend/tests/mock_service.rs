@@ -20,7 +20,7 @@ use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 
 use gha_cache_backend::{
-    BackendError, CacheEntryClient, RunnerEnv, UploadOutcome, write_packed_header,
+    BackendError, CacheClass, CacheEntryClient, RunnerEnv, UploadOutcome, write_packed_header,
 };
 use gha_cache_nar::NarInfo;
 
@@ -487,7 +487,13 @@ async fn roundtrip_single_shot_upload_lookup_and_stream() {
     let nar = payload(4096);
     let narinfo = narinfo_for(HASH_A, 10_000);
     let outcome = client
-        .upload(HASH_A, &narinfo, nar.as_slice(), nar.len() as u64)
+        .upload(
+            CacheClass::Durable,
+            HASH_A,
+            &narinfo,
+            nar.as_slice(),
+            nar.len() as u64,
+        )
         .await
         .unwrap();
     assert_eq!(outcome, UploadOutcome::Uploaded);
@@ -568,7 +574,13 @@ async fn staged_blocks_above_single_shot_threshold() {
     assert!(total > 1024);
 
     let outcome = client
-        .upload(HASH_A, &narinfo, nar.as_slice(), nar.len() as u64)
+        .upload(
+            CacheClass::Durable,
+            HASH_A,
+            &narinfo,
+            nar.as_slice(),
+            nar.len() as u64,
+        )
         .await
         .unwrap();
     assert_eq!(outcome, UploadOutcome::Uploaded);
@@ -652,7 +664,13 @@ async fn single_shot_boundary_is_inclusive() {
     let nar = payload(1024 - header_len);
 
     let outcome = client
-        .upload(HASH_A, &narinfo, nar.as_slice(), nar.len() as u64)
+        .upload(
+            CacheClass::Durable,
+            HASH_A,
+            &narinfo,
+            nar.as_slice(),
+            nar.len() as u64,
+        )
         .await
         .unwrap();
     assert_eq!(outcome, UploadOutcome::Uploaded);
@@ -670,7 +688,13 @@ async fn rate_limit_trips_write_gate_but_reads_continue() {
     let nar = payload(256);
     let seeded_info = narinfo_for(HASH_A, 500);
     client
-        .upload(HASH_A, &seeded_info, nar.as_slice(), nar.len() as u64)
+        .upload(
+            CacheClass::Durable,
+            HASH_A,
+            &seeded_info,
+            nar.as_slice(),
+            nar.len() as u64,
+        )
         .await
         .unwrap();
 
@@ -678,7 +702,13 @@ async fn rate_limit_trips_write_gate_but_reads_continue() {
     state.rate_limit_creates.store(1, Ordering::SeqCst);
     let gated_info = narinfo_for(HASH_B, 500);
     let err = client
-        .upload(HASH_B, &gated_info, nar.as_slice(), nar.len() as u64)
+        .upload(
+            CacheClass::Durable,
+            HASH_B,
+            &gated_info,
+            nar.as_slice(),
+            nar.len() as u64,
+        )
         .await
         .unwrap_err();
     let BackendError::RateLimited { retry_after } = err else {
@@ -697,7 +727,13 @@ async fn rate_limit_trips_write_gate_but_reads_continue() {
     };
     let creates_before = creates(&state.events());
     let err = client
-        .upload(HASH_B, &gated_info, nar.as_slice(), nar.len() as u64)
+        .upload(
+            CacheClass::Durable,
+            HASH_B,
+            &gated_info,
+            nar.as_slice(),
+            nar.len() as u64,
+        )
         .await
         .unwrap_err();
     assert!(matches!(err, BackendError::RateLimited { .. }));
@@ -723,13 +759,25 @@ async fn second_upload_of_same_key_is_already_exists() {
     let nar = payload(512);
     let narinfo = narinfo_for(HASH_A, 900);
     let first = client
-        .upload(HASH_A, &narinfo, nar.as_slice(), nar.len() as u64)
+        .upload(
+            CacheClass::Durable,
+            HASH_A,
+            &narinfo,
+            nar.as_slice(),
+            nar.len() as u64,
+        )
         .await
         .unwrap();
     assert_eq!(first, UploadOutcome::Uploaded);
 
     let second = client
-        .upload(HASH_A, &narinfo, nar.as_slice(), nar.len() as u64)
+        .upload(
+            CacheClass::Durable,
+            HASH_A,
+            &narinfo,
+            nar.as_slice(),
+            nar.len() as u64,
+        )
         .await
         .unwrap();
     assert_eq!(second, UploadOutcome::AlreadyExists);
@@ -756,7 +804,13 @@ async fn lookup_miss_and_narinfo_wider_than_probe_window() {
     let nar = payload(2048);
     let narinfo = narinfo_for(HASH_A, 4000);
     client
-        .upload(HASH_A, &narinfo, nar.as_slice(), nar.len() as u64)
+        .upload(
+            CacheClass::Durable,
+            HASH_A,
+            &narinfo,
+            nar.as_slice(),
+            nar.len() as u64,
+        )
         .await
         .unwrap();
 
@@ -796,6 +850,62 @@ async fn lookup_miss_and_narinfo_wider_than_probe_window() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn lookup_falls_back_to_passive_but_durable_takes_precedence() {
+    let state = start_mock().await;
+    let client = client_for(&state);
+    let nar = payload(256);
+
+    let passive = narinfo_for(HASH_A, 111);
+    client
+        .upload(
+            CacheClass::Passive,
+            HASH_A,
+            &passive,
+            nar.as_slice(),
+            nar.len() as u64,
+        )
+        .await
+        .unwrap();
+    assert!(
+        state
+            .entries
+            .lock()
+            .keys()
+            .any(|(key, _)| key == &CacheClass::Passive.key(HASH_A))
+    );
+
+    state.events.lock().clear();
+    let found = client.lookup(HASH_A).await.unwrap().unwrap();
+    assert_eq!(found.header.narinfo.nar_size, 111);
+    assert_eq!(
+        rpc_paths(&state.events()),
+        vec![
+            format!("{RPC_BASE}GetCacheEntryDownloadURL"),
+            format!("{RPC_BASE}GetCacheEntryDownloadURL"),
+        ]
+    );
+
+    let durable = narinfo_for(HASH_A, 222);
+    client
+        .upload(
+            CacheClass::Durable,
+            HASH_A,
+            &durable,
+            nar.as_slice(),
+            nar.len() as u64,
+        )
+        .await
+        .unwrap();
+    state.events.lock().clear();
+    let found = client.lookup(HASH_A).await.unwrap().unwrap();
+    assert_eq!(found.header.narinfo.nar_size, 222);
+    assert_eq!(
+        rpc_paths(&state.events()),
+        vec![format!("{RPC_BASE}GetCacheEntryDownloadURL")]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn finalize_race_with_committed_sibling_is_already_exists() {
     let state = start_mock().await;
     let client = client_for(&state);
@@ -806,7 +916,13 @@ async fn finalize_race_with_committed_sibling_is_already_exists() {
     let nar = payload(512);
     let narinfo = narinfo_for(HASH_A, 900);
     let outcome = client
-        .upload(HASH_A, &narinfo, nar.as_slice(), nar.len() as u64)
+        .upload(
+            CacheClass::Durable,
+            HASH_A,
+            &narinfo,
+            nar.as_slice(),
+            nar.len() as u64,
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -837,7 +953,13 @@ async fn finalize_not_ok_without_entry_stays_an_error() {
     let nar = payload(512);
     let narinfo = narinfo_for(HASH_B, 900);
     let err = client
-        .upload(HASH_B, &narinfo, nar.as_slice(), nar.len() as u64)
+        .upload(
+            CacheClass::Durable,
+            HASH_B,
+            &narinfo,
+            nar.as_slice(),
+            nar.len() as u64,
+        )
         .await
         .unwrap_err();
     assert!(

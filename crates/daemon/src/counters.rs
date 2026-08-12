@@ -48,6 +48,11 @@ impl Counters {
         self.pending.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Record a terminal failure that did not enter the upload queue.
+    pub fn record_failure(&self) {
+        self.failed.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Settle one pending path into `outcome`.
     pub fn settle(&self, outcome: Outcome) {
         match outcome {
@@ -88,6 +93,7 @@ mod tests {
         c.settle(Outcome::Failed);
         c.settle(Outcome::WriteDenied);
         c.settle(Outcome::Duplicate);
+        c.record_failure();
         let s = c.snapshot();
         assert_eq!(
             (
@@ -97,7 +103,7 @@ mod tests {
                 s.write_denied,
                 s.pending
             ),
-            (1, 1, 1, 1, 0)
+            (1, 1, 2, 1, 0)
         );
     }
 }
