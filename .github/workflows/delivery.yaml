@@ -57,6 +57,9 @@ jobs:
           # Independent ledgers keep unfinished best-effort passive work
           # nonfatal; the scheduled retention workflow owns entry eviction.
           passive-cleanup: "false"
+          # The fixed native GitHub-hosted lane observes transport health but
+          # must not fail on shared cache-service quota/rate pressure.
+          strict: ${{ github.job != 'github-runner' }}
           # The organization cache is private; fork and Dependabot PRs have no secret.
           cachix-name: ${{ secrets.CACHIX_AUTH_TOKEN != '' && 'osventuresllc' || '' }}
           cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
@@ -318,6 +321,11 @@ jobs:
       - *nix-setup
       # Actionlint already runs inside the pre-commit derivation; do not repeat it
       # after paying for this runner solely to exercise the cache endpoint.
+      # This lane proves the native GitHub-hosted cache transport, not upload
+      # capacity. GitHub's shared cache service may rate-limit a cold passive
+      # backlog; passive failures are nonfatal in the class-aware daemon, and
+      # strict=false also prevents transient durable quota pressure from making
+      # this observational probe flaky.
       - name: Probe cache daemon
         run: gha-nix-cache status
 
