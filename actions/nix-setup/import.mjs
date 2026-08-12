@@ -10,7 +10,14 @@
 // log, closure.tar, closure-meta.env, times.env) and hands the imported
 // store path to the cache-daemon action via $GITHUB_OUTPUT.
 
-import { accessSync, appendFileSync, constants, existsSync, readFileSync } from "node:fs";
+import {
+  accessSync,
+  appendFileSync,
+  constants,
+  existsSync,
+  readFileSync,
+  readdirSync,
+} from "node:fs";
 import { spawnSync } from "node:child_process";
 import { setTimeout as sleep } from "node:timers/promises";
 
@@ -154,11 +161,23 @@ if (IMAGE) {
 envAppend(`GHA_CACHE_T_IMPORT_START=${tImport}`);
 envAppend(`GHA_CACHE_T_IMPORT_DONE=${Date.now()}`);
 
-// bin/gha-cache: must match [[bin]] name in crates/cli/Cargo.toml.
-try {
-  accessSync(`${daemonPath}/bin/gha-cache`, constants.X_OK);
-} catch {
-  console.log(`::error::${daemonPath} has no executable bin/gha-cache`);
+// The published closure is a single-program package (dist.nix `shipped`,
+// meta.mainProgram). Validate that invariant instead of coupling import to a
+// binary name: the pinned cache-daemon trampoline applies the same contract
+// before exec, so a binary rename remains usable across artifact revisions.
+const binDir = `${daemonPath}/bin`;
+const programs = readdirSync(binDir).filter((name) => {
+  try {
+    accessSync(`${binDir}/${name}`, constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+});
+if (programs.length !== 1) {
+  console.log(
+    `::error::expected exactly one program in ${binDir}, found: ${programs.join(", ") || "<none>"}`,
+  );
   process.exit(1);
 }
 appendFileSync(GITHUB_OUTPUT, `daemon-path=${daemonPath}\n`);
