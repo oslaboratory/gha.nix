@@ -249,6 +249,15 @@ pub fn start(args: &ActionStartArgs) -> anyhow::Result<()> {
         ],
     )?;
 
+    // Commands in later workflow steps (notably `gha-nix-cache status`) need
+    // the same state authority as the action main/post phases. Export the
+    // resolved path rather than relying on the compiled default, which may be
+    // overridden per action invocation.
+    append_workflow_file(
+        "GITHUB_ENV",
+        &[format!("GHA_NIX_CACHE_STATE_FILE={}", state_file.display())],
+    )?;
+
     append_workflow_file(
         "GITHUB_PATH",
         &[binary
