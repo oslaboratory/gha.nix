@@ -555,6 +555,19 @@ fn wait_ready(state_file: &Path, budget: Duration, log_path: &Path) -> anyhow::R
     }
 }
 
+/// Workflow command files use newlines as record boundaries. Paths written to
+/// `GITHUB_STATE`/`GITHUB_ENV` must therefore be one physical line; accepting
+/// CR/LF would let a caller inject a second environment or state record.
+fn validate_workflow_file_value(path: &Path, name: &str) -> anyhow::Result<()> {
+    let value = path
+        .to_str()
+        .with_context(|| format!("{name} is not valid UTF-8"))?;
+    anyhow::ensure!(
+        !value.contains(['\r', '\n']),
+        "{name} must not contain carriage returns or newlines"
+    );
+    Ok(())
+}
 /// Create the state file's parent directory, escalating once via sudo
 /// when the runner user cannot (default location is under `/etc/nix`).
 fn ensure_parent_dir(state_file: &Path) -> anyhow::Result<()> {
