@@ -168,7 +168,7 @@ runs:
     # (runner >= 2.336.0). The pinned revision probes <daemon-path>/bin for the
     # closure's single program, so binary renames need no pin bump; bump only
     # when the trampoline's own ABI changes.
-    - uses: oslaboratory/gha.nix/actions/cache-daemon@7cd4052085864f2bb5281bd1300ad1e557d299c1
+    - uses: oslaboratory/gha.nix/actions/cache-daemon@9987d66c6b9acbc28b1e173a63f9445131f964a4
       env:
         INPUT_PASSIVE-RETENTION-DAYS: ${{ github.event_name == 'pull_request' && (github.event.pull_request.head.repo.fork || github.actor == 'dependabot[bot]') && '0' || inputs.passive-retention-days }}
         INPUT_PASSIVE-CLEANUP: ${{ inputs.passive-cleanup }}
