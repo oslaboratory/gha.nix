@@ -49,11 +49,13 @@ runs:
       env:
         FLAKE: ""
       run: node "$GITHUB_ACTION_PATH/../nix-setup/import.mjs"
+    # Inputs and step outputs pass through env, never into Bash source:
+    # a caller-controlled interpolation inside `run:` would be executable.
     - name: Delete expired passive cache entries
       shell: bash
       env:
         GITHUB_TOKEN: ${{ github.token }}
         GITHUB_REPOSITORY: ${{ github.repository }}
-      run: >-
-        "${{ steps.import.outputs.daemon-path }}/bin/gha-nix-cache"
-        passive-cleanup --retention-days "${{ inputs.retention-days }}"
+        DAEMON_PATH: ${{ steps.import.outputs.daemon-path }}
+        RETENTION_DAYS: ${{ inputs.retention-days }}
+      run: '"$DAEMON_PATH/bin/gha-nix-cache" passive-cleanup --retention-days "$RETENTION_DAYS"'

@@ -164,8 +164,10 @@ runs:
         installCommand: ${{ inputs.cachix-install-command }}
         useDaemon: ${{ inputs.cachix-skip-push != 'true' && (inputs.cachix-auth-token != '' || inputs.cachix-signing-key != '') }}
     # The child is an ABI-only Node trampoline. Pin it immutably because current
-    # Depot runners predate GitHub's `$/` self-repository syntax; bump this SHA
-    # only when actions/cache-daemon itself changes.
+    # Depot runners (2.335.1) predate GitHub's `$/` self-repository syntax
+    # (runner >= 2.336.0). The pinned revision probes <daemon-path>/bin for the
+    # closure's single program, so binary renames need no pin bump; bump only
+    # when the trampoline's own ABI changes.
     - uses: oslaboratory/gha.nix/actions/cache-daemon@7cd4052085864f2bb5281bd1300ad1e557d299c1
       env:
         INPUT_PASSIVE-RETENTION-DAYS: ${{ github.event_name == 'pull_request' && (github.event.pull_request.head.repo.fork || github.actor == 'dependabot[bot]') && '0' || inputs.passive-retention-days }}
