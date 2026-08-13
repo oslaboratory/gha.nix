@@ -172,8 +172,6 @@ runs:
     # when the trampoline's own ABI changes.
     - uses: oslaboratory/gha.nix/actions/cache-daemon@9987d66c6b9acbc28b1e173a63f9445131f964a4
       env:
-        INPUT_PASSIVE-RETENTION-DAYS: ${{ github.event_name == 'pull_request' && (github.event.pull_request.head.repo.fork || github.actor == 'dependabot[bot]') && '0' || inputs.passive-retention-days }}
-        INPUT_PASSIVE-CLEANUP: ${{ inputs.passive-cleanup }}
         GITHUB_TOKEN: ${{ github.token }}
         GITHUB_REPOSITORY: ${{ github.repository }}
       with:
@@ -181,6 +179,8 @@ runs:
         strict: ${{ inputs.strict }}
         sign-key: ${{ inputs.sign-key }}
         state-file: ${{ inputs.state-file }}
+        passive-retention-days: ${{ github.event_name == 'pull_request' && (github.event.pull_request.head.repo.fork || github.actor == 'dependabot[bot]') && '0' || inputs.passive-retention-days }}
+        passive-cleanup: ${{ inputs.passive-cleanup }}
         startup-budget-ms: ${{ inputs.startup-budget-ms }}
         enforce-budget: ${{ inputs.enforce-budget }}
         summary: ${{ inputs.summary }}
