@@ -1003,6 +1003,25 @@ mod tests {
     }
 
     #[test]
+    fn workflow_file_paths_reject_record_boundaries_and_non_utf8() {
+        assert!(validate_workflow_file_value(Path::new("/tmp/state file"), "state-file").is_ok());
+
+        for path in ["/tmp/state\ninjected=value", "/tmp/state\rinjected=value"] {
+            let error = validate_workflow_file_value(Path::new(path), "state-file")
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("carriage returns or newlines"), "{error}");
+        }
+
+        use std::os::unix::ffi::OsStrExt as _;
+        let non_utf8 = Path::new(std::ffi::OsStr::from_bytes(b"/tmp/state-\xff"));
+        let error = validate_workflow_file_value(non_utf8, "state-file")
+            .unwrap_err()
+            .to_string();
+        assert_eq!(error, "state-file is not valid UTF-8");
+    }
+
+    #[test]
     fn nix_config_export_retains_prior_settings_and_appends_override() {
         let prior = "experimental-features = nix-command\npost-build-hook = /cachix/hook";
         let config = nix_config_with_hook(Some(prior));
