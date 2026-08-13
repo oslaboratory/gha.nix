@@ -55,13 +55,13 @@ jobs:
           image: ghcr.io/oslaboratory/gha.nix/cache:latest
           flake: .#gha-nix-cache
           # `latest` still points to the pre-class-ledger daemon until this
-          # revision passes verify-published and promotes. Keep its post phase
-          # observational during the one-generation transition: a cold passive
-          # backlog may miss the deadline by one path and the old daemon cannot
-          # distinguish that from durable work. The newly published daemon has
-          # independent ledgers and remains strict by default for every consumer.
+          # revision passes verify-published and promotes. Disable only passive
+          # capture during that one-generation transition: the old daemon cannot
+          # distinguish passive backlog from durable failure. Durable delivery
+          # remains strict in every job. A post-promotion follow-up re-enables
+          # passive capture against the class-aware daemon.
+          passive-retention-days: "0"
           passive-cleanup: "false"
-          strict: "false"
           # The organization cache is private; fork and Dependabot PRs have no secret.
           cachix-name: ${{ secrets.CACHIX_AUTH_TOKEN != '' && 'osventuresllc' || '' }}
           cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
