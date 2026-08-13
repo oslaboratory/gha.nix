@@ -202,6 +202,7 @@ pub fn start(args: &ActionStartArgs) -> anyhow::Result<()> {
         .clone()
         .or_else(|| env_value("INPUT_STATE-FILE").map(PathBuf::from))
         .unwrap_or_else(|| PathBuf::from(state::DEFAULT_PATH));
+    validate_workflow_file_value(&state_file, "state-file")?;
     let sign_key = args
         .sign_key
         .clone()
@@ -247,6 +248,11 @@ pub fn start(args: &ActionStartArgs) -> anyhow::Result<()> {
             format!("passive_retention_days={passive_retention_days}"),
             format!("passive_cleanup={passive_cleanup}"),
         ],
+    )?;
+
+    append_workflow_file(
+        "GITHUB_ENV",
+        &[format!("GHA_NIX_CACHE_STATE_FILE={}", state_file.display())],
     )?;
 
     append_workflow_file(
