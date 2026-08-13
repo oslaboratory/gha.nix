@@ -983,6 +983,7 @@ fn terminate_daemon(state_file: &Path, annotations: github::Annotations) {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::ffi::OsStrExt as _;
     use std::os::unix::fs::PermissionsExt as _;
 
     use super::*;
@@ -1013,7 +1014,6 @@ mod tests {
             assert!(error.contains("carriage returns or newlines"), "{error}");
         }
 
-        use std::os::unix::ffi::OsStrExt as _;
         let non_utf8 = Path::new(std::ffi::OsStr::from_bytes(b"/tmp/state-\xff"));
         let error = validate_workflow_file_value(non_utf8, "state-file")
             .unwrap_err()
