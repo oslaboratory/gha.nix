@@ -54,13 +54,9 @@ jobs:
           # commit's immutable artifact after publication completes.
           image: ghcr.io/oslaboratory/gha.nix/cache:latest
           flake: .#gha-nix-cache
-          # `latest` still points to the pre-class-ledger daemon until this
-          # revision passes verify-published and promotes. Disable only passive
-          # capture during that one-generation transition: the old daemon cannot
-          # distinguish passive backlog from durable failure. Durable delivery
-          # remains strict in every job. A post-promotion follow-up re-enables
-          # passive capture against the class-aware daemon.
-          passive-retention-days: "0"
+          # The promoted class-aware daemon keeps passive backlog/failures
+          # nonfatal while durable work remains strict. The scheduled
+          # retention workflow owns passive entry eviction.
           passive-cleanup: "false"
           # The organization cache is private; fork and Dependabot PRs have no secret.
           cachix-name: ${{ secrets.CACHIX_AUTH_TOKEN != '' && 'osventuresllc' || '' }}
