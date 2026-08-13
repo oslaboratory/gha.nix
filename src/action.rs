@@ -197,11 +197,10 @@ pub fn start(args: &ActionStartArgs) -> anyhow::Result<()> {
                 only node and docker action handlers receive cache service credentials"
         );
     }
-    let state_file = args
-        .state_file
-        .clone()
-        .or_else(|| env_value("INPUT_STATE-FILE").map(PathBuf::from))
-        .unwrap_or_else(|| PathBuf::from(state::DEFAULT_PATH));
+    let state_file = resolve_state_file(
+        args.state_file.as_deref(),
+        std::env::var_os("INPUT_STATE-FILE"),
+    );
     validate_workflow_file_value(&state_file, "state-file")?;
     let sign_key = args
         .sign_key
@@ -559,6 +558,20 @@ fn wait_ready(state_file: &Path, budget: Duration, log_path: &Path) -> anyhow::R
         overdue("not healthy")?;
         std::thread::sleep(READY_POLL);
     }
+}
+
+/// Resolve the public state-file input without lossy UTF-8 conversion. Empty
+/// action inputs mean "use the default"; non-UTF-8 values survive into the
+/// validator and produce an explicit error instead of silently falling back.
+fn resolve_state_file(explicit: Option<&Path>, input: Option<std::ffi::OsString>) -> PathBuf {
+    explicit.map_or_else(
+        || match input {
+            Some(value) if value.is_empty() => PathBuf::from(state::DEFAULT_PATH),
+            Some(value) => PathBuf::from(value),
+            None => PathBuf::from(state::DEFAULT_PATH),
+        },
+        Path::to_path_buf,
+    )
 }
 
 /// Workflow command files use newlines as record boundaries. Paths written to
@@ -983,7 +996,7 @@ fn terminate_daemon(state_file: &Path, annotations: github::Annotations) {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
     use std::os::unix::fs::PermissionsExt as _;
 
     use super::*;
@@ -1019,6 +1032,25 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert_eq!(error, "state-file is not valid UTF-8");
+    }
+
+    #[test]
+    fn public_state_file_input_preserves_non_utf8_for_rejection() {
+        let input = std::ffi::OsString::from_vec(b"/tmp/state-\xff".to_vec());
+        let resolved = resolve_state_file(None, Some(input));
+        let error = validate_workflow_file_value(&resolved, "state-file")
+            .unwrap_err()
+            .to_string();
+        assert_eq!(error, "state-file is not valid UTF-8");
+
+        assert_eq!(
+            resolve_state_file(None, Some(std::ffi::OsString::new())),
+            Path::new(state::DEFAULT_PATH)
+        );
+        assert_eq!(
+            resolve_state_file(Some(Path::new("/explicit")), Some("/input".into())),
+            Path::new("/explicit")
+        );
     }
 
     #[test]
