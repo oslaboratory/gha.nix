@@ -54,12 +54,14 @@ jobs:
           # commit's immutable artifact after publication completes.
           image: ghcr.io/oslaboratory/gha.nix/cache:latest
           flake: .#gha-nix-cache
-          # Independent ledgers keep unfinished best-effort passive work
-          # nonfatal; the scheduled retention workflow owns entry eviction.
+          # `latest` still points to the pre-class-ledger daemon until this
+          # revision passes verify-published and promotes. Keep its post phase
+          # observational during the one-generation transition: a cold passive
+          # backlog may miss the deadline by one path and the old daemon cannot
+          # distinguish that from durable work. The newly published daemon has
+          # independent ledgers and remains strict by default for every consumer.
           passive-cleanup: "false"
-          # The fixed native GitHub-hosted lane observes transport health but
-          # must not fail on shared cache-service quota/rate pressure.
-          strict: ${{ github.job != 'github-runner' }}
+          strict: "false"
           # The organization cache is private; fork and Dependabot PRs have no secret.
           cachix-name: ${{ secrets.CACHIX_AUTH_TOKEN != '' && 'osventuresllc' || '' }}
           cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
