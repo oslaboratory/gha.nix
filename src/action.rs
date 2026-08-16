@@ -275,11 +275,13 @@ pub fn start(args: &ActionStartArgs) -> anyhow::Result<()> {
     report_bring_up(args, &state, jit_source, t_entry, t_spawned, t_ready)
 }
 
-/// Emit the bring-up report -- one workflow notice line plus a step
-/// summary table row, each phase in milliseconds -- then enforce the
-/// budget when `enforce-budget` asks for it. Flake (dogfood build) mode
-/// is reported but never enforced: its `nix build` wall time is out of
-/// budget scope by construction.
+/// Emit the bring-up report -- a log line plus a step summary table row,
+/// each phase in milliseconds -- then enforce the budget when
+/// `enforce-budget` asks for it. The report becomes a workflow notice
+/// only when the budget was exceeded, so healthy jobs stay free of
+/// annotations. Flake (dogfood build) mode is reported but never
+/// enforced: its `nix build` wall time is out of budget scope by
+/// construction.
 fn report_bring_up(
     args: &ActionStartArgs,
     state: &StateFile,
@@ -317,7 +319,8 @@ fn report_bring_up(
         "{phase_line} total={} budget={budget_ms}ms mode={mode} ({enforcement})",
         fmt_ms(total)
     );
-    if github::Annotations::from_env().notices() {
+    let over_budget = !flake_mode && total.is_some_and(|total| total > budget_ms);
+    if over_budget && github::Annotations::from_env().notices() {
         github::notice("gha.nix cache bring-up", &notice);
     } else {
         println!("gha.nix cache bring-up: {notice}");
