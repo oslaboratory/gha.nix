@@ -2,14 +2,8 @@
   config,
   pkgs,
   craneLib,
-  inputs',
 }:
 
-let
-  # All sbomnix packages, inferred automatically. The `default` alias is
-  # dropped so it isn't duplicated with its named equivalent.
-  sbomnixTools = builtins.attrValues (removeAttrs inputs'.sbomnix.packages [ "default" ]);
-in
 pkgs.mkShell {
   inputsFrom = [
     (craneLib.devShell { })
@@ -27,8 +21,8 @@ pkgs.mkShell {
     pkgs.syft # CycloneDX -> GitHub dependency snapshot conversion
     pkgs.jq # patch GitHub-required fields into the dependency snapshot
     pkgs.nix-eval-jobs # delivery `prepare`: drop cache-present checks from the matrix
-  ]
-  ++ sbomnixTools;
+    pkgs.sbomnix # supply-chain suite from the Fabric package authority
+  ];
 
   inherit (config.pre-commit) shellHook;
 }

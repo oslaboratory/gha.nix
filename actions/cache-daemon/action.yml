@@ -17,9 +17,6 @@ inputs:
       Nix store path of the gha-nix-cache package; the daemon binary is
       <daemon-path>/bin/gha-nix-cache.
     required: true
-  strict:
-    description: Fail the job on cache setup or drain failures.
-    default: "true"
   sign-key:
     description: Optional path to an ed25519 secret key for narinfo signing.
     default: ""

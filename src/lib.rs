@@ -176,10 +176,6 @@ pub struct PassiveCleanupArgs {
 /// `action-stop` flags.
 #[derive(Debug, Args)]
 pub struct ActionStopArgs {
-    /// Fail the job when the drain report is unclean or the daemon is
-    /// unreachable (`INPUT_STRICT` when absent; default true).
-    #[arg(long, action = ArgAction::Set)]
-    pub strict: Option<bool>,
     /// Passive cache inactivity retention in days (INPUT_PASSIVE-RETENTION-DAYS
     /// when absent; default 2). Zero disables cleanup.
     #[arg(long)]

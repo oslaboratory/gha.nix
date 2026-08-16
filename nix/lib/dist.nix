@@ -16,7 +16,7 @@
       # 12.9 MB / ~0.44 s for the dynamic closure, and runner bring-up is
       # budgeted in seconds. Darwin has no static build and keeps the
       # canonical dynamic closure.
-      shipped = if isLinux then config.packages.gha-nix-cache-static else config.packages.gha-nix-cache;
+      shipped = if isLinux then config.dist.static else config.packages.gha-nix-cache;
 
       # The OCI platform string this system's manifest is published under.
       # publish-oci takes the platform as an argument (fixed CLI contract) but

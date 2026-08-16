@@ -6,7 +6,6 @@
       commonArgs,
       cargoArtifacts,
       pkgs,
-      mkSecurityPassthrough,
       rustToolchainFor,
       manifest,
       ...
@@ -230,60 +229,44 @@
                 cargo cyclonedx --manifest-path ${crate.path}/Cargo.toml \
                   --format json --spec-version 1.4 --all-features
               '';
-              # Stable, crate-name-independent document path: cargo-cyclonedx
-              # names its output after the crate, and consumers (the merged
-              # SBOM, the SARIF app, CI) must never reconstruct that name.
+              # The observation contract wants $out to BE the JSON document:
+              # cargo-cyclonedx names its output after the crate, and consumers
+              # must never reconstruct that name.
               installPhaseCommand = ''
-                mkdir -p "$out"
                 mapfile -t docs < <(find ${crate.path} -maxdepth 1 -name '*.cdx.json')
                 if [ "''${#docs[@]}" -ne 1 ]; then
                   echo "expected exactly one cargo CycloneDX document, found ''${#docs[@]}" >&2
                   exit 1
                 fi
-                cp "''${docs[0]}" "$out/sbom.cdx.json"
+                cp "''${docs[0]}" "$out"
               '';
             }
           );
 
-          security = mkSecurityPassthrough {
-            inherit (crate) pname;
-            inherit package;
-            extraSbomDirs.cargo = cargoSbom;
-          };
-
-          # The static artifact ships on its own (OCI), so it carries its own
-          # supply-chain surface. The cargo SBOM is dependency-graph data, not
-          # build output, so the canonical one is shared rather than rebuilt.
-          staticWithSecurity = static.overrideAttrs (old: {
+          # Application supply chain as a Fabric observation: cargo dependencies
+          # with pkg:cargo purls contributed to the model's SBOM join under the
+          # lockfile layer (see fabric.packages in mk-flake.nix).
+        in
+        {
+          primary = package.overrideAttrs (old: {
             passthru = (old.passthru or { }) // {
-              security = mkSecurityPassthrough {
-                pname = "${crate.pname}-static";
-                package = static;
-                extraSbomDirs.cargo = cargoSbom;
-              };
+              inherit plain;
             };
           });
-        in
-        [
-          (lib.nameValuePair crate.pname (
-            package.overrideAttrs (old: {
-              passthru =
-                (old.passthru or { })
-                // {
-                  inherit plain security;
-                }
-                # Discoverability alias for the packaged `<pname>-static` attr.
-                # Linux-only: musl static linking has no darwin analogue, and
-                # the guard keeps pkgsStatic out of darwin package listings.
-                // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux { static = staticWithSecurity; };
-            })
-          ))
-        ]
-        ++ lib.optional pkgs.stdenv.hostPlatform.isLinux (
-          lib.nameValuePair "${crate.pname}-static" staticWithSecurity
-        );
+          static = if pkgs.stdenv.hostPlatform.isLinux then static else null;
+          cargoObservation = cargoSbom;
+        };
     in
     {
-      packages = builtins.listToAttrs (buildCrate package);
+      options.dist = lib.mkOption {
+        type = lib.types.raw;
+        description = ''
+          The crate's deliverable builds, consumed by the Fabric package
+          declaration and the OCI distribution module: `primary` (PGO dynamic
+          build), `static` (PGO musl build; null off Linux), and
+          `cargoObservation` (cargo CycloneDX document for the SBOM join).
+        '';
+      };
+      config.dist = buildCrate package;
     };
 }

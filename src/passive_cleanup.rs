@@ -14,9 +14,12 @@ const API_VERSION: &str = "2026-03-10";
 const PAGE_SIZE: usize = 100;
 const MAX_LIST_PAGES: usize = 100;
 const MAX_DELETIONS: usize = PAGE_SIZE * MAX_LIST_PAGES;
-const DELETE_CONCURRENCY: usize = 16;
+// Kept modest: GitHub's secondary rate limits key on concurrent mutations,
+// and a retention pass is deadline-free background work.
+const DELETE_CONCURRENCY: usize = 4;
 const REQUEST_BUDGET: Duration = Duration::from_secs(10);
-const CLEANUP_BUDGET: Duration = Duration::from_mins(1);
+// Wide enough to absorb 429 backoffs without abandoning the pass.
+const CLEANUP_BUDGET: Duration = Duration::from_mins(5);
 const MAX_ERROR_BODY_BYTES: usize = 2_048;
 
 pub(crate) fn cleanup(retention_days: u64) -> anyhow::Result<usize> {
@@ -270,26 +273,57 @@ async fn list_page(config: &CleanupConfig, page: usize) -> anyhow::Result<CacheP
 }
 
 async fn delete_cache(config: &CleanupConfig, id: u64) -> anyhow::Result<bool> {
-    let response = config
-        .client
-        .delete(format!("{}/{id}", config.caches_url()))
-        .bearer_auth(&config.token)
-        .header("Accept", "application/vnd.github+json")
-        .header("X-GitHub-Api-Version", API_VERSION)
-        .send()
-        .await
-        .with_context(|| format!("deleting passive GitHub cache ID {id}"))?;
-    if response.status() == StatusCode::NOT_FOUND {
-        tracing::debug!(id, "passive cache already deleted by another job");
-        return Ok(false);
+    // GitHub's secondary rate limits throttle bursts of mutations; a 429 on
+    // a best-effort eviction is never worth failing over, so back off per
+    // retry-after and, if the limit persists, leave the entry for the next
+    // retention pass.
+    const RATE_LIMIT_ATTEMPTS: u32 = 3;
+    const MAX_BACKOFF: Duration = Duration::from_secs(30);
+    for attempt in 1..=RATE_LIMIT_ATTEMPTS {
+        let response = config
+            .client
+            .delete(format!("{}/{id}", config.caches_url()))
+            .bearer_auth(&config.token)
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", API_VERSION)
+            .send()
+            .await
+            .with_context(|| format!("deleting passive GitHub cache ID {id}"))?;
+        if response.status() == StatusCode::NOT_FOUND {
+            tracing::debug!(id, "passive cache already deleted by another job");
+            return Ok(false);
+        }
+        if response.status() == StatusCode::TOO_MANY_REQUESTS {
+            if attempt == RATE_LIMIT_ATTEMPTS {
+                tracing::warn!(
+                    id,
+                    attempts = RATE_LIMIT_ATTEMPTS,
+                    "passive cache deletion rate-limited; leaving the entry for the next retention pass"
+                );
+                return Ok(false);
+            }
+            let backoff = header_value(&response, "retry-after")
+                .and_then(|value| value.trim().parse().ok())
+                .map_or(Duration::from_secs(2 << attempt), Duration::from_secs)
+                .min(MAX_BACKOFF);
+            tracing::debug!(
+                id,
+                attempt,
+                backoff_s = backoff.as_secs(),
+                "429 on passive cache deletion; backing off"
+            );
+            tokio::time::sleep(backoff).await;
+            continue;
+        }
+        expect_status(
+            response,
+            StatusCode::NO_CONTENT,
+            &format!("deleting passive cache ID {id}"),
+        )
+        .await?;
+        return Ok(true);
     }
-    expect_status(
-        response,
-        StatusCode::NO_CONTENT,
-        &format!("deleting passive cache ID {id}"),
-    )
-    .await?;
-    Ok(true)
+    unreachable!("every rate-limit attempt either returns or continues")
 }
 
 async fn expect_status(

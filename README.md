@@ -58,13 +58,12 @@ stay immutable under review.
 | `cachix-auth-token`              | `""`                          | Token for private access or authenticated pushes                  |
 | `cachix-signing-key`             | `""`                          | Signing key for authenticated pushes                              |
 | `cachix-extra-pull-names`        | `""`                          | Comma-separated additional Cachix substituters                    |
-| `cachix-skip-push`               | `""`                          | Set to `true` to disable Cachix pushes                            |
-| `cachix-skip-adding-substituter` | `""`                          | Set to `true` to avoid adding the named Cachix substituter        |
+| `cachix-skip-push`               | `false`                       | Set to `true` to disable Cachix pushes                            |
+| `cachix-skip-adding-substituter` | `false`                       | Set to `true` to avoid adding the named Cachix substituter        |
 | `cachix-bin`                     | `""`                          | Custom Cachix binary path                                         |
 | `cachix-install-command`         | `""`                          | Custom Cachix installation command                                |
 | `passive-retention-days`         | `2`                           | Passive retention; `0` disables it, as enforced for untrusted PRs |
 | `passive-cleanup`                | `true`                        | Set `false` when scheduled retention owns eviction                |
-| `strict`                         | `true`                        | Cache errors fail the job instead of degrading                    |
 | `sign-key`                       | `""`                          | Optional ed25519 secret key path for narinfo signing              |
 | `startup-budget-ms`              | `10000`                       | Bring-up budget; measured phases print every run                  |
 | `enforce-budget`                 | `false`                       | Fail when bring-up exceeds the budget                             |

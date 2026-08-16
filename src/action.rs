@@ -45,8 +45,11 @@ const DEFAULT_PASSIVE_RETENTION_DAYS: u64 = 2;
 /// Whether passive cache cleanup runs when the action input is absent.
 const DEFAULT_PASSIVE_CLEANUP: bool = true;
 
-/// Daemon-side deadline passed to `/api/drain` by `action-stop`.
-const DRAIN_DEADLINE: Duration = Duration::from_mins(1);
+/// Daemon-side deadline passed to `/api/drain` by `action-stop`. Post-job
+/// drains get a comfortable window (matching Cachix daemon practice) so
+/// large closures finish uploading instead of being abandoned; a healthy
+/// drain returns as soon as the queue is empty.
+const DRAIN_DEADLINE: Duration = Duration::from_mins(15);
 
 /// Per-request budget for the post-drain `/api/metrics` fetch.
 const METRICS_BUDGET: Duration = Duration::from_secs(5);
@@ -362,20 +365,17 @@ fn report_bring_up(
 /// Order is deliberate: drain first (uploads must finish while the runtime
 /// token is alive), clean stale passive entries through GitHub REST, then
 /// render metrics while the daemon still answers. The log tail and daemon
-/// termination always run before strictness decides the exit status.
+/// termination always run before the outcome is reported.
 ///
 /// # Errors
 ///
-/// In strict mode: drain transport failures, durable outcome failures
-/// (`failed > 0 || pending > 0`), hook enqueue failures, invalid retention
-/// input, and GitHub cleanup failures. Passive upload outcomes only warn.
-/// Non-strict mode warns and succeeds.
+/// Never fails the job for cache outcomes: a cache is allowed to miss, so
+/// drain transport failures, unfinished or failed uploads, hook enqueue
+/// failures, invalid retention input, and GitHub cleanup failures are all
+/// reported as clearly-labeled warnings while the step exits successfully.
 pub fn stop(args: &ActionStopArgs) -> anyhow::Result<()> {
-    let strict = args
-        .strict
-        .or_else(|| env_value("INPUT_STRICT").map(|v| v.trim().eq_ignore_ascii_case("true")))
-        .unwrap_or(true);
     let annotations = github::Annotations::from_env();
+
     let summary = env_value("INPUT_SUMMARY").is_none_or(|v| v.trim().eq_ignore_ascii_case("true"));
     let state_file = env_value("STATE_state_file")
         .map_or_else(|| PathBuf::from(state::DEFAULT_PATH), PathBuf::from);
@@ -383,7 +383,7 @@ pub fn stop(args: &ActionStopArgs) -> anyhow::Result<()> {
         passive_retention_days_from(args.passive_retention_days, "STATE_passive_retention_days");
     let cleanup_enabled = passive_cleanup(args.passive_cleanup, "STATE_passive_cleanup");
 
-    tracing::debug!(strict, summary, "draining upload queue");
+    tracing::debug!(summary, "draining upload queue");
     let drain_outcome = drain(&state_file);
     let cleanup_outcome = cleanup_enabled.and_then(|enabled| {
         retention_days.and_then(|days| {
@@ -417,10 +417,12 @@ pub fn stop(args: &ActionStopArgs) -> anyhow::Result<()> {
 
     if let Ok(report) = &drain_outcome {
         if report.failed > 0 {
-            annotate_drain(
+            warn_gated(
                 annotations,
-                strict,
-                &format!("{} upload(s) failed terminally", report.failed),
+                &format!(
+                    "{} upload(s) failed terminally; the affected paths stay uncached and the job continues",
+                    report.failed
+                ),
             );
         }
         if report.passive.failed > 0 || report.passive.pending > 0 {
@@ -433,10 +435,12 @@ pub fn stop(args: &ActionStopArgs) -> anyhow::Result<()> {
             );
         }
         if report.hook_failures > 0 {
-            annotate_drain(
+            warn_gated(
                 annotations,
-                strict,
-                &format!("{} post-build hook enqueue(s) failed", report.hook_failures),
+                &format!(
+                    "{} post-build hook enqueue(s) failed; those paths were never queued for upload",
+                    report.hook_failures
+                ),
             );
         }
     }
@@ -456,20 +460,16 @@ pub fn stop(args: &ActionStopArgs) -> anyhow::Result<()> {
         )),
         Err(e) => Some(format!("drain failed: {e:#}")),
     };
-    let cleanup_problem = cleanup_outcome.err().map(|error| {
-        let problem = format!("passive cache cleanup failed: {error:#}");
-        annotate_drain(annotations, strict, &problem);
-        problem
-    });
+    let cleanup_problem = cleanup_outcome
+        .err()
+        .map(|error| format!("passive cache cleanup failed: {error:#}"));
     let problem = match (drain_problem, cleanup_problem) {
         (None, None) => return Ok(()),
         (Some(problem), None) | (None, Some(problem)) => problem,
         (Some(drain), Some(cleanup)) => format!("{drain}; {cleanup}"),
     };
-    if strict {
-        anyhow::bail!("gha.nix cache: {problem}");
-    }
-    warn_gated(annotations, &problem);
+    // A cache is allowed to miss: report loudly, succeed regardless.
+    warn_gated(annotations, &format!("{problem}; job remains successful"));
     Ok(())
 }
 
@@ -480,17 +480,6 @@ fn warn_gated(mode: github::Annotations, msg: &str) {
         github::warning(github::TITLE, msg);
     } else {
         println!("{}: {msg}", github::TITLE);
-    }
-}
-
-/// Drain-outcome annotation: `::error::` in strict mode (matching the
-/// strict exit failure), `::warning::` otherwise, both honoring the
-/// annotations input.
-fn annotate_drain(mode: github::Annotations, strict: bool, msg: &str) {
-    if strict && mode.errors() {
-        github::error(github::TITLE, msg);
-    } else {
-        warn_gated(mode, msg);
     }
 }
 
