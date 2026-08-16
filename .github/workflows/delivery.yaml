@@ -46,9 +46,22 @@ jobs:
     steps:
       - &checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      # The flake's nixpkgs input is the private Fabric package authority;
+      # only a Fabric Packages App installation token can read its source.
+      - &app-token
+        id: fabric-packages
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        with:
+          client-id: ${{ vars.FABRIC_PACKAGES_APP_ID }}
+          private-key: ${{ secrets.FABRIC_PACKAGES_PRIVATE_KEY }}
+          owner: oslaboratory
+          repositories: pkgs
+          permission-contents: read
       - &nix-setup
         uses: ./
         with:
+          extra-conf: |
+            access-tokens = github.com=${{ steps.fabric-packages.outputs.token }}
           # Normal delivery consumes the last known-good artifact so the daemon
           # is available before builds; verify-published below exercises this
           # commit's immutable artifact after publication completes.
@@ -119,15 +132,15 @@ jobs:
                 let
                   pkgs = flake.packages.${sys} or { };
                   hasBin = name: (pkgs.${name}.meta.mainProgram or null) != null;
-                  secOf = name: pkgs.${name}.passthru.security or { };
+                  scOf = name: pkgs.${name}.supply-chain or { };
                 in
                 map (name: {
                   inherit name;
                   system = sys;
                   runner = runners.${sys};
                   security = {
-                    sbom = isDrv ((secOf name).sbom or null);
-                    provenance = isDrv ((secOf name).provenance or null);
+                    sbom = isDrv ((scOf name).sbom.cdx or null);
+                    provenance = isDrv ((scOf name).provenance or null);
                   };
                 }) (builtins.filter hasBin (builtins.attrNames pkgs));
             in
@@ -155,6 +168,7 @@ jobs:
       matrix: ${{ fromJSON(needs.prepare.outputs.checks) }}
     steps:
       - *checkout
+      - *app-token
       - *nix-setup
       # A check passes iff its derivation builds: the tool (clippy, test,
       # ...) runs inside the build, exactly as `nix flake check` realises it.
@@ -206,6 +220,7 @@ jobs:
       matrix: ${{ fromJSON(needs.prepare.outputs.packages) }}
     steps:
       - *checkout
+      - *app-token
       - *nix-setup
 
       # Ship the package as a portable, self-contained nix-store closure export
@@ -226,29 +241,29 @@ jobs:
       # upload it per system.
       - name: Build ${{ matrix.name }} SBOM
         if: matrix.security.sbom
-        run: nix build ".#packages.${{ matrix.system }}.${{ matrix.name }}.security.sbom" --out-link result-sbom
+        run: nix build ".#packages.${{ matrix.system }}.${{ matrix.name }}.supply-chain.sbom.cdx" --out-link result-sbom
       - if: matrix.security.sbom
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
           name: ${{ matrix.name }}-sbom-${{ matrix.system }}
-          path: result-sbom/
+          path: result-sbom
 
       - name: Build ${{ matrix.name }} provenance
         if: matrix.security.provenance
-        run: nix build ".#packages.${{ matrix.system }}.${{ matrix.name }}.security.provenance" --out-link result-prov
+        run: nix build ".#packages.${{ matrix.system }}.${{ matrix.name }}.supply-chain.provenance" --out-link result-prov
       - if: matrix.security.provenance
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
           name: ${{ matrix.name }}-provenance-${{ matrix.system }}
-          path: result-prov/provenance.json
+          path: result-prov
 
       # Scan every platform's SBOM; the SARIF category is system-qualified so
       # the matrix uploads don't clobber each other in code scanning. The scan
-      # runs as the package's own `security.sarif` app so every SBOM path is
-      # resolved inside Nix; YAML never reconstructs a store-known filename.
+      # runs as the package's own `supply-chain.scan` app so every SBOM path
+      # is resolved inside Nix; YAML never reconstructs a store-known filename.
       - name: Vulnerability scan ${{ matrix.name }} (SARIF)
         if: matrix.security.sbom
-        run: nix run ".#packages.${{ matrix.system }}.${{ matrix.name }}.security.sarif" > grype.sarif
+        run: nix run ".#packages.${{ matrix.system }}.${{ matrix.name }}.supply-chain.scan" -- grype.sarif
       - if: matrix.security.sbom
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
@@ -261,40 +276,16 @@ jobs:
           category: grype-${{ matrix.name }}-${{ matrix.system }}
 
       # Submit the merged cargo plus Nix-closure dependency graph from the
-      # canonical Linux package. Same-repository PRs target their immutable head
-      # commit so organization policy evaluates the PR; fork PRs stay read-only.
-      # syft leaves job/ref/sha empty, so attach complete run and PR context.
+      # canonical Linux package. The fabric submit app reads GITHUB_SHA/REF, so
+      # same-repository PRs override them to their immutable head commit and
+      # organization policy evaluates the PR; fork PRs stay read-only.
       - name: Submit ${{ matrix.name }} dependency snapshot
         if: matrix.security.sbom && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && matrix.system == 'x86_64-linux' && matrix.name == 'gha-nix-cache'
         env:
-          SNAPSHOT_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
-          SNAPSHOT_REF: ${{ github.event_name == 'pull_request' && format('refs/heads/{0}', github.event.pull_request.head.ref) || github.ref }}
-          SNAPSHOT_PR_NUMBER: ${{ github.event.pull_request.number }}
-          SNAPSHOT_PR_HEAD: ${{ github.event.pull_request.head.label }}
-          SNAPSHOT_JOB_URL: ${{ format('{0}/{1}/actions/runs/{2}', github.server_url, github.repository, github.run_id) }}
+          GITHUB_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+          GITHUB_REF: ${{ github.event_name == 'pull_request' && format('refs/heads/{0}', github.event.pull_request.head.ref) || github.ref }}
         run: |
-          syft convert result-sbom/sbom.cdx.json -o github-json=snapshot.json
-          jq \
-            --arg sha "$SNAPSHOT_SHA" \
-            --arg ref "$SNAPSHOT_REF" \
-            --arg id "$GITHUB_RUN_ID:$GITHUB_RUN_ATTEMPT:$GITHUB_JOB:${{ matrix.name }}:${{ matrix.system }}" \
-            --arg correlator "$GITHUB_JOB-${{ matrix.name }}-${{ matrix.system }}" \
-            --arg job_url "$SNAPSHOT_JOB_URL" \
-            --arg event_name "$GITHUB_EVENT_NAME" \
-            --arg pull_request "$SNAPSHOT_PR_NUMBER" \
-            --arg pull_request_head "$SNAPSHOT_PR_HEAD" \
-            '
-              .sha = $sha
-              | .ref = $ref
-              | .job.id = $id
-              | .job.correlator = $correlator
-              | .job.html_url = $job_url
-              | .metadata.event_name = $event_name
-              | if $pull_request == "" then . else .metadata.pull_request = $pull_request end
-              | if $pull_request_head == "" then . else .metadata.pull_request_head = $pull_request_head end
-            ' \
-            snapshot.json > submission.json
-          gh api --method POST "repos/$GITHUB_REPOSITORY/dependency-graph/snapshots" --input submission.json
+          nix run ".#packages.${{ matrix.system }}.${{ matrix.name }}.supply-chain.reports.github.submit"
 
       # The canonical package is PGO-optimized; this attestation covers the
       # shipped (PGO) binaries directly.
@@ -316,6 +307,7 @@ jobs:
       actions: write # passive-cache REST deletion
     steps:
       - *checkout
+      - *app-token
       - *nix-setup
       # Actionlint already runs inside the pre-commit derivation; do not repeat it
       # after paying for this runner solely to exercise the cache endpoint.
@@ -392,6 +384,7 @@ jobs:
             platform: darwin/arm64
     steps:
       - *checkout
+      - *app-token
       - *nix-setup
       # publish-oci prints the pushed manifest digest as its only stdout
       # line, so the command substitution below is the entire interface
@@ -444,6 +437,7 @@ jobs:
       actions: write # passive-cache REST deletion
     steps:
       - *checkout
+      - *app-token
       - *nix-setup
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
         with:
@@ -470,8 +464,10 @@ jobs:
               --arg run "$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
               '
                 length > 0 and all(.[];
+                  # resolvedDependencies is unordered: any entry may carry the
+                  # Git source, so search rather than index.
                   (.verificationResult.statement.predicate.buildDefinition
-                    .resolvedDependencies[0].digest.gitCommit == $sha)
+                    .resolvedDependencies | any(.[]; .digest.gitCommit? == $sha))
                   and (.verificationResult.statement.predicate.runDetails
                     .metadata.invocationId | contains($run))
                 )
@@ -515,8 +511,20 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
+      # The published artifact makes a fallback flake build unlikely, but a
+      # robust clean-room probe still authenticates the private authority.
+      - id: verify-fabric-packages
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        with:
+          client-id: ${{ vars.FABRIC_PACKAGES_APP_ID }}
+          private-key: ${{ secrets.FABRIC_PACKAGES_PRIVATE_KEY }}
+          owner: oslaboratory
+          repositories: pkgs
+          permission-contents: read
       - uses: ./
         with:
+          extra-conf: |
+            access-tokens = github.com=${{ steps.verify-fabric-packages.outputs.token }}
           cachix-name: ${{ secrets.CACHIX_AUTH_TOKEN != '' && 'osventuresllc' || '' }}
           cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
           # GitHub-hosted images may retain the previous action generation's
@@ -538,6 +546,7 @@ jobs:
       actions: write # passive-cache REST deletion
     steps:
       - *checkout
+      - *app-token
       - *nix-setup
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
         with:

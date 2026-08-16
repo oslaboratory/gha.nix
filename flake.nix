@@ -13,15 +13,12 @@
       inputs.nixpkgs.follows = "nixpkgs";
     };
 
-    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    # Fabric Packages replaces nixpkgs in place: ordinary nixpkgs usage keeps
+    # working while every package carries the supply-chain decision surface.
+    nixpkgs.url = "github:oslaboratory/pkgs";
 
     rust-overlay = {
       url = "github:oxalica/rust-overlay";
-      inputs.nixpkgs.follows = "nixpkgs";
-    };
-
-    sbomnix = {
-      url = "github:tiiuae/sbomnix";
       inputs.nixpkgs.follows = "nixpkgs";
     };
 
