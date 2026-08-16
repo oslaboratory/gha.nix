@@ -452,6 +452,12 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          # gh's OCI client resolves the subject through docker credentials;
+          # write the same auth the publish apps hold.
+          mkdir -p "$HOME/.docker"
+          printf '{"auths":{"ghcr.io":{"auth":"%s"}}}' \
+            "$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 | tr -d '\n')" \
+            >"$HOME/.docker/config.json"
           for system in x86_64-linux aarch64-linux aarch64-darwin; do
             digest=$(cat "manifest-digests/$system.digest")
             gh attestation verify \
