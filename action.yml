@@ -153,7 +153,7 @@ runs:
       env:
         FLAKE: ${{ inputs.flake }}
       run: node "$GITHUB_ACTION_PATH/actions/nix-setup/import.mjs"
-    - uses: cachix/cachix-action@18cf96c7c98e048e10a83abd92116114cd8504be
+    - uses: cachix/cachix-action@5f2d7c5294214f71b873db4b969586b980625e71
       if: ${{ inputs.cachix-name != '' }}
       with:
         name: ${{ inputs.cachix-name }}
@@ -170,7 +170,7 @@ runs:
     # (runner >= 2.336.0). The pinned revision probes <daemon-path>/bin for the
     # closure's single program, so binary renames need no pin bump; bump only
     # when the trampoline's own ABI changes.
-    - uses: oslaboratory/gha.nix/actions/cache-daemon@9987d66c6b9acbc28b1e173a63f9445131f964a4
+    - uses: oslaboratory/gha.nix/actions/cache-daemon@aa6aa1838e391b183deed316810bd6754cc0355e
       env:
         GITHUB_TOKEN: ${{ github.token }}
         GITHUB_REPOSITORY: ${{ github.repository }}
