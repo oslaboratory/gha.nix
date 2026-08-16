@@ -33,8 +33,12 @@ inputs:
     description: Comma-separated additional Cachix caches to use as substituters.
   cachix-skip-push:
     description: Set to true to disable pushing build results to Cachix.
+    # cachix-action v17 validates boolean inputs strictly, so the forwarded
+    # value must always be a YAML boolean, never an empty string.
+    default: "false"
   cachix-skip-adding-substituter:
     description: Set to true to avoid adding the named Cachix cache as a substituter.
+    default: "false"
   cachix-bin:
     description: Custom path to the Cachix binary.
   cachix-install-command:
