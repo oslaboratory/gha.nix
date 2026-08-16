@@ -54,8 +54,7 @@ jobs:
           # commit's immutable artifact after publication completes.
           image: ghcr.io/oslaboratory/gha.nix/cache:latest
           flake: .#gha-nix-cache
-          # The promoted class-aware daemon keeps passive backlog/failures
-          # nonfatal while durable work remains strict. The scheduled
+          # The class-aware daemon keeps cache outcomes nonfatal; the scheduled
           # retention workflow owns passive entry eviction.
           passive-cleanup: "false"
           # The organization cache is private; fork and Dependabot PRs have no secret.
@@ -196,6 +195,7 @@ jobs:
       contents: write # dependency-graph snapshot submission
       id-token: write # OIDC for signed attestations
       attestations: write # actions/attest-build-provenance
+      artifact-metadata: write # attest storage records for the attested subjects
       security-events: write # code-scanning SARIF upload
       actions: write # passive-cache REST deletion; codeql reads workflow-run metadata
       packages: read # nix-setup pulls the cache artifact from ghcr.io
@@ -321,9 +321,8 @@ jobs:
       # after paying for this runner solely to exercise the cache endpoint.
       # This lane proves the native GitHub-hosted cache transport, not upload
       # capacity. GitHub's shared cache service may rate-limit a cold passive
-      # backlog; passive failures are nonfatal in the class-aware daemon, and
-      # strict=false also prevents transient durable quota pressure from making
-      # this observational probe flaky.
+      # backlog; cache outcomes are nonfatal in the class-aware daemon, so
+      # transient quota pressure cannot make this observational probe flaky.
       - name: Probe cache daemon
         run: gha-nix-cache status
 
@@ -369,6 +368,7 @@ jobs:
       packages: write # ghcr.io push
       id-token: write # OIDC for the signed provenance attestation
       attestations: write # actions/attest-build-provenance
+      artifact-metadata: write # attest storage records for the pushed manifests
       actions: write # passive-cache REST deletion
     strategy:
       fail-fast: false
@@ -440,6 +440,7 @@ jobs:
       packages: write # ghcr.io index push
       id-token: write # OIDC for the signed provenance attestation
       attestations: write # actions/attest-build-provenance
+      artifact-metadata: write # attest storage records for the pushed index
       actions: write # passive-cache REST deletion
     steps:
       - *checkout
@@ -449,6 +450,37 @@ jobs:
           pattern: oci-manifest-*
           path: manifest-digests
           merge-multiple: true
+      # Trust gate before fan-in: every per-platform manifest must carry a
+      # provenance attestation from this repository, this exact commit, and
+      # this exact workflow run. A stale or foreign digest smuggled through
+      # the artifact channel fails here instead of shipping inside the index.
+      - name: Verify per-platform manifest provenance
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          for system in x86_64-linux aarch64-linux aarch64-darwin; do
+            digest=$(cat "manifest-digests/$system.digest")
+            gh attestation verify \
+              "oci://ghcr.io/oslaboratory/gha.nix/cache@$digest" \
+              --repo "$GITHUB_REPOSITORY" \
+              --predicate-type https://slsa.dev/provenance/v1 \
+              --format json >"attestation-$system.json"
+            jq -e \
+              --arg sha "$GITHUB_SHA" \
+              --arg run "$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+              '
+                length > 0 and all(.[];
+                  (.verificationResult.statement.predicate.buildDefinition
+                    .resolvedDependencies[0].digest.gitCommit == $sha)
+                  and (.verificationResult.statement.predicate.runDetails
+                    .metadata.invocationId | contains($run))
+                )
+              ' "attestation-$system.json" >/dev/null || {
+              echo "::error::$system manifest $digest is not attested to commit $GITHUB_SHA and run $GITHUB_RUN_ID"
+              exit 1
+            }
+            echo "verified $system manifest $digest against commit $GITHUB_SHA run $GITHUB_RUN_ID"
+          done
       - name: Create multi-arch index
         id: index
         env:

@@ -57,8 +57,6 @@ inputs:
   # documents them and owns their defaults: an omitted input forwards as
   # empty, which the daemon treats as absent and replaces with its own
   # default (see the comment in actions/cache-daemon/action.yml).
-  strict:
-    description: Forwarded to cache-daemon.
   sign-key:
     description: Forwarded to cache-daemon.
   state-file:
@@ -180,7 +178,6 @@ runs:
         GITHUB_REPOSITORY: ${{ github.repository }}
       with:
         daemon-path: ${{ steps.import.outputs.daemon-path }}
-        strict: ${{ inputs.strict }}
         sign-key: ${{ inputs.sign-key }}
         state-file: ${{ inputs.state-file }}
         passive-retention-days: ${{ github.event_name == 'pull_request' && (github.event.pull_request.head.repo.fork || github.actor == 'dependabot[bot]') && '0' || inputs.passive-retention-days }}
