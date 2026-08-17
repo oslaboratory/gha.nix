@@ -481,7 +481,10 @@ jobs:
               --arg sha "$GITHUB_SHA" \
               --arg run "$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
               '
-                length > 0 and all(.[];
+                # Content-identical manifests accumulate historical
+                # attestations. Require one attestation from this exact
+                # commit and run; older valid attestations may coexist.
+                any(.[];
                   # resolvedDependencies is unordered: any entry may carry the
                   # Git source, so search rather than index.
                   (.verificationResult.statement.predicate.buildDefinition
