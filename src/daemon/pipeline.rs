@@ -1,5 +1,5 @@
-//! Upload pipeline: queue -> dedup -> upstream cutoff -> `nix path-info`
-//! -> NAR encode + zstd + verify -> packed upload.
+//! Upload pipeline: queue -> dedup -> `nix path-info` -> NAR encode + zstd
+//! -> verify -> packed upload.
 //!
 //! Per-path failures are counted and traced, never fatal to the daemon;
 //! digest mismatches refuse the upload outright.
@@ -198,46 +198,15 @@ async fn handle_path_batch(
     sem: Arc<Semaphore>,
     paths: Vec<(StorePath, std::time::Instant, CacheClass)>,
 ) {
-    // The cutoff applies to EVERY class: the server answers 404 for any
-    // narinfo the upstream has (see `server`), so an upstream path uploaded
-    // passively could never be served and would only spend the repo's cache
-    // budget on the nixpkgs closure. Probes run concurrently, bounded by the
-    // 32-path batch, so a drain-time passive delta cannot serialize hundreds
-    // of upstream round-trips.
-    let mut probes = tokio::task::JoinSet::new();
-    for (index, (path, _, _)) in paths.iter().enumerate() {
-        let daemon = Arc::clone(&daemon);
-        let hash = path.hash_part().to_owned();
-        probes.spawn(async move { (index, daemon.upstream.has(&hash).await) });
-    }
-    let mut upstream_has = vec![false; paths.len()];
-    while let Some(result) = probes.join_next().await {
-        // A panicked probe counts as absent: uploading a path the upstream
-        // may have is wasteful but correct (same policy as `UpstreamCutoff`).
-        if let Ok((index, present)) = result {
-            upstream_has[index] = present;
-        }
-    }
-    let mut remaining = Vec::with_capacity(paths.len());
-    for (index, (path, enqueued_at, class)) in paths.into_iter().enumerate() {
-        if upstream_has[index] {
-            tracing::debug!(
-                path = path.as_str(),
-                ?class,
-                "upstream already has it; skipping upload"
-            );
-            daemon.counters.settle(class, Outcome::AlreadyPresent);
-        } else {
-            remaining.push((path, enqueued_at, class));
-        }
-    }
-    if remaining.is_empty() {
-        return;
-    }
-    let batch: Vec<&StorePath> = remaining.iter().map(|(path, _, _)| path).collect();
+    // Deliberately do not cut off paths also available from cache.nixos.org:
+    // the repository cache is a locality layer, and duplicating immutable
+    // upstream paths makes subsequent jobs faster and less dependent on a
+    // distant/global service. Backend idempotency still maps duplicates in
+    // this repository to `AlreadyPresent` without re-storing bytes.
+    let batch: Vec<&StorePath> = paths.iter().map(|(path, _, _)| path).collect();
     let info = query_path_info_resilient(&batch).await;
     drop(batch);
-    for (path, enqueued_at, class) in remaining {
+    for (path, enqueued_at, class) in paths {
         if let Some(pi) = info.get(path.as_str()) {
             let Ok(permit) = Arc::clone(&sem).acquire_owned().await else {
                 tracing::error!("upload semaphore closed; stopping path batch");
