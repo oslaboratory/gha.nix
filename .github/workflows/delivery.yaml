@@ -400,12 +400,20 @@ jobs:
             ghcr.io/oslaboratory/gha.nix/cache "${{ matrix.system }}" "${{ matrix.platform }}")
           echo "digest=$digest" >>"$GITHUB_OUTPUT"
           printf '%s\n' "$digest" >"${{ matrix.system }}.digest"
+          # Persist the exact subject bytes before the staging manifest can be
+          # garbage-collected; publish-index verifies their digest and signed
+          # provenance offline rather than trusting registry retention.
+          regctl manifest get \
+            "ghcr.io/oslaboratory/gha.nix/cache@$digest" --format raw-body \
+            >"${{ matrix.system }}.manifest.json"
       # Matrix job outputs collide nondeterministically at fan-in. Persist each
-      # platform digest as a uniquely named one-line artifact instead.
+      # platform digest and exact manifest bytes as a uniquely named artifact.
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
           name: oci-manifest-${{ matrix.system }}
-          path: ${{ matrix.system }}.digest
+          path: |
+            ${{ matrix.system }}.digest
+            ${{ matrix.system }}.manifest.json
           retention-days: 1
       # Attest the *platform manifest* digest so a consumer can
       # `gh attestation verify oci://ghcr.io/oslaboratory/gha.nix/cache@<digest>
@@ -452,17 +460,21 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          # gh's OCI client resolves the subject through docker credentials;
-          # write the same auth the publish apps hold.
-          mkdir -p "$HOME/.docker"
-          printf '{"auths":{"ghcr.io":{"auth":"%s"}}}' \
-            "$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 | tr -d '\n')" \
-            >"$HOME/.docker/config.json"
           for system in x86_64-linux aarch64-linux aarch64-darwin; do
             digest=$(cat "manifest-digests/$system.digest")
-            gh attestation verify \
-              "oci://ghcr.io/oslaboratory/gha.nix/cache@$digest" \
+            manifest="manifest-digests/$system.manifest.json"
+            actual="sha256:$(sha256sum "$manifest" | cut -d' ' -f1)"
+            test "$actual" = "$digest" || {
+              echo "::error::$system manifest bytes hash to $actual, expected $digest"
+              exit 1
+            }
+            gh api \
+              "repos/$GITHUB_REPOSITORY/attestations/$digest" \
+              --jq '.attestations[].bundle' \
+              | jq -c . >"bundle-$system.jsonl"
+            gh attestation verify "$manifest" \
               --repo "$GITHUB_REPOSITORY" \
+              --bundle "bundle-$system.jsonl" \
               --predicate-type https://slsa.dev/provenance/v1 \
               --format json >"attestation-$system.json"
             jq -e \
