@@ -752,23 +752,45 @@ async fn nix_copy_put_flow_recompresses_and_uploads() {
     let _ = std::fs::remove_dir_all(&tempdir);
 }
 
-/// Paths the upstream cache already serves are never uploaded under any
-/// class: the enqueue settles as already-present before `nix path-info` or
-/// NAR encoding runs, so the mock cache service sees no traffic at all.
+/// Paths the upstream cache already serves are still uploaded locally: this
+/// repository cache is a locality layer, and a cold daemon must prefer its
+/// local copy over redirecting the request to the upstream substituter.
 #[tokio::test(flavor = "multi_thread")]
-async fn upstream_paths_are_never_uploaded() {
+async fn upstream_paths_are_uploaded_and_served_locally() {
     let mock = start_mock().await;
     let upstream = start_200_upstream().await;
     let tempdir =
-        std::env::temp_dir().join(format!("gha-nix-cache-e2e-cutoff-{}", std::process::id()));
+        std::env::temp_dir().join(format!("gha-nix-cache-e2e-locality-{}", std::process::id()));
     std::fs::create_dir_all(&tempdir).unwrap();
+
+    let Some(nix) = std::env::var_os("PATH")
+        .into_iter()
+        .flat_map(|paths| std::env::split_paths(&paths).collect::<Vec<_>>())
+        .map(|path| path.join("nix"))
+        .find(|path| path.is_file())
+        .and_then(|path| path.canonicalize().ok())
+    else {
+        eprintln!("skipping upstream locality test: nix is not on PATH");
+        return;
+    };
+    let Some(store_component) = nix
+        .components()
+        .map(std::path::Component::as_os_str)
+        .find(|component| component.as_encoded_bytes().len() > 33)
+        .and_then(|component| component.to_str())
+        .filter(|component| component.as_bytes().get(32) == Some(&b'-'))
+    else {
+        eprintln!("skipping upstream locality test: nix is not in /nix/store");
+        return;
+    };
+    let store_path = format!("/nix/store/{store_component}");
+    StorePath::parse(&store_path).unwrap();
 
     let warm = start_daemon(&mock, upstream, &tempdir).await;
     let http = reqwest::Client::new();
     let base = format!("http://{}", warm.addr);
-
     let enqueue_body = serde_json::json!({
-        "out_paths": ["/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-upstream-pkg"],
+        "out_paths": [store_path],
         "drv_path": "",
     })
     .to_string();
@@ -781,35 +803,19 @@ async fn upstream_paths_are_never_uploaded() {
         .unwrap();
     assert_eq!(accepted.status().as_u16(), 202);
 
-    let report_text = http
-        .post(format!("{base}/api/drain"))
-        .bearer_auth(&warm.daemon.token)
-        .body(r#"{"deadline_secs": 60}"#)
+    let report = drain_report(&http, &base, &warm.daemon.token).await;
+    assert_eq!(report["uploaded"].as_u64(), Some(1), "report: {report}");
+    assert_eq!(report["failed"].as_u64(), Some(0), "report: {report}");
+    assert_eq!(report["pending"].as_u64(), Some(0), "report: {report}");
+
+    let hash = store_component.split_once('-').unwrap().0;
+    let cold = start_daemon(&mock, upstream, &tempdir).await;
+    let served = http
+        .get(format!("http://{}/{hash}.narinfo", cold.addr))
         .send()
         .await
-        .unwrap()
-        .text()
-        .await
         .unwrap();
-    let report: serde_json::Value = serde_json::from_str(&report_text).unwrap();
-    assert_eq!(report["uploaded"].as_u64().unwrap(), 0, "report: {report}");
-    assert_eq!(
-        report["already_present"].as_u64().unwrap(),
-        1,
-        "report: {report}"
-    );
-    assert_eq!(report["failed"].as_u64().unwrap(), 0, "report: {report}");
-    assert_eq!(report["pending"].as_u64().unwrap(), 0, "report: {report}");
-    assert_eq!(
-        report["passive"]["failed"].as_u64(),
-        Some(0),
-        "report: {report}"
-    );
-    assert_eq!(
-        report["passive"]["pending"].as_u64(),
-        Some(0),
-        "report: {report}"
-    );
+    assert_eq!(served.status().as_u16(), 200);
 
     let _ = std::fs::remove_dir_all(&tempdir);
 }

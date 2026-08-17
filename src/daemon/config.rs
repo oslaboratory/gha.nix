@@ -25,9 +25,8 @@ pub struct DaemonConfig {
     /// Spool directory for in-flight NAR blobs; `None` resolves to
     /// `$RUNNER_TEMP/gha-nix-cache-spool`, else the OS temp dir.
     pub spool_dir: Option<PathBuf>,
-    /// Upstream binary cache consulted for the cutoff check: paths already
-    /// present upstream are served as 404 so `nix copy` never ingests the
-    /// nixpkgs closure.
+    /// Upstream binary cache consulted only after a local miss, so Nix can
+    /// proceed to that substituter without an unnecessary backend lookup.
     pub upstream: String,
     /// zstd compression level for NAR payloads.
     pub zstd_level: i32,

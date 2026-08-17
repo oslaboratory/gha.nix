@@ -205,37 +205,38 @@ async fn get_narinfo(
     {
         return (not_found(), NarinfoOutcome::Miss);
     }
-    if daemon.upstream.has(hash).await {
-        // Present upstream: report a miss to Nix so `nix copy` never ingests
-        // the nixpkgs closure through this cache; telemetry distinguishes it.
-        tracing::debug!(%hash, "narinfo served as 404: upstream already has it");
-        return (not_found(), NarinfoOutcome::Upstream);
-    }
+    // Prefer this repository's locality copy even when cache.nixos.org also
+    // has the path. Only redirect misses to the upstream cache.
     match daemon.lookup_found(hash).await {
-        Ok(Some(entry)) => (
-            text_response(StatusCode::OK, entry.header.narinfo.to_string(), head),
-            NarinfoOutcome::Hit,
-        ),
-        Ok(None) => {
-            daemon
-                .negative
-                .write()
-                .await
-                .insert(hash.to_owned(), Instant::now());
-            (not_found(), NarinfoOutcome::Miss)
+        Ok(Some(entry)) => {
+            return (
+                text_response(StatusCode::OK, entry.header.narinfo.to_string(), head),
+                NarinfoOutcome::Hit,
+            );
         }
+        Ok(None) => {}
         Err(e) => {
             tracing::warn!(%hash, error = %e, "backend lookup failed");
-            (
+            return (
                 text_response(
                     StatusCode::BAD_GATEWAY,
                     format!("backend lookup failed: {e}\n"),
                     head,
                 ),
                 NarinfoOutcome::Error,
-            )
+            );
         }
     }
+    if daemon.upstream.has(hash).await {
+        tracing::debug!(%hash, "local miss served as 404: upstream has the path");
+        return (not_found(), NarinfoOutcome::Upstream);
+    }
+    daemon
+        .negative
+        .write()
+        .await
+        .insert(hash.to_owned(), Instant::now());
+    (not_found(), NarinfoOutcome::Miss)
 }
 
 async fn get_nar(daemon: &crate::daemon::Daemon, name: &str, head: bool) -> Response<ResponseBody> {

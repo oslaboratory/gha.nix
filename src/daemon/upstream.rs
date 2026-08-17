@@ -1,11 +1,10 @@
-//! Upstream binary-cache cutoff.
+//! Upstream binary-cache redirect for local misses.
 //!
-//! Paths already present in the upstream cache (default
-//! `https://cache.nixos.org`) are answered with 404 by this daemon and
-//! skipped by the upload pipeline, so `nix copy` and the JIT sources never
-//! ingest the nixpkgs closure into the per-repo 10 GB budget
-//! ( "miss-redirect-to-upstream ... required";
-//! ).
+//! The repository cache is a locality layer: it may store and serve immutable
+//! paths that also exist in the default upstream (`https://cache.nixos.org`).
+//! Only a local miss probes the upstream, returning 404 so Nix proceeds to that
+//! substituter rather than redundantly materializing an upstream path through a
+//! read miss.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -22,7 +21,7 @@ enum Slot {
     AbsentUntil(Instant),
 }
 
-/// Cached `HEAD {upstream}/{hash}.narinfo` prober.
+/// Cached `HEAD {upstream}/{hash}.narinfo` prober for local misses.
 #[derive(Debug)]
 pub struct UpstreamCutoff {
     base: String,
@@ -52,10 +51,9 @@ impl UpstreamCutoff {
 
     /// Whether the upstream cache has `{hash}.narinfo`.
     ///
-    /// Probe errors are treated as "absent" (serving/uploading a path the
-    /// upstream may have is wasteful but correct; refusing to serve one it
-    /// lacks would break builds) and cached for the negative TTL so a dead
-    /// upstream never turns into a per-request stall.
+    /// Probe errors are treated as "absent" (a local miss then remains a normal
+    /// miss) and cached for the negative TTL so a dead upstream never turns into
+    /// a per-request stall.
     pub async fn has(&self, hash: &str) -> bool {
         if let Some(slot) = self.cache.read().await.get(hash) {
             match slot {
@@ -78,7 +76,7 @@ impl UpstreamCutoff {
             Slot::AbsentUntil(Instant::now() + NEGATIVE_TTL)
         };
         self.cache.write().await.insert(hash.to_owned(), slot);
-        tracing::debug!(%hash, present, "upstream cutoff probe");
+        tracing::debug!(%hash, present, "upstream redirect probe for local miss");
         present
     }
 }
