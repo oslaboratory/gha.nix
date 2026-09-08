@@ -10,10 +10,10 @@
       # `overlays.default` reproduces the authority's `legacyPackages`
       # exactly, and composing it here lets the local rust toolchain overlay
       # apply on top.
-      pkgs = import inputs.nixpkgs.inputs.nixpkgs {
+      pkgs = import inputs.pkgs.inputs.nixpkgs {
         inherit system;
         overlays = [
-          inputs.nixpkgs.overlays.default
+          inputs.pkgs.overlays.default
         ]
         ++ builtins.attrValues config.flake.overlays;
       };
