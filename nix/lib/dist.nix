@@ -11,12 +11,10 @@
       inherit (pkgs) lib;
       inherit (pkgs.stdenv.hostPlatform) isLinux system;
 
-      # What actually ships per platform. Linux gets the static (musl) build:
-      # measured 1 store path / 2.98 MB xz / ~0.1 s import against 7 paths /
-      # 12.9 MB / ~0.44 s for the dynamic closure, and runner bring-up is
-      # budgeted in seconds. Darwin has no static build and keeps the
-      # canonical dynamic closure.
-      shipped = if isLinux then config.dist.static else config.packages.gha-nix-cache;
+      # The Fabric package is the exact platform artifact that ships: static
+      # musl on Linux and dynamic on Darwin. Its attached evidence therefore
+      # describes the same closure exported into the OCI manifest.
+      shipped = config.packages.gha-nix-cache;
 
       # The OCI platform string this system's manifest is published under.
       # publish-oci takes the platform as an argument (fixed CLI contract) but
