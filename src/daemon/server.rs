@@ -357,9 +357,8 @@ async fn put_narinfo(
     };
 
     let normalized_nar_hash = match verify_spooled_digests(hash, &narinfo, &spooled).await {
-        Ok(Some(h)) => h,
-        Ok(None) => return bad_request("NAR digest verification failed"),
-        Err(()) => unreachable!("verify_spooled_digests never fails"),
+        Ok(h) => h,
+        Err(reason) => return bad_request(&reason),
     };
 
     let mut adjusted = NarInfo {
@@ -391,23 +390,22 @@ async fn put_narinfo(
         .await;
     empty_response(StatusCode::CREATED)
 }
-
 /// Verify the client's declared NAR digest against what actually arrived.
-/// Returns `Ok(Some(normalized NarHash))` on success and `Ok(None)` after the
-/// spool file has been removed for a rejection; the caller converts that into
-/// a `bad_request` response. Keeping `hyper::Response` out of the `Err`
-/// variant satisfies the `clippy::result_large_err` lint.
+/// Returns the normalized `NarHash` on success; on any mismatch the spool file
+/// is removed and the rejection reason is returned for the caller to render as
+/// a `bad_request` response. Keeping `hyper::Response` out of the `Err` variant
+/// satisfies the `clippy::result_large_err` lint.
 async fn verify_spooled_digests(
     hash: &str,
     narinfo: &NarInfo,
     spooled: &SpooledNar,
-) -> Result<Option<String>, ()> {
+) -> Result<String, String> {
     let normalized_nar_hash = match pipeline::normalize_nar_hash(&narinfo.nar_hash) {
         Ok(h) => h,
         Err(e) => {
             let _ = tokio::fs::remove_file(&spooled.file).await;
             tracing::warn!(%hash, error = %e, "rejecting narinfo: invalid NarHash");
-            return Ok(None);
+            return Err(format!("narinfo NarHash: {e}"));
         }
     };
     let received_hash = format!("sha256:{}", spooled.raw_sha256_b32);
@@ -421,7 +419,7 @@ async fn verify_spooled_digests(
             "rejecting narinfo: NAR digest mismatch"
         );
         let _ = tokio::fs::remove_file(&spooled.file).await;
-        return Ok(None);
+        return Err("NAR digest mismatch between narinfo and uploaded NAR".to_owned());
     }
     if narinfo.compression == "zstd"
         && let Some(declared_file_hash) = &narinfo.file_hash
@@ -430,9 +428,9 @@ async fn verify_spooled_digests(
     {
         tracing::warn!(%hash, "rejecting narinfo: FileHash mismatch on zstd body");
         let _ = tokio::fs::remove_file(&spooled.file).await;
-        return Ok(None);
+        return Err("FileHash mismatch between narinfo and uploaded NAR".to_owned());
     }
-    Ok(Some(normalized_nar_hash))
+    Ok(normalized_nar_hash)
 }
 
 async fn put_nar(
