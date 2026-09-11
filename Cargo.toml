@@ -49,7 +49,7 @@ zstd = "0.14.0"
 # Raw io_uring bindings for the optional Linux file-read fast path. Runtime
 # probing selects a blocking pread fallback when unavailable.
 [target.'cfg(target_os = "linux")'.dependencies]
-io-uring = { version = "0.7.14", optional = true }
+io-uring = { version = "0.7.15", optional = true }
 
 [dev-dependencies]
 # Test-only: poison-free locks for the in-process mock cache service.
