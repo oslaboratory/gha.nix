@@ -24,7 +24,7 @@ anyhow = "1.0.104"
 # Named so block ids and chunk buffers can use the exact types already in the
 # dependency graph (reqwest/hyper pull both in); zero new compile units.
 bytes = "1.12.1"
-clap = { version = "4.6.6", features = ["derive", "env"] }
+clap = { version = "4.6.7", features = ["derive", "env"] }
 data-encoding = "2.11.1"
 ed25519-dalek = "3.0.0"
 http-body-util = "0.1.5"
