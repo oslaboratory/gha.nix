@@ -28,7 +28,7 @@ clap = { version = "4.6.7", features = ["derive", "env"] }
 data-encoding = "2.11.1"
 ed25519-dalek = "3.0.0"
 http-body-util = "0.1.5"
-hyper = { version = "1.11.1", features = ["http1", "server", "client"] }
+hyper = { version = "1.12.0", features = ["http1", "server", "client"] }
 hyper-util = { version = "0.1.21", features = ["tokio"] }
 rand = "0.10.3"
 # rustls-only TLS; the default-features cut drops native-tls and HTTP/2,
