@@ -176,7 +176,7 @@ jobs:
         run: nix build ".#${{ matrix.attr }}" --out-link result-check --print-build-logs
       # Coverage and docs are the only checks whose outputs are worth publishing.
       # Add future report-producing checks to this explicit allowlist.
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: matrix.attr == 'checks.aarch64-linux.coverage' || matrix.attr == 'checks.aarch64-linux.docs'
         with:
           name: ${{ matrix.attr }}
@@ -231,7 +231,7 @@ jobs:
         run: |
           nix build ".#packages.${{ matrix.system }}.${{ matrix.name }}" --out-link result-pkg
           nix-store --export $(nix-store -qR result-pkg) | xz -T0 >"${{ matrix.name }}-${{ matrix.system }}.closure.xz"
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ${{ matrix.name }}-${{ matrix.system }}
           path: ${{ matrix.name }}-${{ matrix.system }}.closure.xz
@@ -242,7 +242,7 @@ jobs:
         if: matrix.security.sbom
         run: nix build ".#packages.${{ matrix.system }}.${{ matrix.name }}.supply-chain.sbom.cdx" --out-link result-sbom
       - if: matrix.security.sbom
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ${{ matrix.name }}-sbom-${{ matrix.system }}
           path: result-sbom
@@ -251,7 +251,7 @@ jobs:
         if: matrix.security.sbom
         run: nix build ".#packages.${{ matrix.system }}.${{ matrix.name }}.supply-chain.sbom.spdx" --out-link result-sbom-spdx
       - if: matrix.security.sbom
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ${{ matrix.name }}-sbom-spdx-${{ matrix.system }}
           path: result-sbom-spdx
@@ -260,7 +260,7 @@ jobs:
         if: matrix.security.provenance
         run: nix build ".#packages.${{ matrix.system }}.${{ matrix.name }}.supply-chain.provenance" --out-link result-prov
       - if: matrix.security.provenance
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ${{ matrix.name }}-provenance-${{ matrix.system }}
           path: result-prov
@@ -269,7 +269,7 @@ jobs:
         if: matrix.security.provenance
         run: nix run ".#packages.${{ matrix.system }}.${{ matrix.name }}.supply-chain.verify" -- --fail-on-differed verify.json
       - if: matrix.security.provenance
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ${{ matrix.name }}-verify-${{ matrix.system }}
           path: verify.json
@@ -282,7 +282,7 @@ jobs:
         if: matrix.security.sbom
         run: nix run ".#packages.${{ matrix.system }}.${{ matrix.name }}.supply-chain.scan" -- grype.sarif
       - if: matrix.security.sbom
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ${{ matrix.name }}-sarif-${{ matrix.system }}
           path: grype.sarif
@@ -298,7 +298,7 @@ jobs:
         if: matrix.security.sbom
         run: nix run ".#packages.${{ matrix.system }}.${{ matrix.name }}.supply-chain.gate" -- grype-gate.sarif
       - if: matrix.security.sbom
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ${{ matrix.name }}-gate-${{ matrix.system }}
           path: grype-gate.sarif
@@ -436,7 +436,7 @@ jobs:
             >"${{ matrix.system }}.manifest.json"
       # Matrix job outputs collide nondeterministically at fan-in. Persist each
       # platform digest and exact manifest bytes as a uniquely named artifact.
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: oci-manifest-${{ matrix.system }}
           path: |
@@ -475,7 +475,7 @@ jobs:
       - *checkout
       - *app-token
       - *nix-setup
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           pattern: oci-manifest-*
           path: manifest-digests
@@ -597,7 +597,7 @@ jobs:
       - *checkout
       - *app-token
       - *nix-setup
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           pattern: oci-manifest-*
           path: manifest-digests
