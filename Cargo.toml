@@ -39,12 +39,12 @@ reqwest = { version = "0.13.5", default-features = false, features = [
   "rustls",
 ] }
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.151"
+serde_json = "1.0.152"
 sha2 = "0.11.0"
 tokio = { version = "1.53.2", features = ["full"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
-zstd = "0.14.1"
+zstd = "0.14.2"
 
 # Raw io_uring bindings for the optional Linux file-read fast path. Runtime
 # probing selects a blocking pread fallback when unavailable.
