@@ -1,44 +1,12 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
-  "extends": [
-    "config:recommended",
-    ":dependencyDashboard",
-    ":semanticCommits",
-    "helpers:pinGitHubActionDigests",
-    "group:all"
-  ],
-  "timezone": "America/New_York",
-  "schedule": ["* 22-23,0-4 * * *"],
-  "updateNotScheduled": false,
-  "dependencyDashboard": true,
-  "rangeStrategy": "bump",
-  "minimumReleaseAge": "3 days",
-  "internalChecksFilter": "strict",
-  "automerge": true,
-  "automergeType": "pr",
-  "automergeStrategy": "squash",
-  "platformAutomerge": true,
-  "osvVulnerabilityAlerts": true,
-  "vulnerabilityAlerts": {
-    "description": "Security fixes join the shared dependency PR and may refresh it immediately.",
-    "groupName": "all dependencies",
-    "groupSlug": "all",
-    "automerge": true
-  },
-  "nix": {
-    "enabled": true
-  },
+  "extends": ["github>oslaboratory/renovate"],
   "packageRules": [
     {
       "description": "Keep deliberate gha.nix self-references: the smoke test tracks main; the ABI shim advances only with coordinated packaging changes.",
       "matchManagers": ["github-actions"],
       "matchPackageNames": ["oslaboratory/gha.nix"],
       "enabled": false
-    },
-    {
-      "description": "Majors soak longer before joining the nightly PR.",
-      "matchUpdateTypes": ["major"],
-      "minimumReleaseAge": "7 days"
     }
   ]
 }
