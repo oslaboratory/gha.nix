@@ -21,7 +21,6 @@ pkgs.mkShell {
     pkgs.syft # CycloneDX -> GitHub dependency snapshot conversion
     pkgs.jq # patch GitHub-required fields into the dependency snapshot
     pkgs.nix-eval-jobs # delivery `prepare`: drop cache-present checks from the matrix
-    pkgs.sbomnix # supply-chain suite from the Fabric package authority
   ];
 
   inherit (config.pre-commit) shellHook;
