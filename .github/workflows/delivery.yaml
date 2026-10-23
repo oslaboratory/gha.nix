@@ -274,10 +274,14 @@ jobs:
           name: ${{ matrix.name }}-verify-${{ matrix.system }}
           path: verify.json
 
-      # Scan every platform's SBOM; the SARIF category is system-qualified so
-      # the matrix uploads don't clobber each other in code scanning. The scan
-      # runs as the package's own `supply-chain.scan` app so every SBOM path
+      # Scan every platform's SBOM.
+      # The scan runs as the package's own `supply-chain.scan` app so every SBOM path
       # is resolved inside Nix; YAML never reconstructs a store-known filename.
+      # The app stamps `runs[0].automationDetails.id` as `<sarif.category>/<system>/`
+      # (for example `gha-nix-cache-supply-chain/x86_64-linux/`),
+      # and code scanning files the upload under that stamped id,
+      # so each matrix leg owns its own category and no leg closes another's alerts.
+      # upload-sarif keeps a stamped id over its `category` input, so the step passes none.
       - name: Vulnerability scan ${{ matrix.name }} (SARIF)
         if: matrix.security.sbom
         run: nix run ".#packages.${{ matrix.system }}.${{ matrix.name }}.supply-chain.scan" -- grype.sarif
@@ -290,7 +294,6 @@ jobs:
         uses: github/codeql-action/upload-sarif@6f2ac81f5cd81fe351a197ba0b00d91d03cd2aee # v4
         with:
           sarif_file: grype.sarif
-          category: grype-${{ matrix.name }}-${{ matrix.system }}
 
       # Preserve the scanner's original SARIF before enforcing policy, then
       # retain the gate document as separate evidence.
