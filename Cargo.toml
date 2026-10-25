@@ -53,7 +53,7 @@ io-uring = { version = "0.7.15", optional = true }
 
 [dev-dependencies]
 # Test-only: poison-free locks for the in-process mock cache service.
-parking_lot = "0.12.5"
+parking_lot = "0.13.0"
 
 [lints.clippy]
 # Broad, opinionated groups sit at the lowest priority so more specific entries
