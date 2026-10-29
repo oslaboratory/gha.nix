@@ -213,8 +213,10 @@ pub fn start(args: &ActionStartArgs) -> anyhow::Result<()> {
     let passive_cleanup = passive_cleanup(args.passive_cleanup, "INPUT_PASSIVE-CLEANUP")?;
 
     ensure_parent_dir(&state_file)?;
-    // A stale file from an earlier daemon must not satisfy the wait below.
+    // A stale file from an earlier daemon must not satisfy the wait below,
+    // and an earlier job's built paths must not join this job's Cachix push.
     let _ = std::fs::remove_file(&state_file);
+    let _ = std::fs::remove_file(crate::daemon::state::cachix_paths_path(&state_file));
 
     // The executable path was captured before setup for the post phase.
     let log_path = runner_temp().join(LOG_NAME);

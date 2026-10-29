@@ -118,6 +118,11 @@ async fn handle_event(payload: &str, daemon: &crate::daemon::Daemon) {
             Err(e) => tracing::warn!(path = %raw, error = %e, "event output is not a store path"),
         }
     }
+    // The post-build hook is not installed on this route, so the subscriber
+    // records what the explicit Cachix push in `action-stop` must upload.
+    if let Err(e) = crate::daemon::state::record_cachix_paths(&daemon.config.state_file, &paths) {
+        tracing::warn!(error = %e, "recording built paths for the Cachix push");
+    }
     daemon.enqueue_paths(paths).await;
 }
 

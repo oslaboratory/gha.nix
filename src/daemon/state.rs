@@ -62,13 +62,43 @@ pub fn hook_failures_path(state_file: &Path) -> PathBuf {
     append_to_file_name(state_file, ".hook-failures")
 }
 
-/// `<state_file>.cachix-paths`: one store path appended per `OUT_PATHS` the
-/// post-build hook processed. `action-stop` reads it to push the job's new
-/// store paths to Cachix explicitly, before the Cachix daemon's bounded
-/// drain window. Shared between the hook (writer) and `action-stop` (reader).
+/// `<state_file>.cachix-paths`: one store path per line for every path this
+/// job built, written by the post-build hook or, on the Determinate route, by
+/// the event subscriber. `action-stop` reads it to push the job's new store
+/// paths to Cachix explicitly, before the Cachix daemon's bounded drain
+/// window, and `action-start` removes it so a reused runner starts empty.
 #[must_use]
 pub fn cachix_paths_path(state_file: &Path) -> PathBuf {
     append_to_file_name(state_file, ".cachix-paths")
+}
+
+/// Append `paths` to `<state_file>.cachix-paths` in one `write` call.
+///
+/// Several hooks run in parallel during a build. `O_APPEND` keeps each write
+/// whole, so the full block of lines goes out at once and two writers can
+/// never interleave one path with another's newline.
+///
+/// # Errors
+///
+/// I/O errors opening or writing the file.
+pub fn record_cachix_paths<P: std::fmt::Display>(
+    state_file: &Path,
+    paths: impl IntoIterator<Item = P>,
+) -> io::Result<()> {
+    use std::fmt::Write as _;
+    use std::io::Write as _;
+    let mut block = String::new();
+    for p in paths {
+        let _ = writeln!(block, "{p}");
+    }
+    if block.is_empty() {
+        return Ok(());
+    }
+    fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(cachix_paths_path(state_file))?
+        .write_all(block.as_bytes())
 }
 
 /// Number of recorded hook failures (0 when the counter file is absent).
@@ -149,9 +179,35 @@ mod tests {
     }
 
     #[test]
-    fn cachix_paths_path_derives_sibling_suffix() {
-        let state = temp_path("cachixpaths");
-        let path = cachix_paths_path(&state);
-        assert!(path.to_string_lossy().ends_with(".cachix-paths"));
+    fn concurrent_records_keep_every_path_on_its_own_line() {
+        let state = temp_path("cachixconcurrent");
+        let writers: Vec<_> = (0..16)
+            .map(|w| {
+                let state = state.clone();
+                std::thread::spawn(move || {
+                    for i in 0..50 {
+                        let paths = [
+                            format!("/nix/store/{w:02}-{i:03}-a"),
+                            format!("/nix/store/{w:02}-{i:03}-b"),
+                        ];
+                        record_cachix_paths(&state, &paths).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for writer in writers {
+            writer.join().unwrap();
+        }
+        let file = cachix_paths_path(&state);
+        let raw = fs::read_to_string(&file).unwrap();
+        let lines: Vec<&str> = raw.lines().collect();
+        assert_eq!(lines.len(), 16 * 50 * 2);
+        assert!(
+            lines
+                .iter()
+                .all(|l| l.matches("/nix/store/").count() == 1 && l.len() == 19),
+            "{raw}"
+        );
+        fs::remove_file(&file).unwrap();
     }
 }
