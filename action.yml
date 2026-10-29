@@ -172,10 +172,26 @@ runs:
     # (runner >= 2.336.0). The pinned revision probes <daemon-path>/bin for the
     # closure's single program, so binary renames need no pin bump; bump only
     # when the trampoline's own ABI changes.
+    #
+    # This step's post runs BEFORE cachix-action's post (composite post steps
+    # run in reverse order of their main steps, and this main step is last), so
+    # its action-stop explicitly pushes the job's new store paths to Cachix
+    # with `cachix push` (no drain limit) before the Cachix daemon's own post
+    # applies its fixed 60s drain window. A failed explicit push fails the job.
     - uses: oslaboratory/gha.nix/actions/cache-daemon@aa6aa1838e391b183deed316810bd6754cc0355e
       env:
         GITHUB_TOKEN: ${{ github.token }}
         GITHUB_REPOSITORY: ${{ github.repository }}
+        # Cachix push config for the explicit post-step push. Plain env vars,
+        # not INPUT_*: cache-daemon declares its own inputs, so the parent's
+        # cachix INPUT_* names do not cross the nested-action boundary. The
+        # binary reads these to run `cachix push` before the Cachix daemon's
+        # own post step applies its drain window.
+        GHA_NIX_CACHE_CACHIX_PUSH: ${{ inputs.cachix-skip-push != 'true' && inputs.cachix-name != '' && (inputs.cachix-auth-token != '' || inputs.cachix-signing-key != '') }}
+        GHA_NIX_CACHE_CACHIX_NAME: ${{ inputs.cachix-name }}
+        GHA_NIX_CACHE_CACHIX_AUTH_TOKEN: ${{ inputs.cachix-auth-token }}
+        GHA_NIX_CACHE_CACHIX_SIGNING_KEY: ${{ inputs.cachix-signing-key }}
+        GHA_NIX_CACHE_CACHIX_BIN: ${{ inputs.cachix-bin }}
       with:
         daemon-path: ${{ steps.import.outputs.daemon-path }}
         sign-key: ${{ inputs.sign-key }}

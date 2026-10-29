@@ -87,7 +87,15 @@ imported root and NAR hash against the manifest's signed annotations.
 **Cachix.** When `cachix-name` is non-empty, the pinned v14 action starts its
 daemon before the gha.nix daemon. Locally built paths are pushed to the durable
 Cachix tier when credentials permit; pulls use the named cache and any extra
-pull names.
+pull names. The Cachix daemon's own post step stops the daemon after a fixed
+60-second drain window, so a large path whose push exceeds that window would
+otherwise be dropped. To avoid this, the cache-daemon post step runs first
+(composite post steps run in reverse order of their main steps) and pushes the
+job's new store paths explicitly and synchronously with `cachix push`, which
+has no drain limit, before the Cachix daemon tears down. A failed explicit
+push fails the job, so a downstream consumer that pulls these closures from
+Cachix sees the failure. The push is a no-op when `cachix-skip-push` is true
+or no `cachix-name`/credentials are configured.
 
 **Daemon.** A localhost HTTP binary cache backed by the Actions cache service
 (twirp + Azure Block Blob). Built paths use the durable `nix/v1/<hash>` tier. A

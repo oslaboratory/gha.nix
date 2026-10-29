@@ -39,6 +39,11 @@ pub fn run_hook(state_file: &Path, out_paths: &str, drv_path: Option<&str>) -> H
     if paths.is_empty() {
         return HookOutcome::Nothing;
     }
+    // Record the paths for the explicit Cachix push regardless of enqueue
+    // outcome: the Cachix tier is the durable copy a downstream consumer
+    // pulls, so every built path must reach it even when the gha.nix daemon
+    // enqueue fails.
+    record_cachix_paths(state_file, &paths);
     match try_enqueue(state_file, &paths, drv_path) {
         Ok(()) => HookOutcome::Enqueued,
         Err(reason) => {
@@ -61,6 +66,19 @@ fn try_enqueue(state_file: &Path, paths: &[&str], drv_path: Option<&str>) -> Res
         .block_on(control.enqueue(paths, drv_path))
         .map(drop)
         .map_err(|e| format!("POST /api/enqueue: {e}"))
+}
+
+/// Append one line per store path to `<state_file>.cachix-paths` so
+/// `action-stop` can push the job's new store paths to Cachix explicitly.
+/// Best-effort, like [`record_failure`]: a lost record only shrinks the
+/// explicit push set, never blocks the build.
+fn record_cachix_paths(state_file: &Path, paths: &[&str]) {
+    let path = state::cachix_paths_path(state_file);
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) {
+        for p in paths {
+            let _ = writeln!(file, "{p}");
+        }
+    }
 }
 
 /// Append one line to `<state_file>.hook-failures`; the daemon counts

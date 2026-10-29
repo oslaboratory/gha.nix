@@ -62,6 +62,15 @@ pub fn hook_failures_path(state_file: &Path) -> PathBuf {
     append_to_file_name(state_file, ".hook-failures")
 }
 
+/// `<state_file>.cachix-paths`: one store path appended per `OUT_PATHS` the
+/// post-build hook processed. `action-stop` reads it to push the job's new
+/// store paths to Cachix explicitly, before the Cachix daemon's bounded
+/// drain window. Shared between the hook (writer) and `action-stop` (reader).
+#[must_use]
+pub fn cachix_paths_path(state_file: &Path) -> PathBuf {
+    append_to_file_name(state_file, ".cachix-paths")
+}
+
 /// Number of recorded hook failures (0 when the counter file is absent).
 #[must_use]
 pub fn count_hook_failures(state_file: &Path) -> u64 {
@@ -137,5 +146,12 @@ mod tests {
         fs::write(&counter, "1 connect refused\n2 timeout\n").unwrap();
         assert_eq!(count_hook_failures(&state), 2);
         fs::remove_file(&counter).unwrap();
+    }
+
+    #[test]
+    fn cachix_paths_path_derives_sibling_suffix() {
+        let state = temp_path("cachixpaths");
+        let path = cachix_paths_path(&state);
+        assert!(path.to_string_lossy().ends_with(".cachix-paths"));
     }
 }

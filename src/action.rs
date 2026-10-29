@@ -362,17 +362,22 @@ fn report_bring_up(
 
 /// The `action-stop` body.
 ///
-/// Order is deliberate: drain first (uploads must finish while the runtime
+/// Order is deliberate: push the job's new store paths to Cachix explicitly
+/// first (before the Cachix daemon's own post step applies its drain limit),
+/// then drain the gha.nix daemon (uploads must finish while the runtime
 /// token is alive), clean stale passive entries through GitHub REST, then
 /// render metrics while the daemon still answers. The log tail and daemon
 /// termination always run before the outcome is reported.
 ///
 /// # Errors
 ///
-/// Never fails the job for cache outcomes: a cache is allowed to miss, so
-/// drain transport failures, unfinished or failed uploads, hook enqueue
-/// failures, invalid retention input, and GitHub cleanup failures are all
-/// reported as clearly-labeled warnings while the step exits successfully.
+/// Fails only when the explicit Cachix push is required but fails: a
+/// downstream consumer that pulls these closures from Cachix must see the
+/// failure. Never fails the job for gha.nix cache outcomes: a cache is
+/// allowed to miss, so drain transport failures, unfinished or failed
+/// uploads, hook enqueue failures, invalid retention input, and GitHub
+/// cleanup failures are all reported as clearly-labeled warnings while the
+/// step exits successfully.
 pub fn stop(args: &ActionStopArgs) -> anyhow::Result<()> {
     let annotations = github::Annotations::from_env();
 
@@ -382,6 +387,14 @@ pub fn stop(args: &ActionStopArgs) -> anyhow::Result<()> {
     let retention_days =
         passive_retention_days_from(args.passive_retention_days, "STATE_passive_retention_days");
     let cleanup_enabled = passive_cleanup(args.passive_cleanup, "STATE_passive_cleanup");
+
+    // Push the job's new store paths to Cachix explicitly and synchronously
+    // (no drain limit) BEFORE the Cachix daemon's own post step tears it down
+    // and applies its 60s drain window. Composite post steps run in reverse
+    // order of their main steps, so this cache-daemon post runs before
+    // cachix-action's post. The result is held and returned at the end so the
+    // daemon drain and termination below always run even when the push fails.
+    let cachix_push_result = crate::cachix_push::push_new_paths(&state_file);
 
     tracing::debug!(summary, "draining upload queue");
     let drain_outcome = drain(&state_file);
@@ -464,13 +477,13 @@ pub fn stop(args: &ActionStopArgs) -> anyhow::Result<()> {
         .err()
         .map(|error| format!("passive cache cleanup failed: {error:#}"));
     let problem = match (drain_problem, cleanup_problem) {
-        (None, None) => return Ok(()),
+        (None, None) => return cachix_push_result,
         (Some(problem), None) | (None, Some(problem)) => problem,
         (Some(drain), Some(cleanup)) => format!("{drain}; {cleanup}"),
     };
     // A cache is allowed to miss: report loudly, succeed regardless.
     warn_gated(annotations, &format!("{problem}; job remains successful"));
-    Ok(())
+    cachix_push_result
 }
 
 /// `::warning::` honoring the annotations input; suppressed severities

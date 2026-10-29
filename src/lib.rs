@@ -3,6 +3,7 @@
 
 pub mod action;
 pub mod backend;
+pub mod cachix_push;
 pub mod daemon;
 pub mod github;
 pub mod hook;
