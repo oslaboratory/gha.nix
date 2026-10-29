@@ -19,6 +19,14 @@
     # evidence on adopted packages.
     pkgs.url = "github:oslaboratory/pkgs";
 
+    # Upstream cachix for nix-setup, which builds it with `--inputs-from` so
+    # only this lock entry is read: no other output is evaluated and no
+    # private input is fetched. Its nixpkgs is not overridden, because
+    # cachix.cachix.org only carries builds of cachix's own pin, and cachix
+    # evaluates through import-from-derivation, which `nix flake check` and
+    # the CI matrix cannot evaluate across systems, so it is not re-exported.
+    cachix.url = "github:cachix/cachix";
+
     rust-overlay = {
       # Pinned past the deprecated `stdenv.is*` predicates in mk-aggregated.nix.
       url = "github:oxalica/rust-overlay/6ae57a71bcb0bebc7a66cc2bd76942c4cf649167";
