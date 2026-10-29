@@ -214,26 +214,27 @@ mod tests {
         std::fs::remove_file(&file).unwrap();
     }
 
-    /// A fake `cachix` that runs `body` as a shell script.
-    fn fake_cachix(label: &str, body: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
-        let bin = temp_state(label);
-        std::fs::write(&bin, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-        bin
-    }
-
+    /// Exercises the hang, failure and success outcomes in one test. All fake
+    /// `cachix` scripts are written before any is spawned: a parallel test's
+    /// fork can inherit a still-open write descriptor and make `execve` fail
+    /// with ETXTBSY (rust-lang/rust#114554).
     #[test]
-    fn push_batch_kills_a_push_that_outlives_its_budget() {
-        let bin = fake_cachix("hang", "exec sleep 30");
+    fn push_batch_outcomes() {
+        use std::os::unix::fs::PermissionsExt;
+        let fake = |label: &str, body: &str| {
+            let bin = temp_state(label);
+            std::fs::write(&bin, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            bin
+        };
+        let hang = fake("hang", "exec sleep 30");
+        let exit3 = fake("exit3", "exit 3");
+        let ok = fake("ok", "exit 0");
+        let batch = ["/nix/store/aaa-x".to_owned()];
+
         let started = Instant::now();
-        let err = push_batch(
-            &bin,
-            "c",
-            &["/nix/store/aaa-x".to_owned()],
-            Duration::from_secs(1),
-        )
-        .expect_err("a hung push must fail");
+        let err = push_batch(&hang, "c", &batch, Duration::from_secs(1))
+            .expect_err("a hung push must fail");
         assert!(
             err.to_string().contains("did not finish within 1s"),
             "{err}"
@@ -242,30 +243,16 @@ mod tests {
             started.elapsed() < Duration::from_secs(10),
             "child was not killed"
         );
-        std::fs::remove_file(&bin).unwrap();
-    }
 
-    #[test]
-    fn push_batch_fails_on_nonzero_exit_and_passes_on_success() {
-        let failing = fake_cachix("exit3", "exit 3");
-        let err = push_batch(
-            &failing,
-            "c",
-            &["/nix/store/aaa-x".to_owned()],
-            Duration::from_secs(10),
-        )
-        .expect_err("a failed push must fail");
+        let err = push_batch(&exit3, "c", &batch, Duration::from_secs(10))
+            .expect_err("a failed push must fail");
         assert!(err.to_string().contains("exited with"), "{err}");
-        let ok = fake_cachix("ok", "exit 0");
-        push_batch(
-            &ok,
-            "c",
-            &["/nix/store/aaa-x".to_owned()],
-            Duration::from_secs(10),
-        )
-        .unwrap();
-        std::fs::remove_file(&failing).unwrap();
-        std::fs::remove_file(&ok).unwrap();
+
+        push_batch(&ok, "c", &batch, Duration::from_secs(10)).unwrap();
+
+        for bin in [hang, exit3, ok] {
+            std::fs::remove_file(bin).unwrap();
+        }
     }
 
     #[test]
