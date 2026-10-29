@@ -41,8 +41,6 @@ inputs:
     default: "false"
   cachix-bin:
     description: Custom path to the Cachix binary.
-  cachix-install-command:
-    description: Custom command used to install Cachix when no binary is available.
   passive-retention-days:
     description: >-
       Retention window for passively captured GitHub cache entries; 0 disables
@@ -155,6 +153,21 @@ runs:
       env:
         FLAKE: ${{ inputs.flake }}
       run: node "$GITHUB_ACTION_PATH/actions/nix-setup/import.mjs"
+    # cachix-action's own default installs whatever cachix.org/api/v1/install
+    # serves (1.11.1 as of 2026-10-29), whose daemon can lose track of a push
+    # job and fail the drain (fixed in cachix 1.12.1, upstream 5ecbf73). Build
+    # the cachix input this flake locks instead and hand cachix-action the
+    # binary. cachix.cachix.org serves it prebuilt; the runner user is trusted
+    # by the installer, so the substituter applies to this build only.
+    - id: cachix
+      if: ${{ inputs.cachix-name != '' && inputs.cachix-bin == '' }}
+      shell: bash
+      run: |
+        out=$(nix build --no-link --print-out-paths \
+          --extra-substituters https://cachix.cachix.org \
+          --extra-trusted-public-keys cachix.cachix.org-1:eWNHQldwUO7G2VkjpnjDbWwy4KQ/HNxht7H4SSoMckM= \
+          --inputs-from "$GITHUB_ACTION_PATH" cachix#cachix)
+        echo "bin=$out/bin/cachix" >> "$GITHUB_OUTPUT"
     - uses: cachix/cachix-action@5f2d7c5294214f71b873db4b969586b980625e71
       if: ${{ inputs.cachix-name != '' }}
       with:
@@ -164,8 +177,7 @@ runs:
         extraPullNames: ${{ inputs.cachix-extra-pull-names }}
         skipPush: ${{ inputs.cachix-skip-push }}
         skipAddingSubstituter: ${{ inputs.cachix-skip-adding-substituter }}
-        cachixBin: ${{ inputs.cachix-bin }}
-        installCommand: ${{ inputs.cachix-install-command }}
+        cachixBin: ${{ inputs.cachix-bin || steps.cachix.outputs.bin }}
         useDaemon: ${{ inputs.cachix-skip-push != 'true' && (inputs.cachix-auth-token != '' || inputs.cachix-signing-key != '') }}
     # The child is an ABI-only Node trampoline. Pin it immutably because current
     # Depot runners (2.335.1) predate GitHub's `$/` self-repository syntax

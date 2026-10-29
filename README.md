@@ -61,7 +61,6 @@ stay immutable under review.
 | `cachix-skip-push`               | `false`                       | Set to `true` to disable Cachix pushes                            |
 | `cachix-skip-adding-substituter` | `false`                       | Set to `true` to avoid adding the named Cachix substituter        |
 | `cachix-bin`                     | `""`                          | Custom Cachix binary path                                         |
-| `cachix-install-command`         | `""`                          | Custom Cachix installation command                                |
 | `passive-retention-days`         | `2`                           | Passive retention; `0` disables it, as enforced for untrusted PRs |
 | `passive-cleanup`                | `true`                        | Set `false` when scheduled retention owns eviction                |
 | `sign-key`                       | `""`                          | Optional ed25519 secret key path for narinfo signing              |
