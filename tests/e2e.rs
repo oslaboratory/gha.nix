@@ -37,12 +37,29 @@ enum EntryState {
     Finalized { blob: String },
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct DownloadRequest {
+    generation: Option<u32>,
+    range: Option<String>,
+    auth: bool,
+}
+
+#[derive(Default)]
+struct Downloads {
+    generation: u32,
+    deny_nar: bool,
+    retire_after_probe: bool,
+    lookups: usize,
+    requests: Vec<DownloadRequest>,
+}
+
 struct MockState {
     addr: SocketAddr,
     entries: Mutex<HashMap<(String, String), EntryState>>,
     blobs: Mutex<HashMap<String, Vec<u8>>>,
     blocks: Mutex<HashMap<String, HashMap<String, Vec<u8>>>>,
     counter: AtomicU32,
+    downloads: Mutex<Downloads>,
 }
 
 const RPC_BASE: &str = "/twirp/github.actions.results.api.v1.CacheService/";
@@ -153,12 +170,17 @@ fn handle_rpc(state: &MockState, rpc: &str, body: &[u8]) -> Response<Full<Bytes>
         }
         "GetCacheEntryDownloadURL" => {
             let entries = state.entries.lock();
+            let mut downloads = state.downloads.lock();
+            downloads.lookups += 1;
             match entries.get(&id) {
                 Some(EntryState::Finalized { blob }) => json_response(
                     StatusCode::OK,
                     &serde_json::json!({
                         "ok": true,
-                        "signed_download_url": format!("http://{}/blob/{blob}?sig=MOCKSAS", state.addr),
+                        "signed_download_url": format!(
+                            "http://{}/blob/{blob}?sig=MOCKSAS-{}",
+                            state.addr, downloads.generation
+                        ),
                         "matched_key": key,
                     }),
                 ),
@@ -180,6 +202,7 @@ async fn handle(
     let path = req.uri().path().to_owned();
     let query = req.uri().query().unwrap_or("").to_owned();
     let method = req.method().clone();
+    let auth = req.headers().contains_key("authorization");
     let range = req
         .headers()
         .get("range")
@@ -218,6 +241,34 @@ async fn handle(
                     empty_response(StatusCode::CREATED)
                 }
                 ("GET", _) => {
+                    let generation = params
+                        .get("sig")
+                        .and_then(|sig| sig.strip_prefix("MOCKSAS-"))
+                        .and_then(|generation| generation.parse().ok());
+                    let denied = {
+                        let mut downloads = state.downloads.lock();
+                        downloads.requests.push(DownloadRequest {
+                            generation,
+                            range: range.clone(),
+                            auth,
+                        });
+                        let denied = generation != Some(downloads.generation)
+                            || (downloads.deny_nar
+                                && range.as_deref().is_some_and(|range| range.ends_with('-')));
+                        if !denied
+                            && downloads.retire_after_probe
+                            && range
+                                .as_deref()
+                                .is_some_and(|range| range.starts_with("bytes=0-"))
+                        {
+                            downloads.generation += 1;
+                            downloads.retire_after_probe = false;
+                        }
+                        denied
+                    };
+                    if denied {
+                        return Ok(empty_response(StatusCode::FORBIDDEN));
+                    }
                     let blobs = state.blobs.lock();
                     match blobs.get(name) {
                         None => empty_response(StatusCode::NOT_FOUND),
@@ -255,6 +306,7 @@ async fn start_mock() -> Arc<MockState> {
         blobs: Mutex::new(HashMap::new()),
         blocks: Mutex::new(HashMap::new()),
         counter: AtomicU32::new(0),
+        downloads: Mutex::new(Downloads::default()),
     });
     let accept_state = state.clone();
     tokio::spawn(async move {
@@ -360,14 +412,16 @@ async fn start_daemon(mock: &MockState, upstream: SocketAddr, tempdir: &Path) ->
     }
 }
 
+fn nix_binary() -> Option<PathBuf> {
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .map(|dir| dir.join("nix"))
+        .find(|candidate| candidate.is_file())
+}
+
 /// Resolve a real store path from the dev shell's own closure: the store
 /// path containing the `nix` binary on PATH.
 fn devshell_store_path() -> Option<StorePath> {
-    let path_var = std::env::var_os("PATH")?;
-    let nix_bin = std::env::split_paths(&path_var)
-        .map(|dir| dir.join("nix"))
-        .find(|candidate| candidate.is_file())?;
-    let real = std::fs::canonicalize(nix_bin).ok()?;
+    let real = std::fs::canonicalize(nix_binary()?).ok()?;
     let mut components = real.components();
     // /nix/store/<hash>-<name>/...
     let store_path: PathBuf = components.by_ref().take(4).collect();
@@ -818,4 +872,234 @@ async fn upstream_paths_are_uploaded_and_served_locally() {
     assert_eq!(served.status().as_u16(), 200);
 
     let _ = std::fs::remove_dir_all(&tempdir);
+}
+
+async fn upload_download_fixture(mock: &MockState, tempdir: &Path) -> (NarInfo, Vec<u8>) {
+    let tree = tempdir.join("tree");
+    std::fs::create_dir_all(&tree).unwrap();
+    std::fs::write(
+        tree.join("payload"),
+        b"request-scoped download capability\n",
+    )
+    .unwrap();
+    let mut raw_nar = Vec::new();
+    let nar_size = gha_nix_cache::nar::nar_encode(&tree, &mut raw_nar).unwrap();
+    let nar_zstd = zstd::encode_all(raw_nar.as_slice(), 3).unwrap();
+    let hash = "dddddddddddddddddddddddddddddddd";
+    let narinfo = NarInfo {
+        store_path: format!("/nix/store/{hash}-download-capability"),
+        url: format!("nar/{hash}.nar.zst"),
+        compression: "zstd".to_owned(),
+        file_hash: Some(format!(
+            "sha256:{}",
+            gha_nix_cache::nar::nix_base32_encode(&Sha256::digest(&nar_zstd))
+        )),
+        file_size: Some(nar_zstd.len() as u64),
+        nar_hash: format!(
+            "sha256:{}",
+            gha_nix_cache::nar::nix_base32_encode(&Sha256::digest(&raw_nar))
+        ),
+        nar_size,
+        references: vec![],
+        deriver: None,
+        sigs: vec![],
+        ca: None,
+    };
+    let client = CacheEntryClient::new(&RunnerEnv {
+        token: "test-runtime-token".to_owned(),
+        results_url: format!("http://{}/", mock.addr),
+    })
+    .unwrap();
+    assert_eq!(
+        client
+            .upload(
+                gha_nix_cache::backend::CacheClass::Durable,
+                hash,
+                &narinfo,
+                nar_zstd.as_slice(),
+                nar_zstd.len() as u64,
+            )
+            .await
+            .unwrap(),
+        gha_nix_cache::backend::UploadOutcome::Uploaded
+    );
+    (narinfo, nar_zstd)
+}
+
+fn assert_rotated_downloads(mock: &MockState, narinfo: &NarInfo) {
+    let nar_offset = gha_nix_cache::backend::write_packed_header(narinfo).len();
+    let downloads = mock.downloads.lock();
+    assert_eq!(downloads.lookups, 2);
+    assert_eq!(
+        downloads.requests,
+        vec![
+            DownloadRequest {
+                generation: Some(0),
+                range: Some("bytes=0-65535".to_owned()),
+                auth: false,
+            },
+            DownloadRequest {
+                generation: Some(1),
+                range: Some("bytes=0-65535".to_owned()),
+                auth: false,
+            },
+            DownloadRequest {
+                generation: Some(1),
+                range: Some(format!("bytes={nar_offset}-")),
+                auth: false,
+            },
+        ]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nar_download_renews_capability_after_narinfo() {
+    let mock = start_mock().await;
+    let upstream = start_404_upstream().await;
+    let tempdir = std::env::temp_dir().join(format!(
+        "gha-nix-cache-e2e-capability-{}",
+        std::process::id()
+    ));
+    let (narinfo, nar_zstd) = upload_download_fixture(&mock, &tempdir).await;
+    let daemon = start_daemon(&mock, upstream, &tempdir).await;
+    let base = format!("http://{}", daemon.addr);
+    let hash = "dddddddddddddddddddddddddddddddd";
+    let http = reqwest::Client::new();
+    let metadata = http
+        .get(format!("{base}/{hash}.narinfo"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(metadata.status(), StatusCode::OK);
+    assert_eq!(metadata.text().await.unwrap(), narinfo.to_string());
+
+    mock.downloads.lock().generation = 1;
+    let response = http
+        .get(format!("{base}/{}", narinfo.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.content_length(), narinfo.file_size);
+    assert_eq!(response.bytes().await.unwrap().as_ref(), nar_zstd);
+    assert_rotated_downloads(&mock, &narinfo);
+    std::fs::remove_dir_all(tempdir).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fresh_capability_denial_remains_an_error_without_retry() {
+    let mock = start_mock().await;
+    let upstream = start_200_upstream().await;
+    let tempdir = std::env::temp_dir().join(format!(
+        "gha-nix-cache-e2e-capability-denied-{}",
+        std::process::id()
+    ));
+    let (narinfo, _) = upload_download_fixture(&mock, &tempdir).await;
+    let daemon = start_daemon(&mock, upstream, &tempdir).await;
+    let base = format!("http://{}", daemon.addr);
+    let hash = "dddddddddddddddddddddddddddddddd";
+    let http = reqwest::Client::new();
+    let metadata = http
+        .get(format!("{base}/{hash}.narinfo"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(metadata.status(), StatusCode::OK);
+    assert_eq!(metadata.text().await.unwrap(), narinfo.to_string());
+
+    {
+        let mut downloads = mock.downloads.lock();
+        downloads.generation = 1;
+        downloads.deny_nar = true;
+    }
+    let response = http
+        .get(format!("{base}/{}", narinfo.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(
+        response.text().await.unwrap(),
+        "nar stream failed: blob get blob failed with status 403\n"
+    );
+    assert_rotated_downloads(&mock, &narinfo);
+    std::fs::remove_dir_all(tempdir).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nix_copy_renews_capability_after_narinfo() {
+    let Some(nix) = nix_binary() else {
+        eprintln!("SKIP: nix is not on PATH; real download consumer needs Nix");
+        return;
+    };
+    let mock = start_mock().await;
+    let upstream = start_404_upstream().await;
+    let tempdir = std::env::temp_dir().join(format!(
+        "gha-nix-cache-e2e-capability-copy-{}",
+        std::process::id()
+    ));
+    let (narinfo, _) = upload_download_fixture(&mock, &tempdir).await;
+    let daemon = start_daemon(&mock, upstream, &tempdir).await;
+    let base = format!("http://{}", daemon.addr);
+    mock.downloads.lock().retire_after_probe = true;
+
+    let destination = tempdir.join("destination");
+    let copied = tokio::process::Command::new(&nix)
+        .env("XDG_CACHE_HOME", tempdir.join("cache"))
+        .args(["--extra-experimental-features", "nix-command", "copy"])
+        .arg("--from")
+        .arg(&base)
+        .arg("--to")
+        .arg(&destination)
+        .arg("--no-check-sigs")
+        .arg(&narinfo.store_path)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        copied.status.success(),
+        "nix copy failed: {}",
+        String::from_utf8_lossy(&copied.stderr)
+    );
+    let restored = destination
+        .join(narinfo.store_path.strip_prefix('/').unwrap())
+        .join("payload");
+    assert_eq!(
+        std::fs::read(restored).unwrap(),
+        b"request-scoped download capability\n"
+    );
+    {
+        let downloads = mock.downloads.lock();
+        assert!(downloads.lookups >= 2);
+        assert!(
+            downloads.requests[1..]
+                .iter()
+                .all(|request| { request.generation == Some(1) && !request.auth })
+        );
+        assert!(downloads.requests.iter().any(|request| {
+            request
+                .range
+                .as_deref()
+                .is_some_and(|range| range.ends_with('-'))
+        }));
+    }
+    let deleted = tokio::process::Command::new(&nix)
+        .args([
+            "--extra-experimental-features",
+            "nix-command",
+            "store",
+            "delete",
+            "--store",
+        ])
+        .arg(&destination)
+        .arg(&narinfo.store_path)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        deleted.status.success(),
+        "nix store delete failed: {}",
+        String::from_utf8_lossy(&deleted.stderr)
+    );
+    std::fs::remove_dir_all(tempdir).unwrap();
 }

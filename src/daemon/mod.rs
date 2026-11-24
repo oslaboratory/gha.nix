@@ -42,10 +42,6 @@ use spool::SpoolState;
 use state::StateFile;
 use uring::{DataPath, UringStatus};
 
-/// Refresh window for cached SAS URLs (GitHub-issued lifetimes are
-/// undocumented; ~1 h observed, refreshed well before).
-const SAS_FRESH: Duration = Duration::from_mins(45);
-
 /// Queue depth between enqueue sources and the pipeline.
 const QUEUE_DEPTH: usize = 1024;
 
@@ -128,9 +124,6 @@ pub struct Daemon {
     /// Narinfo texts servable locally: uploaded this run or accepted via
     /// `PUT` (keeps references GET-able during `nix copy`).
     pub local_narinfos: RwLock<HashMap<String, String>>,
-    /// Backend lookup hits keyed by hash part (SAS + packed header reuse
-    /// between the narinfo and nar requests).
-    pub found: RwLock<HashMap<String, Arc<FoundEntry>>>,
     /// Backend lookup misses (30 s TTL, see `server`).
     pub negative: RwLock<HashMap<String, Instant>>,
     /// Spooled `PUT /nar/...` bodies awaiting their narinfo.
@@ -174,7 +167,6 @@ impl Daemon {
             passive_snapshot: Mutex::new(passive_snapshot),
             token: state::generate_token(),
             local_narinfos: RwLock::new(HashMap::new()),
-            found: RwLock::new(HashMap::new()),
             negative: RwLock::new(HashMap::new()),
             spool: SpoolState::default(),
             data_path,
@@ -279,32 +271,16 @@ impl Daemon {
         }
     }
 
-    /// Backend lookup with SAS-freshness caching: reuses a cached
-    /// [`FoundEntry`] younger than `SAS_FRESH`, otherwise refreshes it.
+    /// Resolve a request-scoped download capability and packed header.
+    /// The cache service controls URL validity; lookup time is not an expiry.
     ///
     /// # Errors
     ///
     /// Propagates [`BackendError`] from the underlying lookup.
-    pub async fn lookup_found(&self, hash: &str) -> Result<Option<Arc<FoundEntry>>, BackendError> {
-        if let Some(entry) = self.found.read().await.get(hash)
-            && entry.fetched_at.elapsed() < SAS_FRESH
-        {
-            return Ok(Some(Arc::clone(entry)));
-        }
+    pub async fn lookup_found(&self, hash: &str) -> Result<Option<FoundEntry>, BackendError> {
         self.metrics.twirp_lookup();
         match self.client.lookup(hash).await {
-            Ok(Some(entry)) => {
-                let entry = Arc::new(entry);
-                self.found
-                    .write()
-                    .await
-                    .insert(hash.to_owned(), Arc::clone(&entry));
-                Ok(Some(entry))
-            }
-            Ok(None) => {
-                self.found.write().await.remove(hash);
-                Ok(None)
-            }
+            Ok(entry) => Ok(entry),
             Err(e) => {
                 self.metrics.twirp_failure(&e);
                 Err(e)
