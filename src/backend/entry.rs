@@ -7,7 +7,6 @@
 
 use std::fmt;
 use std::ops::Range;
-use std::time::Instant;
 
 use crate::nar::NarInfo;
 use sha2::{Digest, Sha256};
@@ -186,7 +185,7 @@ pub fn parse_packed_header(bytes: &[u8]) -> Result<PackedHeader, PackedError> {
     })
 }
 
-/// A cache hit: the SAS URL it was found under plus its parsed header.
+/// A request-scoped cache hit and the packed header fetched with its URL.
 #[derive(Debug)]
 pub struct FoundEntry {
     /// `signed_download_url` for the packed blob. Treat as a secret; log
@@ -194,9 +193,6 @@ pub struct FoundEntry {
     pub sas_url: String,
     /// Parsed packed header (narinfo + NAR offset).
     pub header: PackedHeader,
-    /// When the SAS URL was issued; callers refresh stale entries
-    /// (GitHub-issued SAS lifetimes are undocumented, treat as ~1 h).
-    pub fetched_at: Instant,
 }
 
 /// Outcome of [`CacheEntryClient::upload`].
@@ -295,7 +291,6 @@ impl CacheEntryClient {
         }
         tracing::debug!(%key, matched = %resp.matched_key, "cache hit; probing header");
         let sas_url = resp.signed_download_url;
-        let fetched_at = Instant::now();
 
         let probe_end = self.probe_window.max(8);
         let mut bytes = self
@@ -319,11 +314,7 @@ impl CacheEntryClient {
             }
             Err(e) => return Err(e.into()),
         };
-        Ok(Some(FoundEntry {
-            sas_url,
-            header,
-            fetched_at,
-        }))
+        Ok(Some(FoundEntry { sas_url, header }))
     }
 
     /// Stream the zstd NAR segment of a found entry; `range` is relative to

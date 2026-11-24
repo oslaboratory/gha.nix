@@ -97,6 +97,10 @@ is intentionally a locality layer: immutable paths that also exist on
 cache.nixos.org may be stored locally so later jobs avoid the distant/global
 round trip. An uncached path still redirects to the upstream substituter.
 
+The daemon resolves a new download URL for each backend lookup, including the
+NAR request after an earlier narinfo request. It does not retain signed URLs
+between requests; blob authorization failures remain errors.
+
 **Drain.** The post step finishes uploads and writes substitution hit rates, upload
 volumes, and latency percentiles to the job's step summary. By default it also
 removes passive cache IDs whose `last_accessed_at` exceeds the configured retention.
