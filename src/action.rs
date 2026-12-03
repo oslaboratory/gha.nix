@@ -13,7 +13,7 @@
 
 use std::collections::HashSet;
 use std::fs::OpenOptions;
-use std::io::{BufRead as _, BufReader, Write as _};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime};
@@ -404,7 +404,6 @@ pub fn stop(args: &ActionStopArgs) -> anyhow::Result<()> {
             }
         })
     });
-    let niks3_delta_outcome = push_niks3_delta(Path::new("/nix/store"));
     // Metrics are collected by the daemon but rendered HERE: workflow
     // output is only interpreted on a step's stdout/summary, never on the
     // detached daemon's log file.
@@ -424,6 +423,9 @@ pub fn stop(args: &ActionStopArgs) -> anyhow::Result<()> {
     }
     print_log_tail(&runner_temp().join(LOG_NAME), annotations);
     terminate_daemon(&state_file, annotations);
+    // Run after the gha-nix-cache daemon has already exited so a slow or
+    // stalled niks3 upload can never delay local daemon teardown.
+    let niks3_delta_outcome = push_niks3_delta(Path::new("/nix/store"));
 
     if let Ok(report) = &drain_outcome {
         if report.failed > 0 {
@@ -887,6 +889,7 @@ fn run_niks3_delta_push(
     server_url: &str,
     auth_token_script: &str,
     max_concurrent: u32,
+    deadline: Duration,
 ) -> anyhow::Result<Niks3PushSummary> {
     let snapshot = read_snapshot_file(snapshot_path)?;
     let mut paths: Vec<String> = snapshot
@@ -917,6 +920,7 @@ fn run_niks3_delta_push(
         auth_token_script,
         max_concurrent,
         &paths,
+        deadline,
     );
     github::endgroup();
     result
@@ -928,8 +932,33 @@ fn stream_paths_to_niks3(
     auth_token_script: &str,
     max_concurrent: u32,
     paths: &[String],
+    deadline: Duration,
 ) -> anyhow::Result<Niks3PushSummary> {
-    let mut child = Command::new(niks3_bin)
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("building tokio runtime for niks3 push")?;
+    runtime.block_on(stream_paths_to_niks3_async(
+        niks3_bin,
+        server_url,
+        auth_token_script,
+        max_concurrent,
+        paths,
+        deadline,
+    ))
+}
+
+async fn stream_paths_to_niks3_async(
+    niks3_bin: &Path,
+    server_url: &str,
+    auth_token_script: &str,
+    max_concurrent: u32,
+    paths: &[String],
+    deadline: Duration,
+) -> anyhow::Result<Niks3PushSummary> {
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+    let mut child = tokio::process::Command::new(niks3_bin)
         .arg("push")
         .arg("--server-url")
         .arg(server_url)
@@ -941,45 +970,57 @@ fn stream_paths_to_niks3(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
+        .kill_on_drop(true)
         .spawn()
         .with_context(|| format!("spawning {}", niks3_bin.display()))?;
 
     let mut stdin = child.stdin.take().context("taking niks3 push stdin")?;
     let stdout = child.stdout.take().context("taking niks3 push stdout")?;
 
-    let summary = std::thread::scope(|scope| -> anyhow::Result<Niks3PushSummary> {
-        let writer = scope.spawn(move || -> std::io::Result<()> {
+    let run = async {
+        let write_fut = async {
             for path in paths {
-                writeln!(stdin, "{path}")?;
+                stdin.write_all(path.as_bytes()).await?;
+                stdin.write_all(b"\n").await?;
             }
-            Ok(())
-        });
+            stdin.shutdown().await?;
+            drop(stdin);
+            Ok::<_, std::io::Error>(())
+        };
 
-        let mut summary = Niks3PushSummary::default();
-        for line in BufReader::new(stdout).lines() {
-            let line = line.context("reading niks3 push stdout")?;
-            if let Ok(reply) = serde_json::from_str::<Niks3StdinReply>(&line) {
-                match reply.status.as_str() {
-                    "ok" if reply.skipped.is_some() => summary.skipped += 1,
-                    "ok" => summary.ok += 1,
-                    _ => {
-                        summary.errors += 1;
-                        println!("{line}");
+        let read_fut = async {
+            let mut summary = Niks3PushSummary::default();
+            let mut lines = BufReader::new(stdout).lines();
+            while let Some(line) = lines.next_line().await? {
+                if let Ok(reply) = serde_json::from_str::<Niks3StdinReply>(&line) {
+                    match reply.status.as_str() {
+                        "ok" if reply.skipped.is_some() => summary.skipped += 1,
+                        "ok" => summary.ok += 1,
+                        _ => {
+                            summary.errors += 1;
+                            println!("{line}");
+                        }
                     }
+                } else if !line.is_empty() {
+                    println!("{line}");
                 }
-            } else if !line.is_empty() {
-                println!("{line}");
             }
-        }
+            Ok::<_, std::io::Error>(summary)
+        };
 
-        writer
-            .join()
-            .map_err(|_| anyhow::anyhow!("niks3 stdin writer thread panicked"))?
-            .context("writing paths to niks3 push stdin")?;
-        Ok(summary)
-    })?;
+        let (write_res, read_res) = tokio::join!(write_fut, read_fut);
+        let summary = read_res.context("reading niks3 push stdout")?;
+        write_res.context("writing paths to niks3 push stdin")?;
+        let status = child.wait().await.context("waiting for niks3 push")?;
+        Ok::<_, anyhow::Error>((summary, status))
+    };
 
-    let status = child.wait().context("waiting for niks3 push")?;
+    let Ok(outcome) = tokio::time::timeout(deadline, run).await else {
+        let _ = child.kill().await;
+        anyhow::bail!("niks3 push timed out after {}s", deadline.as_secs_f64());
+    };
+    let (summary, status) = outcome?;
+
     println!(
         "gha.nix cache: niks3 delta push finished (ok={} skipped={} errors={} exit={})",
         summary.ok,
@@ -1020,6 +1061,7 @@ fn push_niks3_delta(store_root: &Path) -> anyhow::Result<()> {
         &server_url,
         &auth_token_script,
         max_concurrent,
+        DRAIN_DEADLINE,
     );
     let _ = std::fs::remove_file(&snapshot_path);
     result.map(|_| ())
@@ -1602,6 +1644,7 @@ mod tests {
             "https://push.cache.lab.build",
             "echo token",
             16,
+            Duration::from_secs(10),
         )
         .expect("delta push succeeds");
         assert_eq!(
@@ -1614,6 +1657,46 @@ mod tests {
         );
         let streamed = std::fs::read_to_string(&recorded_stdin).expect("read stdin");
         assert_eq!(streamed, format!("/nix/store/{added_out}\n"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn niks3_delta_kills_stalled_child_at_deadline() {
+        let dir = std::env::temp_dir().join(format!(
+            "gha-nix-cache-niks3-timeout-{}-{}",
+            std::process::id(),
+            epoch_ms()
+        ));
+        let store = dir.join("store");
+        std::fs::create_dir_all(&store).expect("create fake store");
+        let snap = StoreSnapshot::capture(&store).expect("capture pre");
+        let snap_file = dir.join("store-pre.txt");
+        write_snapshot_file(&snap_file, &snap).expect("write snapshot");
+
+        let added_out = "0000000000000000000000000000000d-stalled-pkg";
+        std::fs::write(store.join(added_out), b"new").expect("write realized");
+
+        let mock_niks3 = dir.join("niks3");
+        std::fs::write(&mock_niks3, "#!/bin/sh\nsleep 30\n").expect("write stalled mock");
+        let mut perms = std::fs::metadata(&mock_niks3)
+            .expect("metadata")
+            .permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&mock_niks3, perms).expect("chmod stalled mock");
+
+        let started = Instant::now();
+        let err = run_niks3_delta_push(
+            &store,
+            &snap_file,
+            &mock_niks3,
+            "https://push.cache.lab.build",
+            "echo token",
+            4,
+            Duration::from_millis(200),
+        )
+        .expect_err("stalled push must time out");
+        assert!(err.to_string().contains("timed out"), "{err:#}");
+        assert!(started.elapsed() < Duration::from_secs(5));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -38,6 +38,11 @@ To layer a [niks3](https://github.com/Mic92/niks3) binary cache alongside the
 repository-local cache (and optionally Cachix), pass `niks3-server-url`:
 
 ```yaml
+permissions:
+  contents: read
+  packages: read
+  id-token: write # OIDC token for authenticated niks3 pushes
+
 steps:
   - uses: oslaboratory/gha.nix@<40-character-commit-sha>
     with:
