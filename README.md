@@ -34,6 +34,29 @@ steps:
 
 Leaving `cachix-name` empty (the default) disables Cachix.
 
+To layer a [niks3](https://github.com/Mic92/niks3) binary cache alongside the
+repository-local cache (and optionally Cachix), pass `niks3-server-url`:
+
+```yaml
+permissions:
+  contents: read
+  packages: read
+  id-token: write # OIDC token for authenticated niks3 pushes
+
+steps:
+  - uses: oslaboratory/gha.nix@<40-character-commit-sha>
+    with:
+      niks3-server-url: https://push.cache.lab.build
+      niks3-push-mode: delta # or "built" (default)
+```
+
+`built` mode chains `niks3-hook` into `gha.nix`'s `post-build-hook` dispatcher
+so locally built derivations push continuously without clobbering `gha.nix` or
+Cachix hooks. `delta` mode captures a startup `/nix/store` snapshot and streams
+newly realized outputs (built and substituted, excluding `.drv` files) to
+`niks3 push --stdin` during the post step, which suits publisher jobs that
+substitute artifacts built by earlier check jobs.
+
 `actions: write` lets the post step remove expired passive entries. Set
 `passive-cleanup: false` when a scheduled retention workflow owns eviction instead.
 Passive capture and inline cleanup are automatically disabled for fork and
@@ -49,27 +72,33 @@ stay immutable under review.
 
 ## Inputs
 
-| input                            | default                       | purpose                                                           |
-| -------------------------------- | ----------------------------- | ----------------------------------------------------------------- |
-| `extra-conf`                     | flakes + recursive-nix        | Extra nix.conf lines for the installer                            |
-| `image`                          | inferred from the action repo | Caller-selected GHCR ref; repository provenance is still verified |
-| `flake`                          | `""`                          | Bootstrap installable built only when nothing is published yet    |
-| `cachix-name`                    | `""`                          | Cache name; non-empty opts into pinned v14 Cachix                 |
-| `cachix-auth-token`              | `""`                          | Token for private access or authenticated pushes                  |
-| `cachix-signing-key`             | `""`                          | Signing key for authenticated pushes                              |
-| `cachix-extra-pull-names`        | `""`                          | Comma-separated additional Cachix substituters                    |
-| `cachix-skip-push`               | `false`                       | Set to `true` to disable Cachix pushes                            |
-| `cachix-skip-adding-substituter` | `false`                       | Set to `true` to avoid adding the named Cachix substituter        |
-| `cachix-bin`                     | `""`                          | Custom Cachix binary path                                         |
-| `passive-retention-days`         | `2`                           | Passive retention; `0` disables it, as enforced for untrusted PRs |
-| `passive-cleanup`                | `true`                        | Set `false` when scheduled retention owns eviction                |
-| `sign-key`                       | `""`                          | Optional ed25519 secret key path for narinfo signing              |
-| `startup-budget-ms`              | `10000`                       | Bring-up budget; measured phases print every run                  |
-| `enforce-budget`                 | `false`                       | Fail when bring-up exceeds the budget                             |
-| `probe-with`                     | `""`                          | Extra command whose Nix also gets unknown-setting pruning         |
-| `summary`                        | `true`                        | Render the cache metrics summary to the step summary              |
-| `annotations`                    | `warnings`                    | `off` / `errors` / `warnings` workflow annotations                |
-| `log-level`                      | auto                          | `error..trace`; defaults to debug under `ACTIONS_STEP_DEBUG`      |
+| input                            | default                       | purpose                                                             |
+| -------------------------------- | ----------------------------- | ------------------------------------------------------------------- |
+| `extra-conf`                     | flakes + recursive-nix        | Extra nix.conf lines for the installer                              |
+| `image`                          | inferred from the action repo | Caller-selected GHCR ref; repository provenance is still verified   |
+| `flake`                          | `""`                          | Bootstrap installable built only when nothing is published yet      |
+| `cachix-name`                    | `""`                          | Cache name; non-empty opts into pinned v14 Cachix                   |
+| `cachix-auth-token`              | `""`                          | Token for private access or authenticated pushes                    |
+| `cachix-signing-key`             | `""`                          | Signing key for authenticated pushes                                |
+| `cachix-extra-pull-names`        | `""`                          | Comma-separated additional Cachix substituters                      |
+| `cachix-skip-push`               | `false`                       | Set to `true` to disable Cachix pushes                              |
+| `cachix-skip-adding-substituter` | `false`                       | Set to `true` to avoid adding the named Cachix substituter          |
+| `cachix-bin`                     | `""`                          | Custom Cachix binary path                                           |
+| `niks3-server-url`               | `""`                          | niks3 server URL; non-empty enables niks3 via `/api/cache-config`   |
+| `niks3-substituter`              | `""`                          | Optional override of the substituter URL from `/api/cache-config`   |
+| `niks3-skip-push`                | `false`                       | Configure substituter only; forced `true` on fork/Dependabot PRs    |
+| `niks3-push-mode`                | `built`                       | `built` (chained post-build-hook) or `delta` (post-step store diff) |
+| `niks3-bin`                      | `""`                          | Custom niks3 binary path; empty downloads attested release          |
+| `niks3-max-concurrent-uploads`   | `30`                          | Maximum concurrent NAR uploads for niks3                            |
+| `passive-retention-days`         | `2`                           | Passive retention; `0` disables it, as enforced for untrusted PRs   |
+| `passive-cleanup`                | `true`                        | Set `false` when scheduled retention owns eviction                  |
+| `sign-key`                       | `""`                          | Optional ed25519 secret key path for narinfo signing                |
+| `startup-budget-ms`              | `10000`                       | Bring-up budget; measured phases print every run                    |
+| `enforce-budget`                 | `false`                       | Fail when bring-up exceeds the budget                               |
+| `probe-with`                     | `""`                          | Extra command whose Nix also gets unknown-setting pruning           |
+| `summary`                        | `true`                        | Render the cache metrics summary to the step summary                |
+| `annotations`                    | `warnings`                    | `off` / `errors` / `warnings` workflow annotations                  |
+| `log-level`                      | auto                          | `error..trace`; defaults to debug under `ACTIONS_STEP_DEBUG`        |
 
 Output: `daemon-path`, store path of the imported gha-nix-cache package.
 

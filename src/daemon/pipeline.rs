@@ -61,6 +61,16 @@ impl StoreSnapshot {
         Ok(Self { hashes })
     }
 
+    /// Reconstruct a snapshot from previously serialized store-path hashes.
+    pub(crate) fn from_hashes(hashes: HashSet<String>) -> Self {
+        Self { hashes }
+    }
+
+    /// Iterate over captured store-path hashes.
+    pub(crate) fn hashes(&self) -> impl Iterator<Item = &str> {
+        self.hashes.iter().map(String::as_str)
+    }
+
     /// Return valid store paths that appeared after this snapshot.
     pub(crate) fn delta(&self, root: &Path) -> io::Result<Vec<StorePath>> {
         let mut paths = Vec::new();

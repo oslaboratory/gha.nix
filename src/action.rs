@@ -11,6 +11,7 @@
 //! uppercases input names and keeps dashes); an unset input is an empty
 //! string, which counts as absent. Explicit CLI flags win over inputs.
 
+use std::collections::HashSet;
 use std::fs::OpenOptions;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -18,6 +19,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::daemon::control::{Control, DrainReport};
+use crate::daemon::pipeline::StoreSnapshot;
 use crate::daemon::state::{self, StateFile};
 use anyhow::Context as _;
 use serde::Deserialize;
@@ -57,9 +59,14 @@ const METRICS_BUDGET: Duration = Duration::from_secs(5);
 /// Daemon log file name under `$RUNNER_TEMP`.
 const LOG_NAME: &str = "gha-nix-cache.log";
 
+/// Startup store-hash snapshot file for `niks3-push-mode: delta` under `$RUNNER_TEMP`.
+const NIKS3_SNAPSHOT_NAME: &str = "gha-nix-cache-niks3-store-pre.txt";
+
+/// Default `niks3` max concurrent NAR uploads when the env var is empty.
+const DEFAULT_NIKS3_MAX_CONCURRENT_UPLOADS: u32 = 30;
+
 /// Log lines `action-stop` echoes into the job log.
 const LOG_TAIL: usize = 100;
-
 /// `$RUNNER_TEMP`, falling back to the system temp dir outside a runner.
 fn runner_temp() -> PathBuf {
     std::env::var_os("RUNNER_TEMP").map_or_else(std::env::temp_dir, PathBuf::from)
@@ -275,6 +282,8 @@ pub fn start(args: &ActionStartArgs) -> anyhow::Result<()> {
         "post-build hook"
     };
 
+    capture_niks3_delta_snapshot(Path::new("/nix/store"))?;
+
     report_bring_up(args, &state, jit_source, t_entry, t_spawned, t_ready)
 }
 
@@ -414,6 +423,9 @@ pub fn stop(args: &ActionStopArgs) -> anyhow::Result<()> {
     }
     print_log_tail(&runner_temp().join(LOG_NAME), annotations);
     terminate_daemon(&state_file, annotations);
+    // Run after the gha-nix-cache daemon has already exited so a slow or
+    // stalled niks3 upload can never delay local daemon teardown.
+    let niks3_delta_outcome = push_niks3_delta(Path::new("/nix/store"));
 
     if let Ok(report) = &drain_outcome {
         if report.failed > 0 {
@@ -463,13 +475,21 @@ pub fn stop(args: &ActionStopArgs) -> anyhow::Result<()> {
     let cleanup_problem = cleanup_outcome
         .err()
         .map(|error| format!("passive cache cleanup failed: {error:#}"));
-    let problem = match (drain_problem, cleanup_problem) {
-        (None, None) => return Ok(()),
-        (Some(problem), None) | (None, Some(problem)) => problem,
-        (Some(drain), Some(cleanup)) => format!("{drain}; {cleanup}"),
-    };
+    let niks3_problem = niks3_delta_outcome
+        .err()
+        .map(|error| format!("niks3 delta push failed: {error:#}"));
+    let problems: Vec<String> = [drain_problem, cleanup_problem, niks3_problem]
+        .into_iter()
+        .flatten()
+        .collect();
+    if problems.is_empty() {
+        return Ok(());
+    }
     // A cache is allowed to miss: report loudly, succeed regardless.
-    warn_gated(annotations, &format!("{problem}; job remains successful"));
+    warn_gated(
+        annotations,
+        &format!("{}; job remains successful", problems.join("; ")),
+    );
     Ok(())
 }
 
@@ -636,29 +656,78 @@ fn shell_quote(path: &Path) -> anyhow::Result<String> {
     Ok(format!("'{}'", value.replace('\'', "'\"'\"'")))
 }
 
-/// Render the stock-Nix dispatcher. gha-nix-cache runs first, followed by Cachix
-/// when active; failure from either hook is propagated, with gha-nix-cache taking
-/// precedence when both fail. The Cachix path is embedded because the system
-/// nix-daemon does not inherit the runner step's environment.
+/// Chained `niks3-hook` binary directory and daemon socket for `built` push mode.
+struct Niks3Hook<'a> {
+    bin_dir: &'a Path,
+    socket: &'a Path,
+}
+
+/// Configured `niks3` push mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Niks3PushMode {
+    Built,
+    Delta,
+}
+
+fn parse_niks3_push_mode(raw: Option<&str>) -> anyhow::Result<Niks3PushMode> {
+    match raw.map(str::trim).filter(|v| !v.is_empty()) {
+        None | Some("built") => Ok(Niks3PushMode::Built),
+        Some("delta") => Ok(Niks3PushMode::Delta),
+        Some(other) => anyhow::bail!("niks3-push-mode must be 'built' or 'delta', got '{other}'"),
+    }
+}
+
+fn parse_niks3_max_concurrent(raw: Option<&str>) -> anyhow::Result<u32> {
+    match raw.map(str::trim).filter(|v| !v.is_empty()) {
+        None => Ok(DEFAULT_NIKS3_MAX_CONCURRENT_UPLOADS),
+        Some(v) => {
+            let n: u32 = v.parse().with_context(|| {
+                format!("niks3-max-concurrent-uploads must be a positive integer, got '{v}'")
+            })?;
+            anyhow::ensure!(
+                n > 0,
+                "niks3-max-concurrent-uploads must be positive, got 0"
+            );
+            Ok(n)
+        }
+    }
+}
+
+/// Render the stock-Nix dispatcher. gha-nix-cache runs first, followed by
+/// Cachix and niks3-hook when active; failure from any hook is propagated,
+/// with earlier hooks taking precedence when more than one fails. Paths are
+/// embedded because the system nix-daemon does not inherit the runner step's
+/// environment.
 fn post_build_hook_script(
     binary: &Path,
     state_file: &Path,
     cachix_daemon_dir: Option<&Path>,
+    niks3_hook: Option<Niks3Hook<'_>>,
 ) -> anyhow::Result<String> {
-    let tail = cachix_daemon_dir.map_or_else(
-        || Ok("exit \"$gha_nix_cache_status\"\n".to_owned()),
-        |dir| {
-            let hook = shell_quote(&dir.join("post-build-hook.sh"))?;
-            Ok::<_, anyhow::Error>(format!(
-                "{hook}\ncachix_status=$?\nif [ \"$gha_nix_cache_status\" -ne 0 ]; then\n  exit \"$gha_nix_cache_status\"\nfi\nexit \"$cachix_status\"\n"
-            ))
-        },
-    )?;
-    Ok(format!(
-        "#!/bin/sh\n{} hook --state-file {}\ngha_nix_cache_status=$?\n{tail}",
+    use std::fmt::Write as _;
+
+    let mut script = format!(
+        "#!/bin/sh\n{} hook --state-file {}\nstatus=$?\n",
         shell_quote(binary)?,
         shell_quote(state_file)?
-    ))
+    );
+    if let Some(dir) = cachix_daemon_dir {
+        let hook = shell_quote(&dir.join("post-build-hook.sh"))?;
+        let _ = write!(
+            script,
+            "{hook}\ncachix_status=$?\nif [ \"$status\" -eq 0 ]; then\n  status=$cachix_status\nfi\n"
+        );
+    }
+    if let Some(niks3) = niks3_hook {
+        let hook = shell_quote(&niks3.bin_dir.join("niks3-hook"))?;
+        let socket = shell_quote(niks3.socket)?;
+        let _ = write!(
+            script,
+            "{hook} send --socket {socket}\nniks3_status=$?\nif [ \"$status\" -eq 0 ]; then\n  status=$niks3_status\nfi\n"
+        );
+    }
+    script.push_str("exit \"$status\"\n");
+    Ok(script)
 }
 
 /// Append the dispatcher override after every existing environment setting.
@@ -685,9 +754,15 @@ fn workflow_env_multiline(name: &str, value: &str) -> anyhow::Result<[String; 3]
 /// scalar hook through `NIX_CONFIG`. Determinate Nix never calls this function.
 fn install_post_build_hook(binary: &Path, state_file: &Path) -> anyhow::Result<()> {
     let cachix_daemon_dir = env_value("CACHIX_DAEMON_DIR").map(PathBuf::from);
+    let niks3_bin_dir = env_value("GHA_NIX_CACHE_NIKS3_BIN_DIR").map(PathBuf::from);
+    let niks3_socket = env_value("GHA_NIX_CACHE_NIKS3_SOCKET").map(PathBuf::from);
+    let niks3_hook = niks3_bin_dir
+        .as_deref()
+        .zip(niks3_socket.as_deref())
+        .map(|(bin_dir, socket)| Niks3Hook { bin_dir, socket });
     sudo_write(
         HOOK_SCRIPT,
-        &post_build_hook_script(binary, state_file, cachix_daemon_dir.as_deref())?,
+        &post_build_hook_script(binary, state_file, cachix_daemon_dir.as_deref(), niks3_hook)?,
     )?;
     sudo(&["chmod", "0755", HOOK_SCRIPT])?;
 
@@ -703,6 +778,293 @@ fn install_post_build_hook(binary: &Path, state_file: &Path) -> anyhow::Result<(
         "GITHUB_ENV",
         &workflow_env_multiline("NIX_CONFIG", &config)?,
     )
+}
+
+/// Validate a single-line string written to `GITHUB_STATE`.
+fn validate_state_str(value: &str, name: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !value.contains(['\n', '\r']),
+        "{name} must not contain carriage returns or newlines"
+    );
+    Ok(())
+}
+
+/// Capture a startup `/nix/store` snapshot when `niks3-push-mode: delta` is
+/// active with credentials, persisting the snapshot path and push settings to
+/// `GITHUB_STATE` for `action-stop`.
+fn capture_niks3_delta_snapshot(store_root: &Path) -> anyhow::Result<()> {
+    let Some(server_url) = env_value("GHA_NIX_CACHE_NIKS3_SERVER_URL") else {
+        return Ok(());
+    };
+    let mode = parse_niks3_push_mode(env_value("GHA_NIX_CACHE_NIKS3_PUSH_MODE").as_deref())?;
+    if mode != Niks3PushMode::Delta {
+        return Ok(());
+    }
+    let skip_push = env_value("GHA_NIX_CACHE_NIKS3_SKIP_PUSH")
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"));
+    if skip_push {
+        return Ok(());
+    }
+    let Some(bin_dir) = env_value("GHA_NIX_CACHE_NIKS3_BIN_DIR") else {
+        tracing::debug!("niks3 delta mode skipped: binary directory unavailable");
+        return Ok(());
+    };
+    let Some(auth_token_script) = env_value("GHA_NIX_CACHE_NIKS3_AUTH_TOKEN_SCRIPT") else {
+        tracing::info!("niks3 delta mode skipped: no OIDC auth token script available");
+        return Ok(());
+    };
+    let max_concurrent = parse_niks3_max_concurrent(
+        env_value("GHA_NIX_CACHE_NIKS3_MAX_CONCURRENT_UPLOADS").as_deref(),
+    )?;
+
+    validate_state_str(&server_url, "niks3-server-url")?;
+    validate_state_str(&bin_dir, "niks3-bin-dir")?;
+    validate_state_str(&auth_token_script, "niks3-auth-token-script")?;
+
+    let snapshot = StoreSnapshot::capture(store_root).with_context(|| {
+        format!(
+            "capturing startup store snapshot from {}",
+            store_root.display()
+        )
+    })?;
+    let snapshot_path = runner_temp().join(NIKS3_SNAPSHOT_NAME);
+    validate_workflow_file_value(&snapshot_path, "niks3-snapshot-file")?;
+    write_snapshot_file(&snapshot_path, &snapshot)?;
+
+    append_workflow_file(
+        "GITHUB_STATE",
+        &[
+            format!("niks3_server_url={server_url}"),
+            format!("niks3_bin_dir={bin_dir}"),
+            format!("niks3_auth_token_script={auth_token_script}"),
+            format!("niks3_max_concurrent_uploads={max_concurrent}"),
+            format!("niks3_snapshot_file={}", snapshot_path.display()),
+        ],
+    )
+}
+
+fn write_snapshot_file(path: &Path, snapshot: &StoreSnapshot) -> anyhow::Result<()> {
+    let mut hashes: Vec<&str> = snapshot.hashes().collect();
+    hashes.sort_unstable();
+    let mut body = String::with_capacity(hashes.len() * 33);
+    for hash in hashes {
+        body.push_str(hash);
+        body.push('\n');
+    }
+    std::fs::write(path, body).with_context(|| format!("writing snapshot {}", path.display()))
+}
+
+fn read_snapshot_file(path: &Path) -> anyhow::Result<StoreSnapshot> {
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("reading snapshot {}", path.display()))?;
+    let hashes: HashSet<String> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+    Ok(StoreSnapshot::from_hashes(hashes))
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Niks3PushSummary {
+    ok: usize,
+    skipped: usize,
+    errors: usize,
+}
+
+#[derive(Deserialize)]
+struct Niks3StdinReply {
+    status: String,
+    #[serde(default)]
+    skipped: Option<String>,
+}
+
+/// Collect newly realized store outputs (excluding `.drv` files) since
+/// `snapshot` and push them via `niks3 push --stdin`.
+fn run_niks3_delta_push(
+    store_root: &Path,
+    snapshot_path: &Path,
+    niks3_bin: &Path,
+    server_url: &str,
+    auth_token_script: &str,
+    max_concurrent: u32,
+    deadline: Duration,
+) -> anyhow::Result<Niks3PushSummary> {
+    let snapshot = read_snapshot_file(snapshot_path)?;
+    let mut paths: Vec<String> = snapshot
+        .delta(store_root)
+        .with_context(|| format!("scanning store delta in {}", store_root.display()))?
+        .into_iter()
+        .map(|p| p.as_str().to_owned())
+        .filter(|p| {
+            !Path::new(p)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("drv"))
+        })
+        .collect();
+    paths.sort();
+
+    if paths.is_empty() {
+        println!("gha.nix cache: niks3 delta push skipped (no new store outputs)");
+        return Ok(Niks3PushSummary::default());
+    }
+
+    github::group(&format!(
+        "niks3: pushing {} realized store path(s)",
+        paths.len()
+    ));
+    let result = stream_paths_to_niks3(
+        niks3_bin,
+        server_url,
+        auth_token_script,
+        max_concurrent,
+        &paths,
+        deadline,
+    );
+    github::endgroup();
+    result
+}
+
+fn stream_paths_to_niks3(
+    niks3_bin: &Path,
+    server_url: &str,
+    auth_token_script: &str,
+    max_concurrent: u32,
+    paths: &[String],
+    deadline: Duration,
+) -> anyhow::Result<Niks3PushSummary> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("building tokio runtime for niks3 push")?;
+    runtime.block_on(stream_paths_to_niks3_async(
+        niks3_bin,
+        server_url,
+        auth_token_script,
+        max_concurrent,
+        paths,
+        deadline,
+    ))
+}
+
+async fn stream_paths_to_niks3_async(
+    niks3_bin: &Path,
+    server_url: &str,
+    auth_token_script: &str,
+    max_concurrent: u32,
+    paths: &[String],
+    deadline: Duration,
+) -> anyhow::Result<Niks3PushSummary> {
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+    let mut child = tokio::process::Command::new(niks3_bin)
+        .arg("push")
+        .arg("--server-url")
+        .arg(server_url)
+        .arg("--auth-token-script")
+        .arg(auth_token_script)
+        .arg("--max-concurrent-uploads")
+        .arg(max_concurrent.to_string())
+        .arg("--stdin")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true)
+        .spawn()
+        .with_context(|| format!("spawning {}", niks3_bin.display()))?;
+
+    let mut stdin = child.stdin.take().context("taking niks3 push stdin")?;
+    let stdout = child.stdout.take().context("taking niks3 push stdout")?;
+
+    let run = async {
+        let write_fut = async {
+            for path in paths {
+                stdin.write_all(path.as_bytes()).await?;
+                stdin.write_all(b"\n").await?;
+            }
+            stdin.shutdown().await?;
+            drop(stdin);
+            Ok::<_, std::io::Error>(())
+        };
+
+        let read_fut = async {
+            let mut summary = Niks3PushSummary::default();
+            let mut lines = BufReader::new(stdout).lines();
+            while let Some(line) = lines.next_line().await? {
+                if let Ok(reply) = serde_json::from_str::<Niks3StdinReply>(&line) {
+                    match reply.status.as_str() {
+                        "ok" if reply.skipped.is_some() => summary.skipped += 1,
+                        "ok" => summary.ok += 1,
+                        _ => {
+                            summary.errors += 1;
+                            println!("{line}");
+                        }
+                    }
+                } else if !line.is_empty() {
+                    println!("{line}");
+                }
+            }
+            Ok::<_, std::io::Error>(summary)
+        };
+
+        let (write_res, read_res) = tokio::join!(write_fut, read_fut);
+        let summary = read_res.context("reading niks3 push stdout")?;
+        write_res.context("writing paths to niks3 push stdin")?;
+        let status = child.wait().await.context("waiting for niks3 push")?;
+        Ok::<_, anyhow::Error>((summary, status))
+    };
+
+    let Ok(outcome) = tokio::time::timeout(deadline, run).await else {
+        let _ = child.kill().await;
+        anyhow::bail!("niks3 push timed out after {}s", deadline.as_secs_f64());
+    };
+    let (summary, status) = outcome?;
+
+    println!(
+        "gha.nix cache: niks3 delta push finished (ok={} skipped={} errors={} exit={})",
+        summary.ok,
+        summary.skipped,
+        summary.errors,
+        status
+            .code()
+            .map_or_else(|| "signal".to_owned(), |c| c.to_string())
+    );
+    anyhow::ensure!(
+        status.success() && summary.errors == 0,
+        "niks3 push exited with status {status} (ok={} skipped={} errors={})",
+        summary.ok,
+        summary.skipped,
+        summary.errors
+    );
+    Ok(summary)
+}
+
+fn push_niks3_delta(store_root: &Path) -> anyhow::Result<()> {
+    let Some(snapshot_file) = env_value("STATE_niks3_snapshot_file") else {
+        return Ok(());
+    };
+    let server_url =
+        env_value("STATE_niks3_server_url").context("STATE_niks3_server_url missing")?;
+    let bin_dir = env_value("STATE_niks3_bin_dir").context("STATE_niks3_bin_dir missing")?;
+    let auth_token_script = env_value("STATE_niks3_auth_token_script")
+        .context("STATE_niks3_auth_token_script missing")?;
+    let max_concurrent =
+        parse_niks3_max_concurrent(env_value("STATE_niks3_max_concurrent_uploads").as_deref())?;
+
+    let niks3_bin = PathBuf::from(bin_dir).join("niks3");
+    let snapshot_path = PathBuf::from(snapshot_file);
+    let result = run_niks3_delta_push(
+        store_root,
+        &snapshot_path,
+        &niks3_bin,
+        &server_url,
+        &auth_token_script,
+        max_concurrent,
+        DRAIN_DEADLINE,
+    );
+    let _ = std::fs::remove_file(&snapshot_path);
+    result.map(|_| ())
 }
 
 /// Drain the daemon and print the report JSON to the job log.
@@ -994,11 +1356,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn dispatcher_quotes_paths_and_chains_cachix() {
+    fn dispatcher_quotes_paths_and_chains_cachix_and_niks3() {
         let script = post_build_hook_script(
             Path::new("/tmp/gha cache's/bin"),
             Path::new("/tmp/state file"),
             Some(Path::new("/tmp/cachix daemon's")),
+            Some(Niks3Hook {
+                bin_dir: Path::new("/tmp/niks3 bin's"),
+                socket: Path::new("/tmp/niks3 sock's/daemon.sock"),
+            }),
         )
         .expect("render dispatcher");
 
@@ -1006,6 +1372,9 @@ mod tests {
             script.contains("'/tmp/gha cache'\"'\"'s/bin' hook --state-file '/tmp/state file'")
         );
         assert!(script.contains("'/tmp/cachix daemon'\"'\"'s/post-build-hook.sh'"));
+        assert!(script.contains(
+            "'/tmp/niks3 bin'\"'\"'s/niks3-hook' send --socket '/tmp/niks3 sock'\"'\"'s/daemon.sock'"
+        ));
     }
 
     #[test]
@@ -1059,8 +1428,9 @@ mod tests {
 
     #[test]
     fn dispatcher_without_cachix_preserves_gha_status() {
-        let script = post_build_hook_script(Path::new("false"), Path::new("/tmp/state"), None)
-            .expect("render dispatcher");
+        let script =
+            post_build_hook_script(Path::new("false"), Path::new("/tmp/state"), None, None)
+                .expect("render dispatcher");
         let status = Command::new("sh")
             .arg("-c")
             .arg(script)
@@ -1086,8 +1456,9 @@ mod tests {
         permissions.set_mode(0o755);
         std::fs::set_permissions(&cachix_hook, permissions).expect("make Cachix hook executable");
 
-        let script = post_build_hook_script(Path::new("true"), Path::new("/tmp/state"), Some(&dir))
-            .expect("render dispatcher");
+        let script =
+            post_build_hook_script(Path::new("true"), Path::new("/tmp/state"), Some(&dir), None)
+                .expect("render dispatcher");
         let status = Command::new("sh")
             .arg("-c")
             .arg(script)
@@ -1114,9 +1485,13 @@ mod tests {
         permissions.set_mode(0o755);
         std::fs::set_permissions(&cachix_hook, permissions).expect("make Cachix hook executable");
 
-        let script =
-            post_build_hook_script(Path::new("false"), Path::new("/tmp/state"), Some(&dir))
-                .expect("render dispatcher");
+        let script = post_build_hook_script(
+            Path::new("false"),
+            Path::new("/tmp/state"),
+            Some(&dir),
+            None,
+        )
+        .expect("render dispatcher");
         let status = Command::new("sh")
             .arg("-c")
             .arg(script)
@@ -1146,5 +1521,182 @@ mod tests {
         assert!(!parse_passive_cleanup(None, Some("false")).unwrap());
         assert!(!parse_passive_cleanup(Some(false), Some("bad")).unwrap());
         assert!(parse_passive_cleanup(None, Some("yes")).is_err());
+    }
+
+    #[test]
+    fn dispatcher_preserves_niks3_failure_and_earlier_precedence() {
+        let dir = std::env::temp_dir().join(format!(
+            "gha-nix-cache-niks3-hook-{}-{}",
+            std::process::id(),
+            epoch_ms()
+        ));
+        std::fs::create_dir(&dir).expect("create niks3 test directory");
+        let hook = dir.join("niks3-hook");
+        std::fs::write(&hook, "#!/bin/sh\nexit 19\n").expect("write niks3-hook");
+        let mut perms = std::fs::metadata(&hook).expect("metadata").permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&hook, perms).expect("chmod niks3-hook");
+
+        let sock = dir.join("daemon.sock");
+        let script_niks3_fail = post_build_hook_script(
+            Path::new("true"),
+            Path::new("/tmp/state"),
+            None,
+            Some(Niks3Hook {
+                bin_dir: &dir,
+                socket: &sock,
+            }),
+        )
+        .expect("render dispatcher");
+        let status = Command::new("sh")
+            .arg("-c")
+            .arg(script_niks3_fail)
+            .status()
+            .expect("run dispatcher");
+        assert_eq!(status.code(), Some(19));
+
+        let script_gha_wins = post_build_hook_script(
+            Path::new("false"),
+            Path::new("/tmp/state"),
+            None,
+            Some(Niks3Hook {
+                bin_dir: &dir,
+                socket: &sock,
+            }),
+        )
+        .expect("render dispatcher");
+        let status = Command::new("sh")
+            .arg("-c")
+            .arg(script_gha_wins)
+            .status()
+            .expect("run dispatcher");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(status.code(), Some(1));
+    }
+
+    #[test]
+    fn niks3_push_mode_and_concurrency_validation() {
+        assert_eq!(parse_niks3_push_mode(None).unwrap(), Niks3PushMode::Built);
+        assert_eq!(
+            parse_niks3_push_mode(Some("")).unwrap(),
+            Niks3PushMode::Built
+        );
+        assert_eq!(
+            parse_niks3_push_mode(Some("built")).unwrap(),
+            Niks3PushMode::Built
+        );
+        assert_eq!(
+            parse_niks3_push_mode(Some("delta")).unwrap(),
+            Niks3PushMode::Delta
+        );
+        assert!(parse_niks3_push_mode(Some("invalid")).is_err());
+
+        assert_eq!(
+            parse_niks3_max_concurrent(None).unwrap(),
+            DEFAULT_NIKS3_MAX_CONCURRENT_UPLOADS
+        );
+        assert_eq!(parse_niks3_max_concurrent(Some("12")).unwrap(), 12);
+        assert!(parse_niks3_max_concurrent(Some("0")).is_err());
+        assert!(parse_niks3_max_concurrent(Some("abc")).is_err());
+    }
+
+    #[test]
+    fn niks3_delta_filters_drv_and_streams_realized_outputs() {
+        let dir = std::env::temp_dir().join(format!(
+            "gha-nix-cache-niks3-delta-{}-{}",
+            std::process::id(),
+            epoch_ms()
+        ));
+        let store = dir.join("store");
+        std::fs::create_dir_all(&store).expect("create fake store");
+
+        let pre_existing = "0000000000000000000000000000000a-preexisting";
+        std::fs::write(store.join(pre_existing), b"old").expect("write pre-existing");
+        let snap = StoreSnapshot::capture(&store).expect("capture pre");
+        let snap_file = dir.join("store-pre.txt");
+        write_snapshot_file(&snap_file, &snap).expect("write snapshot");
+
+        let added_out = "0000000000000000000000000000000b-realized-pkg";
+        let added_drv = "0000000000000000000000000000000c-ignored.drv";
+        std::fs::write(store.join(added_out), b"new").expect("write realized");
+        std::fs::write(store.join(added_drv), b"drv").expect("write drv");
+
+        let recorded_stdin = dir.join("stdin.txt");
+        let mock_niks3 = dir.join("niks3");
+        std::fs::write(
+            &mock_niks3,
+            format!(
+                "#!/bin/sh\ncat > '{}'\nprintf '{{\"path\":\"/nix/store/{added_out}\",\"status\":\"ok\"}}\\n'\n",
+                recorded_stdin.display()
+            ),
+        )
+        .expect("write mock niks3");
+        let mut perms = std::fs::metadata(&mock_niks3)
+            .expect("metadata")
+            .permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&mock_niks3, perms).expect("chmod mock niks3");
+
+        let summary = run_niks3_delta_push(
+            &store,
+            &snap_file,
+            &mock_niks3,
+            "https://push.cache.lab.build",
+            "echo token",
+            16,
+            Duration::from_secs(10),
+        )
+        .expect("delta push succeeds");
+        assert_eq!(
+            summary,
+            Niks3PushSummary {
+                ok: 1,
+                skipped: 0,
+                errors: 0
+            }
+        );
+        let streamed = std::fs::read_to_string(&recorded_stdin).expect("read stdin");
+        assert_eq!(streamed, format!("/nix/store/{added_out}\n"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn niks3_delta_kills_stalled_child_at_deadline() {
+        let dir = std::env::temp_dir().join(format!(
+            "gha-nix-cache-niks3-timeout-{}-{}",
+            std::process::id(),
+            epoch_ms()
+        ));
+        let store = dir.join("store");
+        std::fs::create_dir_all(&store).expect("create fake store");
+        let snap = StoreSnapshot::capture(&store).expect("capture pre");
+        let snap_file = dir.join("store-pre.txt");
+        write_snapshot_file(&snap_file, &snap).expect("write snapshot");
+
+        let added_out = "0000000000000000000000000000000d-stalled-pkg";
+        std::fs::write(store.join(added_out), b"new").expect("write realized");
+
+        let mock_niks3 = dir.join("niks3");
+        std::fs::write(&mock_niks3, "#!/bin/sh\nsleep 30\n").expect("write stalled mock");
+        let mut perms = std::fs::metadata(&mock_niks3)
+            .expect("metadata")
+            .permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&mock_niks3, perms).expect("chmod stalled mock");
+
+        let started = Instant::now();
+        let err = run_niks3_delta_push(
+            &store,
+            &snap_file,
+            &mock_niks3,
+            "https://push.cache.lab.build",
+            "echo token",
+            4,
+            Duration::from_millis(200),
+        )
+        .expect_err("stalled push must time out");
+        assert!(err.to_string().contains("timed out"), "{err:#}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
