@@ -41,6 +41,38 @@ inputs:
     default: "false"
   cachix-bin:
     description: Custom path to the Cachix binary.
+  niks3-server-url:
+    description: >-
+      niks3 server URL (e.g. https://push.cache.lab.build); leave empty to
+      disable niks3. The server's /api/cache-config supplies the substituter
+      URL, public keys, and OIDC audience.
+    default: ""
+  niks3-substituter:
+    description: >-
+      Optional substituter URL override written to nix.conf; defaults to
+      substituter_url from the server's /api/cache-config.
+    default: ""
+  niks3-skip-push:
+    description: >-
+      Set to true to configure the niks3 substituter without pushing. Forced to
+      true for fork and Dependabot pull requests.
+    default: "false"
+  niks3-push-mode:
+    description: >-
+      How paths are pushed to niks3 when pushing is enabled: "built" chains
+      niks3-hook into the post-build-hook dispatcher (locally built paths),
+      while "delta" captures a startup /nix/store snapshot and pushes newly
+      realized (built and substituted) outputs at post-step via niks3 push
+      --stdin.
+    default: "built"
+  niks3-bin:
+    description: >-
+      Optional path to a niks3 binary. Empty uses Mic92/niks3-action's
+      attestation-verified release download.
+    default: ""
+  niks3-max-concurrent-uploads:
+    description: Maximum concurrent NAR uploads for niks3.
+    default: "30"
   passive-retention-days:
     description: >-
       Retention window for passively captured GitHub cache entries; 0 disables
@@ -179,6 +211,15 @@ runs:
         skipAddingSubstituter: ${{ inputs.cachix-skip-adding-substituter }}
         cachixBin: ${{ inputs.cachix-bin || steps.cachix.outputs.bin }}
         useDaemon: ${{ inputs.cachix-skip-push != 'true' && (inputs.cachix-auth-token != '' || inputs.cachix-signing-key != '') }}
+    - id: niks3
+      uses: Mic92/niks3-action@53fc4d8be8e7f3693e1a6be91eede40590b0d1d2 # v1.12.0
+      if: ${{ inputs.niks3-server-url != '' }}
+      with:
+        server-url: ${{ inputs.niks3-server-url }}
+        substituter: ${{ inputs.niks3-substituter }}
+        skip-push: ${{ inputs.niks3-skip-push == 'true' || inputs.niks3-push-mode == 'delta' || (github.event_name == 'pull_request' && (github.event.pull_request.head.repo.fork || github.actor == 'dependabot[bot]')) }}
+        niks3-bin: ${{ inputs.niks3-bin }}
+        max-concurrent-uploads: ${{ inputs.niks3-max-concurrent-uploads }}
     # The child is an ABI-only Node trampoline. Pin it immutably because current
     # Depot runners (2.335.1) predate GitHub's `$/` self-repository syntax
     # (runner >= 2.336.0). The pinned revision probes <daemon-path>/bin for the
@@ -188,6 +229,13 @@ runs:
       env:
         GITHUB_TOKEN: ${{ github.token }}
         GITHUB_REPOSITORY: ${{ github.repository }}
+        GHA_NIX_CACHE_NIKS3_SERVER_URL: ${{ inputs.niks3-server-url }}
+        GHA_NIX_CACHE_NIKS3_PUSH_MODE: ${{ inputs.niks3-push-mode }}
+        GHA_NIX_CACHE_NIKS3_SKIP_PUSH: ${{ inputs.niks3-skip-push == 'true' || (github.event_name == 'pull_request' && (github.event.pull_request.head.repo.fork || github.actor == 'dependabot[bot]')) }}
+        GHA_NIX_CACHE_NIKS3_BIN_DIR: ${{ steps.niks3.outputs.binary-dir }}
+        GHA_NIX_CACHE_NIKS3_AUTH_TOKEN_SCRIPT: ${{ steps.niks3.outputs.auth-token-script }}
+        GHA_NIX_CACHE_NIKS3_SOCKET: ${{ steps.niks3.outputs.socket }}
+        GHA_NIX_CACHE_NIKS3_MAX_CONCURRENT_UPLOADS: ${{ inputs.niks3-max-concurrent-uploads }}
       with:
         daemon-path: ${{ steps.import.outputs.daemon-path }}
         sign-key: ${{ inputs.sign-key }}
