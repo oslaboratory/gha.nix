@@ -8,11 +8,11 @@
         "nixpkgs": "nixpkgs"
       },
       "locked": {
-        "lastModified": 1796233288,
-        "narHash": "sha256-ZSIcRkYzYv5QUPKsdjcdfTI3mSyMgGMd8hDHkD/UDlc=",
+        "lastModified": 1796683166,
+        "narHash": "sha256-bisgjNmj7IRvXWRpyEfB8oGXkaDmwMWHkngd64RB5eA=",
         "owner": "cachix",
         "repo": "cachix",
-        "rev": "8e532fbe7c74e2964883ddac5bb8baf639f30875",
+        "rev": "3303523530469d679d528c8166a93f735df0b565",
         "type": "github"
       },
       "original": {
