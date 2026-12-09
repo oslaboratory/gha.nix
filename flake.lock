@@ -436,11 +436,11 @@
         "treefmt-nix": "treefmt-nix_2"
       },
       "locked": {
-        "lastModified": 1796778348,
-        "narHash": "sha256-SooQj48ZZNLmHYGmtmz2S6R+tP2ZAkVeNq6aCKE8RXA=",
+        "lastModified": 1796799774,
+        "narHash": "sha256-W5iqgNtwtC1g+0/NeLcvs+5sceCZyKjPn53Ep0Vxu+4=",
         "owner": "oslaboratory",
         "repo": "pkgs",
-        "rev": "1b3b774651a0d2a999b30e7c09c7fd9de990ea11",
+        "rev": "295712c6aca99ad7f6c13b96bfec4b12143f510e",
         "type": "github"
       },
       "original": {
