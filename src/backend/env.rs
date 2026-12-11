@@ -30,8 +30,10 @@ impl BackendEnv {
                 "ACTIONS_RUNTIME_TOKEN must not be empty",
             ));
         }
+        // Runner-injected cache proxies (for example Depot's host-bridge cache)
+        // may use cleartext HTTP on non-loopback runner addresses.
         let mut results_url =
-            parse_http_base_url(results_url, true).map_err(|_| INVALID_RESULTS_URL)?;
+            parse_http_base_url(results_url, false).map_err(|_| INVALID_RESULTS_URL)?;
         if !results_url.path().ends_with('/') || results_url.path().ends_with("//") {
             let directory = format!("{}/", results_url.path().trim_end_matches('/'));
             results_url.set_path(&directory);
@@ -86,7 +88,7 @@ impl BackendEnv {
 }
 
 const INVALID_RESULTS_URL: BackendError = BackendError::Config(
-    "ACTIONS_RESULTS_URL must use HTTPS or loopback HTTP without credentials, query or fragment",
+    "ACTIONS_RESULTS_URL must be an HTTP(S) base URL without credentials, query or fragment",
 );
 
 #[derive(Debug, thiserror::Error)]
@@ -163,8 +165,13 @@ mod tests {
     }
 
     #[test]
-    fn cleartext_credentials_require_a_loopback_address() {
-        for endpoint in ["http://127.0.0.2/cache", "http://[::1]/cache"] {
+    fn runner_results_url_accepts_http_proxies_while_external_credentials_require_loopback() {
+        for endpoint in [
+            "http://127.0.0.2/cache",
+            "http://[::1]/cache",
+            "http://localhost:8080/cache",
+            "http://10.0.0.2:8080/cache",
+        ] {
             assert!(BackendEnv::new(endpoint, "token".to_owned()).is_ok());
         }
         for endpoint in ["http://example.com/cache", "http://[::2]/cache"] {

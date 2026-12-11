@@ -37,8 +37,10 @@ jobs:
       - &nix-setup
         uses: ./
         with:
+          extra-conf: &public-cache-conf |
+            extra-substituters = https://cache.lab.build
+            extra-trusted-public-keys = cache.lab.build-1:TIxFyHexST7cUygVSJKhfebT+oRrpJlneVqoFqp0dzc=
           flake: .#gha-nix-cache
-          image: ghcr.io/${{ github.repository }}/cache:latest
           niks3-server-url: https://push.cache.lab.build
           niks3-skip-push: "true"
           otel-endpoint: ${{ vars.OTEL_ENDPOINT }}
@@ -185,9 +187,7 @@ jobs:
           github-token: ""
           diagnostic-endpoint: ""
           summarize: false
-          extra-conf: |
-            extra-substituters = https://cache.lab.build
-            extra-trusted-public-keys = cache.lab.build-1:TIxFyHexST7cUygVSJKhfebT+oRrpJlneVqoFqp0dzc=
+          extra-conf: *public-cache-conf
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: platform-${{ matrix.system }}
@@ -320,8 +320,8 @@ jobs:
       - *checkout
       - uses: ./
         with:
+          extra-conf: *public-cache-conf
           flake: .#gha-nix-cache
-          image: ghcr.io/${{ github.repository }}/cache:latest
           niks3-server-url: https://push.cache.lab.build
           niks3-push-mode: delta
           otel-endpoint: ${{ vars.OTEL_ENDPOINT }}
