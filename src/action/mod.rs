@@ -3,7 +3,6 @@
 mod inputs;
 mod niks3;
 mod nix_conf;
-mod summary;
 
 use std::io;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
@@ -305,7 +304,6 @@ async fn save_post_state(inputs: &StartInputs, state: &StateFile) -> anyhow::Res
     let mut records = vec![
         format!("passive_retention_days={}", inputs.passive_retention_days),
         format!("passive_cleanup={}", inputs.passive_cleanup),
-        format!("summary={}", inputs.summary),
     ];
     if let Some(otel) = &inputs.otel {
         records.extend([
@@ -344,8 +342,7 @@ pub async fn stop(args: &ActionStopArgs) -> anyhow::Result<()> {
     });
     let parent = otel.as_ref().map(|otel| otel.context);
     let mut spans = Vec::new();
-    let mut failed =
-        drain_before_cleanup(daemon.as_ref(), inputs.summary, parent, &mut spans).await;
+    let mut failed = drain_before_cleanup(daemon.as_ref(), parent, &mut spans).await;
     failed |= warn_on_error(
         Registration::undo_saved().await,
         "could not remove Nix registration",
@@ -399,7 +396,6 @@ pub async fn stop(args: &ActionStopArgs) -> anyhow::Result<()> {
 
 async fn drain_before_cleanup(
     daemon: Option<&OwnedDaemon<'_>>,
-    summary_enabled: anyhow::Result<bool>,
     parent: Option<TraceContext>,
     spans: &mut Vec<SpanRecord>,
 ) -> bool {
@@ -441,14 +437,6 @@ async fn drain_before_cleanup(
                 "cache drain left incomplete work"
             );
         }
-        let summary = summary_enabled.and_then(|enabled| {
-            if enabled {
-                summary::write(report)
-            } else {
-                Ok(())
-            }
-        });
-        failed |= warn_on_error(summary, "could not write cache summary");
     }
     failed
 }

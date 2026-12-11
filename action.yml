@@ -69,8 +69,6 @@ inputs:
     description: Optional Ed25519 secret key path for signing cache narinfo.
   state-file:
     description: Optional path for the daemon state file.
-  summary:
-    description: Set to false to disable the cache metrics in the job summary.
   log-level:
     description: Daemon lifecycle log filter. Empty uses the runner's debug setting.
   otel-endpoint:
@@ -144,7 +142,6 @@ runs:
           && github.event.pull_request.head.repo.full_name != github.repository
           && '0' || inputs.passive-retention-days }}
         passive-cleanup: ${{ inputs.passive-cleanup }}
-        summary: ${{ inputs.summary }}
         log-level: ${{ inputs.log-level }}
         otel-endpoint: ${{ inputs.otel-endpoint }}
         otel-token: ${{ inputs.otel-token }}
