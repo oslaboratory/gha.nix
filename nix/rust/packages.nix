@@ -29,7 +29,10 @@
             cargoArtifacts = null;
             pnameSuffix = "-sbom";
             doInstallCargoArtifacts = false;
-            nativeBuildInputs = [ pkgs.cargo-cyclonedx ];
+            nativeBuildInputs = [
+              pkgs.cargo-cyclonedx
+              pkgs.jq
+            ];
             buildPhaseCargoCommand = ''
               cargo cyclonedx --format json --spec-version 1.4 --target ${target}
             '';
@@ -39,7 +42,9 @@
                 echo "expected one Cargo CycloneDX document" >&2
                 exit 1
               fi
-              cp "''${docs[0]}" "$out"
+              hash=$(sha256sum "''${docs[0]}" | cut -c1-32)
+              serial="urn:uuid:''${hash:0:8}-''${hash:8:4}-5''${hash:13:3}-8''${hash:17:3}-''${hash:20:12}"
+              jq --arg serial "$serial" '.serialNumber //= $serial' "''${docs[0]}" > "$out"
             '';
           }
         );

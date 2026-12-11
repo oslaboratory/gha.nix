@@ -268,6 +268,8 @@ jobs:
       - uses: ./
         id: cache
         with:
+          otel-endpoint: ${{ vars.OTEL_ENDPOINT }}
+          otel-token: ${{ secrets.OTEL_TOKEN }}
           state-file: ${{ runner.temp }}/cache-proof/state.json
           passive-cleanup: "false"
       - name: Probe revision-pinned daemon
