@@ -6,12 +6,12 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use anyhow::Context as _;
-use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderValue, USER_AGENT};
+use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderValue, LOCATION, USER_AGENT};
 use reqwest::{Client, Method, Response, StatusCode};
 use serde::de::DeserializeOwned;
 use tokio::time::Instant;
 use tracing_subscriber::EnvFilter;
-use url::Url;
+use url::{Host, Url};
 
 use crate::backend::retry::{RatePacer, RetryPolicy, parse_github_rate_limit, parse_retry_after};
 use crate::backend::{
@@ -25,6 +25,7 @@ const MAX_ERROR_BODY: usize = 4 * 1024;
 
 pub(crate) struct GithubRestClient {
     client: Client,
+    log_blob_client: Client,
     actions: Url,
     authorization: HeaderValue,
 }
@@ -69,6 +70,7 @@ impl GithubRestClient {
         authorization.set_sensitive(true);
         Ok(Self {
             client: http_client()?,
+            log_blob_client: http_client()?,
             actions,
             authorization,
         })
@@ -101,6 +103,63 @@ impl GithubRestClient {
             serde_json::from_slice(&body).map_err(|_| BackendError::Decode(operation))
         })
         .await
+    }
+
+    pub(crate) async fn get_job_logs(
+        &self,
+        job_id: u64,
+        limit: usize,
+        deadline: Instant,
+    ) -> Result<Option<Vec<u8>>, BackendError> {
+        const OPERATION: &str = "reading GitHub job logs";
+        let url = self.url(&["jobs", &job_id.to_string(), "logs"]);
+        retry_rest(deadline, OPERATION, || async {
+            let response = self.request(Method::GET, &url).await?;
+            match response.status() {
+                StatusCode::OK => read_log_body(response, limit).await.map(Some),
+                StatusCode::NOT_FOUND | StatusCode::GONE => Ok(None),
+                StatusCode::MOVED_PERMANENTLY
+                | StatusCode::FOUND
+                | StatusCode::SEE_OTHER
+                | StatusCode::TEMPORARY_REDIRECT
+                | StatusCode::PERMANENT_REDIRECT => {
+                    let url = log_blob_url(&response, self.actions.scheme() == "http")?;
+                    drop(response);
+                    self.read_log_blob(url, limit, deadline).await
+                }
+                _ => Err(rest_error(response, OPERATION).await),
+            }
+        })
+        .await
+    }
+
+    async fn read_log_blob(
+        &self,
+        url: Url,
+        limit: usize,
+        deadline: Instant,
+    ) -> Result<Option<Vec<u8>>, BackendError> {
+        const OPERATION: &str = "downloading GitHub job logs";
+        let budget = deadline.saturating_duration_since(Instant::now());
+        if budget.is_zero() {
+            return Err(BackendError::Timeout(OPERATION));
+        }
+        // A fresh request carries no API headers. The client also refuses any further redirect.
+        let response = self
+            .log_blob_client
+            .get(url)
+            .timeout(budget.min(REQUEST_BUDGET))
+            .send()
+            .await?;
+        match response.status() {
+            StatusCode::OK => read_log_body(response, limit).await.map(Some),
+            StatusCode::NOT_FOUND | StatusCode::GONE => Ok(None),
+            status => Err(BackendError::HttpStatus {
+                operation: OPERATION,
+                status,
+                retry_after: parse_retry_after(response.headers(), SystemTime::now()),
+            }),
+        }
     }
 
     pub(crate) async fn delete_cache(
@@ -145,6 +204,58 @@ impl GithubRestClient {
             .send()
             .await?)
     }
+}
+
+fn log_blob_url(response: &Response, allow_loopback_http: bool) -> Result<Url, BackendError> {
+    let invalid = BackendError::InvalidHeader("Location");
+    let Some(url) = response
+        .headers()
+        .get(LOCATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| Url::parse(value).ok())
+    else {
+        return Err(invalid);
+    };
+    let trusted_transport = match (url.scheme(), url.host()) {
+        ("https", Some(_)) => true,
+        ("http", Some(Host::Ipv4(addr))) => allow_loopback_http && addr.is_loopback(),
+        ("http", Some(Host::Ipv6(addr))) => allow_loopback_http && addr.is_loopback(),
+        _ => false,
+    };
+    if trusted_transport
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.fragment().is_none()
+    {
+        Ok(url)
+    } else {
+        Err(invalid)
+    }
+}
+
+async fn read_log_body(mut response: Response, limit: usize) -> Result<Vec<u8>, BackendError> {
+    let capacity = response
+        .content_length()
+        .and_then(|length| usize::try_from(length).ok())
+        .unwrap_or_default()
+        .min(limit);
+    let mut body = Vec::with_capacity(capacity);
+    while let Some(chunk) = response.chunk().await? {
+        let remaining = limit - body.len();
+        let take = remaining.min(chunk.len());
+        let needed = body.len() + take;
+        if needed > body.capacity() {
+            let capacity = body.capacity().saturating_mul(2).max(needed).min(limit);
+            body.reserve_exact(capacity - body.len());
+        }
+        body.extend_from_slice(&chunk[..take]);
+        if take < chunk.len() {
+            let last_line = body.iter().rposition(|byte| *byte == b'\n');
+            body.truncate(last_line.map_or(0, |index| index + 1));
+            break;
+        }
+    }
+    Ok(body)
 }
 
 fn valid_repository_segment(value: &str) -> bool {
@@ -432,6 +543,40 @@ mod tests {
             assert!(request.starts_with("GET /api/v3/repos/owner/repo/actions/jobs/7 "));
             assert!(request.contains("authorization: Bearer test-token"));
             assert!(request.contains(&format!("user-agent: {PRODUCT_USER_AGENT}")));
+        }
+    }
+
+    #[tokio::test]
+    async fn job_logs_retry_without_truncating_a_body_at_the_exact_limit() {
+        use crate::backend::test_http::{json_reply, serve};
+        use tokio::net::TcpListener;
+        use tokio::time::timeout;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let api = GithubRestClient::new("test-token", "owner/repo", &base).unwrap();
+        let logs = "first\nlast";
+        let server = tokio::spawn(async move {
+            let limited = b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\n\
+                Content-Length: 0\r\nConnection: close\r\n\r\n";
+            let success = json_reply("200 OK", logs);
+            let missing = json_reply("404 Not Found", "");
+            serve(listener, &[limited, success.as_bytes(), missing.as_bytes()]).await
+        });
+        let budget = Duration::from_secs(2);
+        let deadline = Instant::now() + budget;
+        let body = api.get_job_logs(7, logs.len(), deadline).await.unwrap();
+        assert_eq!(body.as_deref(), Some(logs.as_bytes()));
+        assert_eq!(
+            api.get_job_logs(8, logs.len(), deadline).await.unwrap(),
+            None
+        );
+        let requests = timeout(budget, server).await.unwrap().unwrap();
+        for (job, request) in [7, 7, 8].into_iter().zip(requests) {
+            assert!(
+                request.starts_with(&format!("GET /repos/owner/repo/actions/jobs/{job}/logs "))
+            );
+            assert!(request.contains("authorization: Bearer test-token"));
         }
     }
 }

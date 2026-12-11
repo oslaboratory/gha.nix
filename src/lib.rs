@@ -92,7 +92,7 @@ pub enum Command {
         #[arg(long)]
         step: Option<String>,
     },
-    /// Export the GitHub workflow, jobs, and completed steps.
+    /// Export workflow traces, redacted job logs, and metrics.
     TraceRun(TraceRunArgs),
 }
 
@@ -198,6 +198,9 @@ pub struct ActionStopArgs {
 
 #[derive(Debug, Args)]
 pub struct TraceRunArgs {
+    /// Skip downloading and exporting GitHub job logs.
+    #[arg(long)]
+    no_logs: bool,
     #[command(flatten)]
     otel: OtelArgs,
 }
@@ -254,6 +257,6 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
             println!("{}", otel::github_traceparent(step.as_deref())?);
             Ok(())
         }
-        Command::TraceRun(args) => otel::trace_run(args.otel).await,
+        Command::TraceRun(args) => otel::trace_run(args.otel, args.no_logs).await,
     }
 }

@@ -1,9 +1,10 @@
 //! OTLP/HTTP JSON values and resource enrichment.
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::fmt;
 use std::ops::Range;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use serde::{Serialize, Serializer};
 use serde_json::{Value, json};
@@ -13,6 +14,7 @@ use crate::daemon::report::{DaemonReport, LATENCY_BUCKETS, LatencyStats};
 use crate::github::env_value;
 
 use super::context::{SpanId, TraceContext, TraceId, check_run_id};
+use super::logs::SecretRedactor;
 
 pub(crate) const SERVICE_NAME: &str = "gha-nix-cache";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -57,6 +59,12 @@ impl KeyValue {
             value: AnyValue::Double(value),
         }
     }
+
+    pub(super) fn redact(&mut self, redactor: &SecretRedactor) {
+        if let AnyValue::Text(text) = &mut self.value {
+            redactor.redact_text(text);
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -75,6 +83,8 @@ pub enum SpanStatus {
 #[derive(Serialize)]
 struct Status {
     code: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    message: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -116,8 +126,24 @@ impl SpanRecord {
             kind: kind as u8,
             start_time_unix_nano: time_ns.start,
             end_time_unix_nano: time_ns.end.max(time_ns.start),
-            status: Status { code: status as u8 },
+            status: Status {
+                code: status as u8,
+                message: None,
+            },
             attributes,
+        }
+    }
+
+    #[must_use]
+    pub fn with_status_message(mut self, message: String) -> Self {
+        self.status.message = Some(message);
+        self
+    }
+
+    pub(super) fn redact(&mut self, redactor: &SecretRedactor) {
+        redactor.redact_text(&mut self.name);
+        for attribute in &mut self.attributes {
+            attribute.redact(redactor);
         }
     }
 
@@ -165,8 +191,45 @@ impl StartedSpan {
 
 #[derive(Clone, Copy)]
 pub enum Severity {
+    Debug,
+    Info,
     Warn,
     Error,
+}
+
+impl Severity {
+    const fn fields(self) -> (u8, &'static str) {
+        match self {
+            Self::Debug => (5, "DEBUG"),
+            Self::Info => (9, "INFO"),
+            Self::Warn => (13, "WARN"),
+            Self::Error => (17, "ERROR"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct LogSeverityCounts {
+    counts: [u64; 4],
+}
+
+impl LogSeverityCounts {
+    pub(super) fn record(&mut self, severity: Severity) {
+        self.counts[severity as usize] += 1;
+    }
+
+    pub(super) fn nonzero(self) -> impl Iterator<Item = (&'static str, u64)> {
+        [
+            Severity::Debug,
+            Severity::Info,
+            Severity::Warn,
+            Severity::Error,
+        ]
+        .into_iter()
+        .zip(self.counts)
+        .filter(|(_, count)| *count != 0)
+        .map(|(severity, count)| (severity.fields().1, count))
+    }
 }
 
 #[derive(Serialize)]
@@ -190,22 +253,30 @@ impl LogRecord {
         context: TraceContext,
         severity: Severity,
         message: &'static str,
+        attributes: Vec<KeyValue>,
+    ) -> Self {
+        Self::at(context, unix_nanos(), severity, message, attributes)
+    }
+
+    #[must_use]
+    pub fn at(
+        context: TraceContext,
+        time_unix_nano: u64,
+        severity: Severity,
+        message: impl Into<Cow<'static, str>>,
         mut attributes: Vec<KeyValue>,
     ) -> Self {
-        let (severity_number, severity_text) = match severity {
-            Severity::Warn => (13, "WARN"),
-            Severity::Error => (17, "ERROR"),
-        };
+        let (severity_number, severity_text) = severity.fields();
         // Better Stack uses these attributes to correlate logs with traces.
         attributes.extend([
             KeyValue::text("span.trace_id", context.trace_id.to_string()),
             KeyValue::text("span.span_id", context.span_id.to_string()),
         ]);
         Self {
-            time_unix_nano: unix_nanos(),
+            time_unix_nano,
             severity_number,
             severity_text,
-            body: AnyValue::Text(Cow::Borrowed(message)),
+            body: AnyValue::Text(message.into()),
             trace_id: context.trace_id,
             span_id: context.span_id,
             flags: u8::from(context.sampled),
@@ -451,6 +522,172 @@ pub(super) fn signal_payload(
             }],
         }],
     })
+}
+
+pub struct WorkflowMetrics<'a> {
+    pub name: &'a str,
+    pub result: Option<&'a str>,
+    pub trigger: Option<&'a str>,
+    pub duration_ns: u64,
+    pub jobs: Vec<WorkflowJobMetrics<'a>>,
+}
+
+pub struct WorkflowJobMetrics<'a> {
+    pub name: &'a str,
+    pub result: Option<&'a str>,
+    pub worker_group: Option<&'a str>,
+    pub completed: bool,
+    pub duration_ns: Option<u64>,
+    pub queue_duration_ns: Option<u64>,
+    pub steps: Vec<WorkflowStepMetrics<'a>>,
+    pub log_lines: Option<LogSeverityCounts>,
+}
+
+pub struct WorkflowStepMetrics<'a> {
+    pub name: &'a str,
+    pub result: Option<&'a str>,
+    pub duration_ns: u64,
+}
+
+#[must_use]
+pub fn workflow_metrics_payload(
+    summary: &WorkflowMetrics<'_>,
+    resource_attrs: &[KeyValue],
+    start_ns: u64,
+    now_ns: u64,
+) -> Value {
+    let now = now_ns.max(start_ns).to_string();
+    let start = start_ns.to_string();
+    let mut job_durations = Vec::with_capacity(summary.jobs.len());
+    let mut queue_durations = Vec::with_capacity(summary.jobs.len());
+    let mut step_durations = Vec::new();
+    let mut job_counts = BTreeMap::<_, u64>::new();
+    let mut log_counts = Vec::new();
+    for job in &summary.jobs {
+        let job_attrs = [
+            ("cicd.pipeline.task.name", Some(job.name)),
+            ("cicd.pipeline.task.run.result", job.result),
+            ("cicd.worker.group", job.worker_group),
+        ];
+        if job.completed {
+            *job_counts
+                .entry(job.result.unwrap_or("unknown"))
+                .or_default() += 1;
+            if let Some(duration) = job.duration_ns {
+                job_durations.push(duration_point(duration, &now, &job_attrs));
+            }
+        }
+        if let Some(duration) = job.queue_duration_ns {
+            queue_durations.push(duration_point(duration, &now, &job_attrs));
+        }
+        for step in &job.steps {
+            step_durations.push(duration_point(
+                step.duration_ns,
+                &now,
+                &[
+                    ("cicd.pipeline.task.name", Some(step.name)),
+                    ("github.job.name", Some(job.name)),
+                    ("cicd.pipeline.task.run.result", step.result),
+                ],
+            ));
+        }
+        if let Some(counts) = job.log_lines {
+            log_counts.extend(counts.nonzero().map(|(severity, count)| {
+                count_point(
+                    count,
+                    &start,
+                    &now,
+                    &[
+                        ("cicd.pipeline.task.name", Some(job.name)),
+                        ("log.severity", Some(severity)),
+                    ],
+                )
+            }));
+        }
+    }
+    let run_duration = vec![duration_point(
+        summary.duration_ns,
+        &now,
+        &[
+            ("cicd.pipeline.name", Some(summary.name)),
+            ("cicd.pipeline.result", summary.result),
+            ("cicd.pipeline.trigger", summary.trigger),
+        ],
+    )];
+    let task_counts = job_counts
+        .into_iter()
+        .map(|(result, count)| {
+            count_point(
+                count,
+                &start,
+                &now,
+                &[("cicd.pipeline.task.run.result", Some(result))],
+            )
+        })
+        .collect();
+    let metrics = [
+        gauge_metric("cicd.pipeline.run.duration", run_duration),
+        gauge_metric("cicd.pipeline.task.duration", job_durations),
+        gauge_metric("cicd.pipeline.task.queue_duration", queue_durations),
+        gauge_metric("cicd.pipeline.step.duration", step_durations),
+        sum_metric("cicd.pipeline.task.count", "{job}", task_counts),
+        sum_metric("cicd.pipeline.task.log_lines", "{line}", log_counts),
+    ];
+    let metrics: Vec<_> = metrics.into_iter().flatten().collect();
+    signal_payload(
+        "resourceMetrics",
+        "scopeMetrics",
+        "metrics",
+        &metrics,
+        resource_attrs,
+    )
+}
+
+fn metric_attributes(attrs: &[(&str, Option<&str>)]) -> Vec<Value> {
+    attrs
+        .iter()
+        .filter_map(|(key, text)| {
+            text.map(|text| json!({"key": key, "value": {"stringValue": text}}))
+        })
+        .collect()
+}
+
+fn duration_point(duration_ns: u64, time: &str, attrs: &[(&str, Option<&str>)]) -> Value {
+    json!({
+        "attributes": metric_attributes(attrs),
+        "timeUnixNano": time,
+        "asDouble": Duration::from_nanos(duration_ns).as_secs_f64(),
+    })
+}
+
+fn count_point(count: u64, start: &str, time: &str, attrs: &[(&str, Option<&str>)]) -> Value {
+    json!({
+        "attributes": metric_attributes(attrs),
+        "startTimeUnixNano": start,
+        "timeUnixNano": time,
+        "asInt": count.to_string(),
+    })
+}
+
+fn gauge_metric(name: &str, points: Vec<Value>) -> Option<Value> {
+    if points.is_empty() {
+        return None;
+    }
+    let mut metric = json!({ "name": name, "unit": "s", "gauge": {} });
+    metric["gauge"]["dataPoints"] = Value::Array(points);
+    Some(metric)
+}
+
+fn sum_metric(name: &str, unit: &str, points: Vec<Value>) -> Option<Value> {
+    if points.is_empty() {
+        return None;
+    }
+    let mut metric = json!({
+        "name": name, "unit": unit,
+        "sum": { "aggregationTemporality": 2, "isMonotonic": true },
+    });
+    metric["sum"]["dataPoints"] = Value::Array(points);
+    Some(metric)
 }
 
 #[must_use]
