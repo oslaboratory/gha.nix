@@ -7,612 +7,368 @@ on:
   pull_request:
   workflow_dispatch:
 
-# Default to read-only; jobs opt into the extra scopes they actually need.
-# packages: read is fleet-wide: every job's nix-setup pulls the cache
-# artifact from ghcr.io, and a token without it gets 403 -- which the
-# resolve step must treat as never-published (bootstrap), silently
-# skipping the cache.
 permissions:
+  actions: read
   contents: read
   packages: read
-
 concurrency:
   group: delivery-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
-# Every run step executes inside the flake devshell, so CI shares the exact
-# pinned toolchain (grype, syft, gh, cargo, ...) as local development.
 defaults:
   run:
-    shell: nix develop --command bash -eo pipefail {0}
+    shell: bash
+
+env:
+  NIX_CONFIG: allow-import-from-derivation = false
 
 jobs:
-  # Inference stage: enumerate what to run straight from the flake, so new
-  # crates/checks are picked up automatically with no hand-kept lists.
-  #   - checks:   every non-redundant `checks.<system>.<name>`, run once on
-  #               aarch64-linux; pre-commit already executes treefmt.
-  #   - packages: deliverable packages (expose a main program), built and
-  #               shipped per system on each platform's Depot runner.
-  prepare:
-    # -4: eval-only (nix eval + substituter cache queries, no builds).
-    runs-on: depot-ubuntu-24.04-4
-    permissions:
-      contents: read
-      packages: read
-      actions: write # passive-cache REST deletion
-    outputs:
-      checks: ${{ steps.prepare.outputs.checks }}
-      packages: ${{ steps.prepare.outputs.packages }}
+  checks:
+    runs-on: >-
+      ${{ (github.event.repository.fork
+      || ((github.event_name == 'pull_request' || github.event_name == 'pull_request_target')
+      && github.event.pull_request.head.repo.full_name != github.repository))
+      && 'ubuntu-24.04' || 'depot-ubuntu-24.04-8' }}
     steps:
       - &checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      # The flake's pkgs input is the private Fabric package authority; only a
-      # Fabric Packages App installation token can read its source.
-      - &app-token
-        id: fabric-packages
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          client-id: ${{ vars.FABRIC_PACKAGES_APP_ID }}
-          private-key: ${{ secrets.FABRIC_PACKAGES_PRIVATE_KEY }}
-          owner: oslaboratory
-          repositories: pkgs
-          permission-contents: read
+          persist-credentials: false
       - &nix-setup
         uses: ./
         with:
-          extra-conf: |
-            access-tokens = github.com=${{ steps.fabric-packages.outputs.token }}
-          # Normal delivery consumes the last known-good artifact so the daemon
-          # is available before builds; verify-published below exercises this
-          # commit's immutable artifact after publication completes.
-          image: ghcr.io/oslaboratory/gha.nix/cache:latest
           flake: .#gha-nix-cache
-          # The class-aware daemon keeps cache outcomes nonfatal; the scheduled
-          # retention workflow owns passive entry eviction.
+          image: ghcr.io/${{ github.repository }}/cache:latest
+          niks3-server-url: https://push.cache.lab.build
+          niks3-skip-push: "true"
+          otel-endpoint: ${{ vars.OTEL_ENDPOINT }}
+          otel-token: ${{ secrets.OTEL_TOKEN }}
           passive-cleanup: "false"
-          # The organization cache is private; fork and Dependabot PRs have no secret.
-          cachix-name: ${{ secrets.CACHIX_AUTH_TOKEN != '' && 'osventuresllc' || '' }}
-          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
-          # Probe the locked nix-eval-jobs package without realizing the full
-          # project devshell. This checks config compatibility only; the prepare
-          # command below still runs after the cache daemon starts and therefore
-          # performs cache-aware derivation queries.
-          probe-with: nix run --inputs-from . pkgs#nix-eval-jobs -- --expr {}
-      - id: prepare
+      - name: Build flake checks
+        run: nix shell --no-update-lock-file .#ci-tools --command bash .github/scripts/checks.sh
+      - name: Link test reports
         run: |
-          # Cache-aware checks matrix. nix-eval-jobs' embedded libnix reported
-          # false misses for this localhost substituter (run 31520207516 then
-          # substituted the same outputs), so use it only for one-pass evaluation
-          # and ask the installed Nix directly whether every output is in gha-nix-cache.
-          # Coverage always runs because its Code Quality upload is a per-run side
-          # effect. Eval-error lines have no outputs and therefore stay in the matrix.
-          cache_url=$(nix config show --json \
-            | jq -er '[.substituters.value[] | select(startswith("http://127.0.0.1:"))][0]')
-          checks_json=$(
-            nix-eval-jobs --flake '.#checks.aarch64-linux' \
-              | while IFS= read -r check; do
-                  attr=$(jq -r '.attr' <<<"$check")
-                  [[ "$attr" == treefmt ]] && continue
-                  cached=false
-                  if [[ "$attr" != coverage ]]; then
-                    mapfile -t outputs < <(jq -r '.outputs[]? // empty' <<<"$check")
-                    if (( ${#outputs[@]} > 0 )) \
-                      && nix path-info --store "$cache_url" "${outputs[@]}" >/dev/null 2>&1; then
-                      cached=true
-                    fi
-                  fi
-                  if [[ "$cached" != true ]]; then
-                    jq -cn --arg attr "checks.aarch64-linux.$attr" \
-                      '{runner: "depot-ubuntu-24.04-arm-8", attr: $attr}'
-                  fi
-                done \
-              | jq -sc '{include: .}'
-          )
-          if ! jq -e '[.include[].attr] | index("checks.aarch64-linux.coverage") != null' <<<"$checks_json" >/dev/null; then
-            echo "::error::coverage check missing from matrix"
-            exit 1
-          fi
-          echo "checks=$checks_json" >>"$GITHUB_OUTPUT"
-          # Package jobs have external per-run side effects -- closure artifacts,
-          # SARIF, dependency snapshots, and signed attestations -- that a cached
-          # Nix output cannot preserve. Always schedule every package; `nix build`
-          # still substitutes cached outputs, so expensive build work is reused.
-          packages_json=$(nix eval --impure --json --expr '
-            let
-              flake = builtins.getFlake (toString ./.);
-              runners = {
-                # -8: warm-cache builds are substitution-bound, not compile-bound.
-                "x86_64-linux" = "depot-ubuntu-24.04-8";
-                "aarch64-linux" = "depot-ubuntu-24.04-arm-8";
-                "aarch64-darwin" = "depot-macos-latest";
-              };
-              isDrv = x: builtins.isAttrs x && (x.type or "") == "derivation";
-              forSys =
-                sys:
-                let
-                  pkgs = flake.packages.${sys} or { };
-                  hasBin = name: (pkgs.${name}.meta.mainProgram or null) != null;
-                  scOf = name: pkgs.${name}.supply-chain or { };
-                in
-                map (name: {
-                  inherit name;
-                  system = sys;
-                  runner = runners.${sys};
-                  security = {
-                    sbom = isDrv ((scOf name).sbom.cdx or null);
-                    provenance = isDrv ((scOf name).provenance or null);
-                  };
-                }) (builtins.filter hasBin (builtins.attrNames pkgs));
-            in
-            { include = builtins.concatMap forSys (builtins.attrNames (flake.packages or { })); }
-          ')
-          echo "packages=$packages_json" >>"$GITHUB_OUTPUT"
-          if ! jq -e '(.include | length) > 0' <<<"$packages_json" >/dev/null; then
-            echo "::error::no deliverable packages discovered"
-            exit 1
-          fi
+          nix build --no-update-lock-file .#checks.x86_64-linux.coverage --out-link "$RUNNER_TEMP/coverage"
+          nix build --no-update-lock-file .#checks.x86_64-linux.docs --out-link "$RUNNER_TEMP/docs"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage
+          path: ${{ runner.temp }}/coverage/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: docs
+          path: ${{ runner.temp }}/docs/
+          if-no-files-found: error
 
-  # All flake checks (clippy, test, coverage, fmt, ...), one job per
-  # check, run once on canonical aarch64-linux (the arm Depot runner).
-  checks:
-    needs: prepare
-    runs-on: ${{ matrix.runner }}
+  build:
+    runs-on: >-
+      ${{ (github.event.repository.fork
+      || ((github.event_name == 'pull_request' || github.event_name == 'pull_request_target')
+      && github.event.pull_request.head.repo.full_name != github.repository))
+      && matrix.github-runner || matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix: &platforms
+        include:
+          - system: x86_64-linux
+            runner: depot-ubuntu-24.04-8
+            github-runner: ubuntu-24.04
+          - system: aarch64-linux
+            runner: depot-ubuntu-24.04-arm-8
+            github-runner: ubuntu-24.04-arm
+          - system: aarch64-darwin
+            runner: depot-macos-latest
+            github-runner: macos-15
+    steps:
+      - *checkout
+      - *nix-setup
+      - name: Assemble OCI layout and SBOM
+        run: |
+          destination="$RUNNER_TEMP/platform"
+          mkdir -p "$destination"
+          nix run --no-update-lock-file .#pack-platform -- "$destination/layout"
+          sbom=$(nix build --no-update-lock-file --no-link --print-out-paths .#gha-nix-cache.sbom)
+          cp "$sbom" "$destination/sbom.cdx.json"
+      - name: Gate the shipped SBOM
+        id: scan
+        run: |
+          nix shell --no-update-lock-file .#ci-tools --command grype \
+            "sbom:$RUNNER_TEMP/platform/sbom.cdx.json" --fail-on high -o sarif > "$RUNNER_TEMP/grype.sarif"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() && steps.scan.outcome != 'skipped' }}
+        with:
+          name: grype-${{ matrix.system }}
+          path: ${{ runner.temp }}/grype.sarif
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        with:
+          name: platform-${{ matrix.system }}
+          path: ${{ runner.temp }}/platform/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  upload-sarif:
+    # The scan gates delivery even when a repository does not enable code scanning.
+    if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.CODE_SCANNING == 'true' }}
+    needs: build
+    runs-on: &small-linux-runner >-
+      ${{ (github.event.repository.fork
+      || ((github.event_name == 'pull_request' || github.event_name == 'pull_request_target')
+      && github.event.pull_request.head.repo.full_name != github.repository))
+      && 'ubuntu-24.04' || 'depot-ubuntu-24.04-4' }}
     permissions:
       contents: read
-      code-quality: write # coverage upload (only the coverage entry uses it)
-      pull-requests: read # push-event PR lookup by the upload action
-      packages: read # nix-setup pulls the cache artifact from ghcr.io
-      actions: write # passive-cache REST deletion
+      security-events: write
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.prepare.outputs.checks) }}
+      matrix: *platforms
     steps:
       - *checkout
-      - *app-token
-      - *nix-setup
-      # A check passes iff its derivation builds: the tool (clippy, test,
-      # ...) runs inside the build, exactly as `nix flake check` realises it.
-      - name: ${{ matrix.attr }}
-        run: nix build ".#${{ matrix.attr }}" --out-link result-check --print-build-logs
-      # Coverage and docs are the only checks whose outputs are worth publishing.
-      # Add future report-producing checks to this explicit allowlist.
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        if: matrix.attr == 'checks.aarch64-linux.coverage' || matrix.attr == 'checks.aarch64-linux.docs'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: ${{ matrix.attr }}
-          path: result-check/
-          if-no-files-found: ignore
-      # The coverage check already produced cobertura.xml above; upload it to
-      # GitHub Code Quality from here instead of rebuilding it in a separate job.
-      # Code Quality rejects uploads that are neither for the default branch
-      # nor tied to a PR number (observed HTTP 400), so gate to main pushes
-      # and same-repo pull_request events; merge_group and fork PRs stay
-      # excluded by construction of that whitelist.
-      - name: Upload coverage to GitHub Code Quality
-        if: matrix.attr == 'checks.aarch64-linux.coverage' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))
-        uses: actions/upload-code-coverage@2b21a77928be8d5168c2b9581a67f2adbebacc52 # v1
+          name: grype-${{ matrix.system }}
+          path: ${{ runner.temp }}/scan
+      - uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
         with:
-          file: result-check/cobertura.xml
-          language: Rust
-          label: code-coverage/llvm-cov
+          sarif_file: ${{ runner.temp }}/scan/grype.sarif
+          category: gha-nix-cache-supply-chain/${{ matrix.system }}
 
-  # One job per shippable package per system: build it and enforce its complete
-  # Fabric supply-chain surface together. SBOMs, provenance, reproducibility
-  # verification, vulnerability scan and gate, dependency snapshot, and signed
-  # attestation all describe the exact canonical artifact. Platform-independent
-  # dependency submission is gated to one system to avoid duplicates.
-  packages:
-    needs: prepare
-    runs-on: ${{ matrix.runner }}
-    permissions:
-      contents: write # dependency-graph snapshot submission
-      id-token: write # OIDC for signed attestations
-      attestations: write # actions/attest-build-provenance
-      artifact-metadata: write # attest storage records for the attested subjects
-      security-events: write # code-scanning SARIF upload
-      actions: write # passive-cache REST deletion; codeql reads workflow-run metadata
-      packages: read # nix-setup pulls the cache artifact from ghcr.io
-    env:
-      GITHUB_TOKEN: ${{ github.token }}
-    strategy:
-      fail-fast: false
-      matrix: ${{ fromJSON(needs.prepare.outputs.packages) }}
-    steps:
-      - *checkout
-      - *app-token
-      - *nix-setup
-
-      # Ship the package as a portable, self-contained nix-store closure export
-      # (`nix-store --export` of the full reference graph, xz-compressed) instead
-      # of the raw `result` symlink dir. A consumer re-imports it byte-identically
-      # via `xz -d | nix-store --import`, the same format produced in nix-setup.
-      # The `result-pkg` symlink is kept around for the attestation step below.
-      - name: Build ${{ matrix.name }}
-        run: |
-          nix build ".#packages.${{ matrix.system }}.${{ matrix.name }}" --out-link result-pkg
-          nix-store --export $(nix-store -qR result-pkg) | xz -T0 >"${{ matrix.name }}-${{ matrix.system }}.closure.xz"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: ${{ matrix.name }}-${{ matrix.system }}
-          path: ${{ matrix.name }}-${{ matrix.system }}.closure.xz
-
-      # The SBOM bundles a nix closure SBOM (platform-specific), so build and
-      # upload it per system.
-      - name: Build ${{ matrix.name }} SBOM
-        if: matrix.security.sbom
-        run: nix build ".#packages.${{ matrix.system }}.${{ matrix.name }}.supply-chain.sbom.cdx" --out-link result-sbom
-      - if: matrix.security.sbom
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: ${{ matrix.name }}-sbom-${{ matrix.system }}
-          path: result-sbom
-
-      - name: Build ${{ matrix.name }} SPDX SBOM
-        if: matrix.security.sbom
-        run: nix build ".#packages.${{ matrix.system }}.${{ matrix.name }}.supply-chain.sbom.spdx" --out-link result-sbom-spdx
-      - if: matrix.security.sbom
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: ${{ matrix.name }}-sbom-spdx-${{ matrix.system }}
-          path: result-sbom-spdx
-
-      - name: Build ${{ matrix.name }} provenance
-        if: matrix.security.provenance
-        run: nix build ".#packages.${{ matrix.system }}.${{ matrix.name }}.supply-chain.provenance" --out-link result-prov
-      - if: matrix.security.provenance
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: ${{ matrix.name }}-provenance-${{ matrix.system }}
-          path: result-prov
-
-      - name: Verify ${{ matrix.name }} reproducibility evidence
-        if: matrix.security.provenance
-        run: nix run ".#packages.${{ matrix.system }}.${{ matrix.name }}.supply-chain.verify" -- --fail-on-differed verify.json
-      - if: matrix.security.provenance
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: ${{ matrix.name }}-verify-${{ matrix.system }}
-          path: verify.json
-
-      # Scan every platform's SBOM.
-      # The scan runs as the package's own `supply-chain.scan` app so every SBOM path
-      # is resolved inside Nix; YAML never reconstructs a store-known filename.
-      # The app stamps `runs[0].automationDetails.id` as `<sarif.category>/<system>/`
-      # (for example `gha-nix-cache-supply-chain/x86_64-linux/`),
-      # and code scanning files the upload under that stamped id,
-      # so each matrix leg owns its own category and no leg closes another's alerts.
-      # upload-sarif keeps a stamped id over its `category` input, so the step passes none.
-      - name: Vulnerability scan ${{ matrix.name }} (SARIF)
-        if: matrix.security.sbom
-        run: nix run ".#packages.${{ matrix.system }}.${{ matrix.name }}.supply-chain.scan" -- grype.sarif
-      - if: matrix.security.sbom
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: ${{ matrix.name }}-sarif-${{ matrix.system }}
-          path: grype.sarif
-      - if: matrix.security.sbom
-        uses: github/codeql-action/upload-sarif@6f2ac81f5cd81fe351a197ba0b00d91d03cd2aee # v4
-        with:
-          sarif_file: grype.sarif
-
-      # Preserve the scanner's original SARIF before enforcing policy, then
-      # retain the gate document as separate evidence.
-      - name: Enforce ${{ matrix.name }} vulnerability policy
-        if: matrix.security.sbom
-        run: nix run ".#packages.${{ matrix.system }}.${{ matrix.name }}.supply-chain.gate" -- grype-gate.sarif
-      - if: matrix.security.sbom
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: ${{ matrix.name }}-gate-${{ matrix.system }}
-          path: grype-gate.sarif
-
-      # Submit the merged cargo plus Nix-closure dependency graph from the
-      # canonical Linux package. The fabric submit app reads GITHUB_SHA/REF, so
-      # same-repository PRs override them to their immutable head commit and
-      # organization policy evaluates the PR; fork PRs stay read-only.
-      - name: Submit ${{ matrix.name }} dependency snapshot
-        if: matrix.security.sbom && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && matrix.system == 'x86_64-linux' && matrix.name == 'gha-nix-cache'
-        env:
-          GITHUB_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
-          GITHUB_REF: ${{ github.event_name == 'pull_request' && format('refs/heads/{0}', github.event.pull_request.head.ref) || github.ref }}
-        run: |
-          nix run ".#packages.${{ matrix.system }}.${{ matrix.name }}.supply-chain.reports.github.submit"
-
-      # The canonical package is PGO-optimized; this attestation covers the
-      # shipped (PGO) binaries directly.
-      - name: Attest ${{ matrix.name }} build provenance
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
-        with:
-          # Attest every executable installed by the package (glob expanded by
-          # the action), so multi-binary packages are fully covered.
-          subject-path: result-pkg/bin/*
-
-  # This small native lane verifies GitHub's runner environment and cache
-  # endpoint independently of Depot's transparent cache proxy.
   github-runner:
-    needs: prepare
     runs-on: ubuntu-24.04
-    permissions:
-      contents: read
-      packages: read
-      actions: write # passive-cache REST deletion
     steps:
       - *checkout
-      - *app-token
       - *nix-setup
-      # Actionlint already runs inside the pre-commit derivation; do not repeat it
-      # after paying for this runner solely to exercise the cache endpoint.
-      # This lane proves the native GitHub-hosted cache transport, not upload
-      # capacity. GitHub's shared cache service may rate-limit a cold passive
-      # backlog; cache outcomes are nonfatal in the class-aware daemon, so
-      # transient quota pressure cannot make this observational probe flaky.
       - name: Probe cache daemon
         run: gha-nix-cache status
 
-  # Single fixed status check that aggregates the dynamic check/package matrices.
-  # The matrix job names vary per run, so branch protection (and Renovate's
-  # CI-gated automerge) should require *this* job instead.
   gate:
     if: always()
-    needs: [prepare, checks, packages, github-runner]
-    runs-on: depot-ubuntu-22.04 # smallest runner; just inspects job results
+    needs: [checks, build, github-runner]
+    runs-on: *small-linux-runner
+    permissions: {}
     steps:
-      # No checkout/nix here, so override the default nix-develop shell.
-      - name: Require all matrix jobs to have succeeded
-        shell: bash
+      - name: Require checks, platform builds, and native smoke
+        env:
+          CHECKS: ${{ needs.checks.result }}
+          BUILD: ${{ needs.build.result }}
+          NATIVE_SMOKE: ${{ needs.github-runner.result }}
         run: |
-          # A failed prepare skips every dependent job. Every dependency has a
-          # guaranteed non-empty matrix or fixed runner and therefore must succeed.
-          for fixed in \
-            "prepare:${{ needs.prepare.result }}" \
-            "checks:${{ needs.checks.result }}" \
-            "packages:${{ needs.packages.result }}" \
-            "github-runner:${{ needs.github-runner.result }}"; do
-            if [[ "${fixed#*:}" != success ]]; then
-              echo "::error::dependency $fixed"
-              exit 1
-            fi
-          done
+          if [[ "$CHECKS" != success || "$BUILD" != success || "$NATIVE_SMOKE" != success ]]; then
+            printf 'checks: %s; platform builds and scans: %s; native smoke: %s\n' "$CHECKS" "$BUILD" "$NATIVE_SMOKE" >&2
+            exit 1
+          fi
 
-  # Ship one OCI manifest per platform to stable staging tags, assemble the
-  # immutable sha-<commit> index, verify it end to end, and only then promote
-  # the moving latest alias consumed by normal delivery and fleet jobs.
-  # rootfs, annotated closure layer, darwin manifest synthesis, push -- live in
-  # the flake as `apps.<system>.publish-oci` (nix/lib/dist.nix), where every
-  # store path, tool, and artifact name is known.
-  publish:
+  publish-platform:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: gate
-    # Only publish from real pushes to the default branch: PR runs must never
-    # move the artifacts consumers digest-pin against.
-    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
-    runs-on: ${{ matrix.runner }}
+    runs-on: *small-linux-runner
     permissions:
+      actions: read
       contents: read
-      packages: write # ghcr.io push
-      id-token: write # OIDC for the signed provenance attestation
-      attestations: write # actions/attest-build-provenance
-      artifact-metadata: write # attest storage records for the pushed manifests
-      actions: write # passive-cache REST deletion
+      packages: write
+      attestations: write
+      id-token: write
     strategy:
       fail-fast: false
-      # Which package ships per platform (static musl on Linux, dynamic on
-      # darwin) is decided inside the flake (`shipped` in nix/lib/dist.nix).
-      # The matrix maps each system to its runner and OCI platform string;
-      # publish-oci cross-checks the platform against what it was built to
-      # ship, so a mixed-up leg fails instead of pushing a mislabeled
-      # manifest. Cross compilation is not configured, so each system builds
-      # natively on its own Depot runner.
-      matrix:
-        include:
-          - system: x86_64-linux
-            runner: depot-ubuntu-24.04-4 # IO-bound: closure import + registry push
-            platform: linux/amd64
-          - system: aarch64-linux
-            runner: depot-ubuntu-24.04-arm-4 # IO-bound: closure import + registry push
-            platform: linux/arm64
-          - system: aarch64-darwin
-            runner: depot-macos-latest
-            platform: darwin/arm64
+      matrix: *platforms
     steps:
       - *checkout
-      - *app-token
-      - *nix-setup
-      # publish-oci prints the pushed manifest digest as its only stdout
-      # line, so the command substitution below is the entire interface
-      # between the app and this workflow.
-      # Stable per-platform staging tags stay distinct; the public sha-<commit>
-      # tag is created only after all legs exist, never as a partial index.
-      - name: Assemble and push platform manifest
+      - &publish-nix-setup
+        uses: DeterminateSystems/determinate-nix-action@d807decd753207f0fad037e6bef17ded35c92b04 # v3.24.5
+        env:
+          OTEL_SDK_DISABLED: "true"
+          DETSYS_IDS_TELEMETRY: disabled
+        with:
+          github-token: ""
+          diagnostic-endpoint: ""
+          summarize: false
+          extra-conf: |
+            extra-substituters = https://cache.lab.build
+            extra-trusted-public-keys = cache.lab.build-1:TIxFyHexST7cUygVSJKhfebT+oRrpJlneVqoFqp0dzc=
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: platform-${{ matrix.system }}
+          path: ${{ runner.temp }}/platform
+      - name: Publish platform manifest
         id: push
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DOCKER_CONFIG: ${{ runner.temp }}/registry
+          GITHUB_TOKEN: ${{ github.token }}
+          SYSTEM: ${{ matrix.system }}
         run: |
-          digest=$(nix run .#publish-oci -- \
-            ghcr.io/oslaboratory/gha.nix/cache "${{ matrix.system }}" "${{ matrix.platform }}")
-          echo "digest=$digest" >>"$GITHUB_OUTPUT"
-          printf '%s\n' "$digest" >"${{ matrix.system }}.digest"
-          # Persist the exact subject bytes before the staging manifest can be
-          # garbage-collected; publish-index verifies their digest and signed
-          # provenance offline rather than trusting registry retention.
-          regctl manifest get \
-            "ghcr.io/oslaboratory/gha.nix/cache@$digest" --format raw-body \
-            >"${{ matrix.system }}.manifest.json"
-      # Matrix job outputs collide nondeterministically at fan-in. Persist each
-      # platform digest and exact manifest bytes as a uniquely named artifact.
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+          ref=$(nix run --no-update-lock-file .#publish-platform -- "$RUNNER_TEMP/platform/layout" "$SYSTEM")
+          printf 'image=%s\ndigest=%s\n' "${ref%@*}" "${ref##*@}" >> "$GITHUB_OUTPUT"
+          printf '%s\n' "${ref##*@}" > "$RUNNER_TEMP/$SYSTEM.digest"
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        env: &registry-config
+          DOCKER_CONFIG: ${{ runner.temp }}/registry
         with:
-          name: oci-manifest-${{ matrix.system }}
-          path: |
-            ${{ matrix.system }}.digest
-            ${{ matrix.system }}.manifest.json
-          retention-days: 1
-      # Attest the *platform manifest* digest so a consumer can
-      # `gh attestation verify oci://ghcr.io/oslaboratory/gha.nix/cache@<digest>
-      # --repo oslaboratory/gha.nix` before importing the closure.
-      - name: Attest platform manifest provenance
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
-        with:
-          # Fully qualified: the attest action parses the first path segment
-          # as the registry, so a bare `oslaboratory/...` sends it looking for
-          # credentials for a registry named `oslaboratory`.
-          subject-name: ghcr.io/oslaboratory/gha.nix/cache
+          subject-name: ${{ steps.push.outputs.image }}
           subject-digest: ${{ steps.push.outputs.digest }}
           push-to-registry: true
+          create-storage-record: false
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        env: *registry-config
+        with:
+          subject-name: ${{ steps.push.outputs.image }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          sbom-path: ${{ runner.temp }}/platform/sbom.cdx.json
+          push-to-registry: true
+          create-storage-record: false
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: manifest-${{ matrix.system }}
+          path: ${{ runner.temp }}/${{ matrix.system }}.digest
+          if-no-files-found: error
+          retention-days: 1
 
-  # Fan-in: one immutable multi-arch index over the three platform manifests
-  # (assembled by `apps.<system>.publish-oci-index`, nix/lib/dist.nix). The
-  # sha-<commit> tag binds action code to its daemon artifact.
   publish-index:
-    needs: publish
-    runs-on: depot-ubuntu-24.04-arm-4 # IO-bound: index assembly + push only
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: publish-platform
+    runs-on: &index-runner ${{ github.event.repository.fork && 'ubuntu-24.04-arm' || 'depot-ubuntu-24.04-arm-4' }}
     outputs:
-      digest: ${{ steps.index.outputs.digest }}
+      digest: ${{ steps.push.outputs.digest }}
     permissions:
+      actions: read
       contents: read
-      packages: write # ghcr.io index push
-      id-token: write # OIDC for the signed provenance attestation
-      attestations: write # actions/attest-build-provenance
-      artifact-metadata: write # attest storage records for the pushed index
-      actions: write # passive-cache REST deletion
+      packages: write
+      attestations: write
+      id-token: write
     steps:
       - *checkout
-      - *app-token
-      - *nix-setup
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+      - *publish-nix-setup
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: oci-manifest-*
-          path: manifest-digests
+          pattern: manifest-*
+          path: ${{ runner.temp }}/manifests
           merge-multiple: true
-      # Trust gate before fan-in: every per-platform manifest must carry a
-      # provenance attestation from this repository, this exact commit, and
-      # this exact workflow run. A stale or foreign digest smuggled through
-      # the artifact channel fails here instead of shipping inside the index.
-      - name: Verify per-platform manifest provenance
+      - name: Assemble index from attested manifests
+        id: push
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DOCKER_CONFIG: ${{ runner.temp }}/registry
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
-          for system in x86_64-linux aarch64-linux aarch64-darwin; do
-            digest=$(cat "manifest-digests/$system.digest")
-            manifest="manifest-digests/$system.manifest.json"
-            actual="sha256:$(sha256sum "$manifest" | cut -d' ' -f1)"
-            test "$actual" = "$digest" || {
-              echo "::error::$system manifest bytes hash to $actual, expected $digest"
-              exit 1
-            }
-            gh api \
-              "repos/$GITHUB_REPOSITORY/attestations/$digest" \
-              --jq '.attestations[].bundle' \
-              | jq -c . >"bundle-$system.jsonl"
-            gh attestation verify "$manifest" \
-              --repo "$GITHUB_REPOSITORY" \
-              --bundle "bundle-$system.jsonl" \
-              --predicate-type https://slsa.dev/provenance/v1 \
-              --format json >"attestation-$system.json"
-            jq -e \
-              --arg sha "$GITHUB_SHA" \
-              --arg run "$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
-              '
-                # Content-identical manifests accumulate historical
-                # attestations. Require one attestation from this exact
-                # commit and run; older valid attestations may coexist.
-                any(.[];
-                  # resolvedDependencies is unordered: any entry may carry the
-                  # Git source, so search rather than index.
-                  (.verificationResult.statement.predicate.buildDefinition
-                    .resolvedDependencies | any(.[]; .digest.gitCommit? == $sha))
-                  and (.verificationResult.statement.predicate.runDetails
-                    .metadata.invocationId | contains($run))
-                )
-              ' "attestation-$system.json" >/dev/null || {
-              echo "::error::$system manifest $digest is not attested to commit $GITHUB_SHA and run $GITHUB_RUN_ID"
-              exit 1
-            }
-            echo "verified $system manifest $digest against commit $GITHUB_SHA run $GITHUB_RUN_ID"
+          shopt -s nullglob
+          digests=()
+          for file in "$RUNNER_TEMP"/manifests/*.digest; do
+            read -r digest < "$file"
+            digests+=("$digest")
           done
-      - name: Create multi-arch index
-        id: index
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          x86_64_linux=$(cat manifest-digests/x86_64-linux.digest)
-          aarch64_linux=$(cat manifest-digests/aarch64-linux.digest)
-          aarch64_darwin=$(cat manifest-digests/aarch64-darwin.digest)
-          digest=$(nix run .#publish-oci-index -- \
-            ghcr.io/oslaboratory/gha.nix/cache "sha-$GITHUB_SHA" \
-            "$x86_64_linux" "$aarch64_linux" "$aarch64_darwin")
-          echo "digest=$digest" >>"$GITHUB_OUTPUT"
-      - name: Attest index provenance
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
+          ref=$(nix run --no-update-lock-file .#publish-index -- "${digests[@]}")
+          printf 'image=%s\ndigest=%s\n' "${ref%@*}" "${ref##*@}" >> "$GITHUB_OUTPUT"
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        env: *registry-config
         with:
-          subject-name: ghcr.io/oslaboratory/gha.nix/cache
-          subject-digest: ${{ steps.index.outputs.digest }}
+          subject-name: ${{ steps.push.outputs.image }}
+          subject-digest: ${{ steps.push.outputs.digest }}
           push-to-registry: true
+          create-storage-record: false
 
-  # Clean-room proof of the public contract. Check out the workflow commit by
-  # immutable SHA, then invoke that exact action locally so its derived
-  # cache:sha-<commit> image is the index this run just published and attested.
   verify-published:
     needs: publish-index
     runs-on: ubuntu-24.04
-    permissions:
-      contents: read
-      packages: read
-      actions: write # passive-cache REST deletion
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      # The published artifact makes a fallback flake build unlikely, but a
-      # robust clean-room probe still authenticates the private authority.
-      - id: verify-fabric-packages
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
-        with:
-          client-id: ${{ vars.FABRIC_PACKAGES_APP_ID }}
-          private-key: ${{ secrets.FABRIC_PACKAGES_PRIVATE_KEY }}
-          owner: oslaboratory
-          repositories: pkgs
-          permission-contents: read
-      - uses: ./
-        with:
-          extra-conf: |
-            access-tokens = github.com=${{ steps.verify-fabric-packages.outputs.token }}
-          cachix-name: ${{ secrets.CACHIX_AUTH_TOKEN != '' && 'osventuresllc' || '' }}
-          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
-          # GitHub-hosted images may retain the previous action generation's
-          # /etc/nix state file. Give this clean-room probe a run-scoped path so
-          # `status` cannot open a stale port/token from the old namespace.
-          state-file: ${{ runner.temp }}/gha-nix-cache-verify/state.json
-      - name: Probe revision-pinned cache daemon
-        shell: bash
-        run: gha-nix-cache status
-
-  # Advance the fleet default only after the revision-pinned public action has
-  # imported and started the exact immutable artifact published above.
-  promote-latest:
-    needs: [publish-index, verify-published]
-    runs-on: depot-ubuntu-24.04-arm-4
-    permissions:
-      contents: read
-      packages: write
-      actions: write # passive-cache REST deletion
     steps:
       - *checkout
-      - *app-token
-      - *nix-setup
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+      - uses: ./
+        id: cache
         with:
-          pattern: oci-manifest-*
-          path: manifest-digests
-          merge-multiple: true
-      - name: Promote verified index to latest
+          state-file: ${{ runner.temp }}/cache-proof/state.json
+          passive-cleanup: "false"
+      - name: Probe revision-pinned daemon
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DAEMON_PATH: ${{ steps.cache.outputs.daemon-path }}
+          STATE_FILE: ${{ runner.temp }}/cache-proof/state.json
         run: |
-          x86_64_linux=$(cat manifest-digests/x86_64-linux.digest)
-          aarch64_linux=$(cat manifest-digests/aarch64-linux.digest)
-          aarch64_darwin=$(cat manifest-digests/aarch64-darwin.digest)
-          digest=$(nix run .#publish-oci-index -- \
-            ghcr.io/oslaboratory/gha.nix/cache latest \
-            "$x86_64_linux" "$aarch64_linux" "$aarch64_darwin")
-          test "$digest" = "${{ needs.publish-index.outputs.digest }}"
+          : "${DAEMON_PATH:?the action did not return an imported daemon path}"
+          "$DAEMON_PATH/bin/gha-nix-cache" status --state-file "$STATE_FILE"
+
+  promote-latest:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [publish-index, verify-published]
+    runs-on: *index-runner
+    permissions:
+      actions: read
+      contents: read
+      packages: write
+    steps:
+      - *checkout
+      - *publish-nix-setup
+      - name: Promote verified index
+        env:
+          DOCKER_CONFIG: ${{ runner.temp }}/registry
+          GITHUB_TOKEN: ${{ github.token }}
+          INDEX_DIGEST: ${{ needs.publish-index.outputs.digest }}
+        run: nix run --no-update-lock-file .#promote-index -- "$INDEX_DIGEST"
+  push-cache:
+    if: >-
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+      && github.ref == 'refs/heads/main'
+      && github.repository == 'oslaboratory/gha.nix'
+    needs: gate
+    environment: cache
+    concurrency:
+      group: delivery-cache-${{ matrix.system }}-${{ github.ref }}
+      cancel-in-progress: true
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+      packages: read
+    strategy:
+      fail-fast: false
+      matrix: *platforms
+    steps:
+      - *checkout
+      - uses: ./
+        with:
+          flake: .#gha-nix-cache
+          image: ghcr.io/${{ github.repository }}/cache:latest
+          niks3-server-url: https://push.cache.lab.build
+          niks3-push-mode: delta
+          otel-endpoint: ${{ vars.OTEL_ENDPOINT }}
+          otel-token: ${{ secrets.OTEL_TOKEN }}
+          passive-cleanup: "false"
+          passive-retention-days: "0"
+      - name: Realize outputs, build inputs, and devShells for public cache
+        env:
+          PUSH_FLAKE_INPUTS: ${{ matrix.system == 'x86_64-linux' }}
+          SYSTEM: ${{ matrix.system }}
+        run: nix shell --no-update-lock-file .#ci-tools --command bash .github/scripts/cache-push.sh
+
+  trace-workflow:
+    if: >-
+      ${{ always() && vars.OTEL_ENDPOINT != ''
+      && !(github.event.repository.fork
+      || ((github.event_name == 'pull_request' || github.event_name == 'pull_request_target')
+      && github.event.pull_request.head.repo.full_name != github.repository)) }}
+    needs:
+      [
+        checks,
+        build,
+        upload-sarif,
+        github-runner,
+        gate,
+        publish-platform,
+        publish-index,
+        verify-published,
+        promote-latest,
+        push-cache,
+      ]
+    runs-on: *small-linux-runner
+    permissions:
+      actions: read
+      contents: read
+      packages: read
+    steps:
+      - *checkout
+      - *nix-setup
+      - name: Emit workflow trace root and job spans
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GHA_NIX_CACHE_OTEL_ENDPOINT: ${{ vars.OTEL_ENDPOINT }}
+          GHA_NIX_CACHE_OTEL_TOKEN: ${{ secrets.OTEL_TOKEN }}
+        run: gha-nix-cache trace-run

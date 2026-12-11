@@ -1,12 +1,4 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
-  "extends": ["github>oslaboratory/renovate"],
-  "packageRules": [
-    {
-      "description": "Keep deliberate gha.nix self-references: the smoke test tracks main; the ABI shim advances only with coordinated packaging changes.",
-      "matchManagers": ["github-actions"],
-      "matchPackageNames": ["oslaboratory/gha.nix"],
-      "enabled": false
-    }
-  ]
+  "extends": ["github>oslaboratory/renovate"]
 }

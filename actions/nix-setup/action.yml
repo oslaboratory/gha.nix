@@ -1,0 +1,59 @@
+name: nix-cache-setup
+description: Install Determinate Nix and import the attested cache daemon closure.
+
+inputs:
+  extra-conf:
+    description: Extra nix.conf lines passed to the installer.
+    default: ""
+  provenance:
+    description: Record GitHub Actions build provenance in Determinate Nix.
+    default: "true"
+  image:
+    description: Optional GHCR daemon image reference override.
+    default: ""
+  flake:
+    description: Optional flake installable for bootstrapping the daemon.
+    default: ""
+
+outputs:
+  daemon-path:
+    description: Imported Nix store path of the gha-nix-cache package.
+    value: ${{ steps.import.outputs.daemon-path }}
+
+runs:
+  using: composite
+  steps:
+    - id: prefetch
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        ACTION_REPOSITORY: ${{ github.action_repository }}
+        ACTION_REF: ${{ github.action_ref }}
+        IMAGE: ${{ inputs.image }}
+        FLAKE: ${{ inputs.flake }}
+      run: node "$GITHUB_ACTION_PATH/prefetch.mjs"
+    - id: determinate
+      name: Configure Determinate Nix
+      shell: bash
+      env:
+        EXTRA_CONF: ${{ inputs.extra-conf }}
+        PROVENANCE: ${{ inputs.provenance }}
+        SOURCE_REPOSITORY_VISIBILITY: ${{ github.event.repository.visibility }}
+        CHECK_RUN_ID: ${{ job.check_run_id }}
+      run: node "$GITHUB_ACTION_PATH/../lib/determinate.mjs"
+    - uses: DeterminateSystems/determinate-nix-action@d807decd753207f0fad037e6bef17ded35c92b04 # v3.24.5
+      env:
+        OTEL_SDK_DISABLED: "true"
+        DETSYS_IDS_TELEMETRY: disabled
+      with:
+        # The installer writes access-tokens to a world-readable config file.
+        github-token: ""
+        diagnostic-endpoint: ""
+        summarize: false
+        extra-conf: ${{ steps.determinate.outputs.extra-conf }}
+    - id: import
+      shell: bash
+      env:
+        PREFETCH_WORK: ${{ steps.prefetch.outputs.work }}
+        FLAKE: ${{ inputs.flake }}
+      run: node "$GITHUB_ACTION_PATH/import.mjs"

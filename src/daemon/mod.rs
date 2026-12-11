@@ -1,510 +1,460 @@
-//! Localhost Nix binary-cache daemon bridging to the GHA cache service.
-//!
-//! Architecture (plan step 4): a hyper HTTP/1.1 server implements the Nix
-//! binary-cache protocol plus a control API; an async pipeline encodes,
-//! compresses, verifies, and uploads store paths as packed entries; JIT
-//! enqueues arrive from the determinate-nixd SSE stream or the post-build
-//! hook. Typed errors everywhere inside; `anyhow` appears only at the
-//! [`run`] boundary.
+//! Local Nix binary cache backed by the runner's cache service.
 
 pub mod config;
 pub mod control;
-pub mod counters;
 pub mod events;
-pub mod metrics;
-pub mod pipeline;
-pub mod selftest;
-pub mod server;
-pub mod spool;
+pub mod path_info;
+pub mod report;
 pub mod state;
-pub mod upstream;
-pub mod uring;
+
+mod counters;
+mod metrics;
+mod server;
+mod spool;
+mod upload;
 
 use std::collections::HashMap;
-use std::io;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::io::{self, Read as _};
+use std::net::{IpAddr, Ipv4Addr};
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::time::Duration;
 
-use anyhow::Context as _;
+use anyhow::{Context as _, ensure};
+use bytes::Bytes;
 use ed25519_dalek::SigningKey;
-use tokio::sync::{RwLock, mpsc, watch};
+use tokio::net::TcpListener;
+use tokio::signal::unix::{SignalKind, signal};
+use tokio::sync::{Semaphore, mpsc, watch};
+use tokio::task::JoinHandle;
+use tokio::time::{Instant, MissedTickBehavior, interval_at};
 
-use crate::backend::{BackendError, CacheClass, CacheEntryClient, FoundEntry, RunnerEnv};
-use crate::nar::StorePath;
+use crate::backend::{CacheClass, GhaBackend};
+use crate::nar::{NarInfo, STORE_DIR, StorePath, StoreSnapshot};
+use crate::otel::OtelHandle;
 
-use config::DaemonConfig;
-use counters::{Counters, Outcome};
-use events::EventSource;
-use pipeline::{Job, PreparedUpload, StoreSnapshot};
-use spool::SpoolState;
-use state::StateFile;
-use uring::{DataPath, UringStatus};
+use self::config::DaemonConfig;
+use self::events::{EventSource, EventSourceKind};
+use self::metrics::Metrics;
+use self::path_info::{PathInfo, PathInfoError, PathInfoSource};
+use self::report::DaemonReport;
+use self::spool::{Reclaimer, SpoolDirectory, SpoolMap};
+use self::upload::{Job, UploadQueue};
 
-/// Queue depth between enqueue sources and the pipeline.
-const QUEUE_DEPTH: usize = 1024;
+const SHUTDOWN_DRAIN: Duration = Duration::from_secs(10);
+const MAX_QUEUE_CAPACITY: usize = 65_536;
+const MAX_PARALLEL_JOBS: usize = 64;
+const MAX_SIGNING_KEY_BYTES: u64 = 4096;
+const METRICS_INTERVAL: Duration = Duration::from_secs(30);
+const OTEL_FLUSH_BUDGET: Duration = Duration::from_secs(3);
 
-/// Maximum distinct store-path hashes accepted during one daemon run. Once
-/// full, new work fails explicitly rather than growing memory without bound.
-const MAX_ACCEPTED_PATHS: usize = 1_000_000;
-const STORE_DIR: &str = "/nix/store";
-
-#[derive(Debug, Default)]
-struct AcceptedPaths {
-    classes: HashMap<String, CacheClass>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Acceptance {
-    New,
-    Duplicate,
-    Full,
-}
-
-impl AcceptedPaths {
-    fn accept(&mut self, hash_part: &str, class: CacheClass) -> Acceptance {
-        match self.classes.get_mut(hash_part) {
-            Some(accepted) if *accepted == CacheClass::Passive && class == CacheClass::Durable => {
-                *accepted = CacheClass::Durable;
-                return Acceptance::New;
-            }
-            Some(_) => return Acceptance::Duplicate,
-            None => {}
-        }
-        if self.classes.len() >= MAX_ACCEPTED_PATHS {
-            return Acceptance::Full;
-        }
-        self.classes.insert(hash_part.to_owned(), class);
-        Acceptance::New
-    }
-}
-
-/// Narinfo signing identity loaded from a
-/// `nix-store --generate-binary-cache-key` secret key file.
-pub struct Signer {
-    /// Key name (the part before `:` in signatures).
-    pub name: String,
-    /// ed25519 signing key.
-    pub key: SigningKey,
-}
-
-impl std::fmt::Debug for Signer {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Signer")
-            .field("name", &self.name)
-            .finish_non_exhaustive()
-    }
-}
-
-/// Shared daemon state: configuration, backend client, caches, counters.
-#[derive(Debug)]
-pub struct Daemon {
-    /// Immutable runtime configuration.
-    pub config: DaemonConfig,
-    /// Resolved spool directory (created at construction).
-    pub spool_dir: PathBuf,
-    /// GHA cache service client stack.
-    pub client: CacheEntryClient,
-    /// Upstream cutoff prober.
-    pub upstream: upstream::UpstreamCutoff,
-    /// Outcome counters.
-    pub counters: Counters,
-    /// Runtime metrics served by `GET /api/metrics`. `Arc`: NAR stream
-    /// forwarding tasks outlive the request-scoped daemon borrow.
-    pub metrics: Arc<metrics::Metrics>,
-    /// Producer side of the pipeline queue.
-    pub queue: mpsc::Sender<Job>,
-    /// Bounded cross-source dedup set; insertion happens before queueing.
-    accepted: Mutex<AcceptedPaths>,
-    /// Startup store snapshot, consumed exactly once by the final drain.
-    pub(crate) passive_snapshot: Mutex<Option<StoreSnapshot>>,
-    /// Bearer token for `/api/*` (published via the state file).
-    pub token: String,
-    /// Narinfo texts servable locally: uploaded this run or accepted via
-    /// `PUT` (keeps references GET-able during `nix copy`).
-    pub local_narinfos: RwLock<HashMap<String, String>>,
-    /// Backend lookup misses (30 s TTL, see `server`).
-    pub negative: RwLock<HashMap<String, Instant>>,
-    /// Spooled `PUT /nar/...` bodies awaiting their narinfo.
-    pub spool: SpoolState,
-    /// Selected file-read path (`io_uring` or blocking fallback).
-    pub data_path: DataPath,
-    /// Probe outcome, for the startup banner and `/api/status` debugging.
-    pub uring_status: UringStatus,
-    /// Optional narinfo signer.
-    pub signer: Option<Signer>,
-    /// Ensures the write-denied warning fires once per run.
-    pub write_denied_warned: AtomicBool,
+struct Daemon {
+    config: DaemonConfig,
+    backend: Arc<GhaBackend>,
+    path_info: Arc<dyn PathInfoSource>,
+    path_info_slot: Semaphore,
+    cache_info: Bytes,
+    cache: server::Cache,
+    uploads: UploadQueue,
+    spools: SpoolMap,
+    spool_dir: SpoolDirectory,
+    put_slots: Arc<Semaphore>,
+    signer: Option<Signer>,
+    token: String,
+    event_source: EventSourceKind,
+    metrics: Arc<Metrics>,
+    otel: OtelHandle,
+    shutdown: watch::Sender<bool>,
+    write_denied_warned: AtomicBool,
 }
 
 impl Daemon {
-    /// Build the daemon state and its pipeline queue.
-    ///
-    /// # Errors
-    ///
-    /// Failure to create the spool directory or to load the signing key.
-    pub fn new(
-        config: DaemonConfig,
-        client: CacheEntryClient,
-    ) -> io::Result<(Arc<Self>, mpsc::Receiver<Job>)> {
-        let (data_path, uring_status) = DataPath::probe(config.uring_override);
-        let signer = config.sign_key.as_deref().map(load_signer).transpose()?;
-        let passive_snapshot =
-            StoreSnapshot::capture_if_enabled(config.passive_cache, Path::new(STORE_DIR))?;
-        let spool_dir = config.resolved_spool_dir();
-        std::fs::create_dir_all(&spool_dir)?;
-        let upstream = upstream::UpstreamCutoff::new(&config.upstream);
-        let (queue, rx) = mpsc::channel(QUEUE_DEPTH);
-        let daemon = Arc::new(Self {
-            spool_dir,
-            client,
-            upstream,
-            counters: Counters::default(),
-            metrics: Arc::new(metrics::Metrics::default()),
-            queue,
-            accepted: Mutex::new(AcceptedPaths::default()),
-            passive_snapshot: Mutex::new(passive_snapshot),
-            token: state::generate_token(),
-            local_narinfos: RwLock::new(HashMap::new()),
-            negative: RwLock::new(HashMap::new()),
-            spool: SpoolState::default(),
-            data_path,
-            uring_status,
-            signer,
-            write_denied_warned: AtomicBool::new(false),
-            config,
-        });
-        Ok((daemon, rx))
+    fn request_shutdown(&self) {
+        self.uploads.close_admission();
+        self.put_slots.close();
+        self.shutdown.send_replace(true);
     }
 
-    /// Enqueue automatically discovered built paths as durable entries.
-    pub async fn enqueue_paths(&self, paths: Vec<StorePath>) -> usize {
-        self.enqueue_paths_with_class(paths, CacheClass::Durable)
-            .await
+    fn warn_write_denied(&self) {
+        if !self.write_denied_warned.swap(true, Relaxed) {
+            tracing::warn!("cache service denied write access");
+        }
     }
 
-    pub(crate) async fn enqueue_paths_with_class(
+    async fn query_paths(
         &self,
-        paths: Vec<StorePath>,
-        class: CacheClass,
-    ) -> usize {
-        let mut accepted = Vec::with_capacity(paths.len());
-        {
-            let mut seen = self.accepted.lock().expect("accepted-path mutex poisoned");
-            for path in paths {
-                self.counters.enqueued(class);
-                match seen.accept(path.hash_part(), class) {
-                    Acceptance::New => accepted.push(path),
-                    Acceptance::Duplicate => {
-                        tracing::debug!(
-                            path = path.as_str(),
-                            ?class,
-                            "duplicate enqueue; skipping"
-                        );
-                        self.counters.settle(class, Outcome::Duplicate);
-                    }
-                    Acceptance::Full => {
-                        tracing::warn!(
-                            path = path.as_str(),
-                            limit = MAX_ACCEPTED_PATHS,
-                            "accepted-path dedup set full; rejecting enqueue"
-                        );
-                        self.counters.settle(class, Outcome::Failed);
-                    }
-                }
-            }
-        }
-        let n = accepted.len();
-        if n == 0 {
-            return 0;
-        }
-        let job = Job::Paths {
-            paths: accepted,
-            class,
-            enqueued_at: Instant::now(),
-        };
-        if self.queue.send(job).await.is_err() {
-            tracing::warn!(count = n, "upload queue closed; dropping enqueue");
-            for _ in 0..n {
-                self.counters.settle(class, Outcome::Failed);
-            }
-            return 0;
-        }
-        n
+        paths: &[StorePath],
+    ) -> Result<HashMap<StorePath, PathInfo>, PathInfoError> {
+        let _slot = self
+            .path_info_slot
+            .acquire()
+            .await
+            .expect("path-info queries stay open while accepted uploads drain");
+        self.path_info.query_batch(paths).await
     }
 
-    /// Enqueue a client-supplied prepared entry as durable.
-    pub async fn enqueue_prepared(&self, prepared: PreparedUpload) {
-        self.counters.enqueued(CacheClass::Durable);
-        let acceptance = self
-            .accepted
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .accept(&prepared.hash_part, CacheClass::Durable);
-        if acceptance != Acceptance::New {
-            let outcome = if acceptance == Acceptance::Duplicate {
-                Outcome::Duplicate
-            } else {
-                Outcome::Failed
-            };
-            tracing::debug!(
-                hash = %prepared.hash_part,
-                ?acceptance,
-                "prepared entry not accepted"
-            );
-            let _ = tokio::fs::remove_file(&prepared.file).await;
-            self.counters.settle(CacheClass::Durable, outcome);
+    async fn report(&self) -> io::Result<DaemonReport> {
+        let hook_failures = state::count_hook_failures(&self.config.state_file).await?;
+        let (durable, passive, drained) = self.uploads.snapshot();
+        Ok(DaemonReport {
+            durable,
+            passive,
+            drained,
+            event_source: self.event_source,
+            metrics: self
+                .metrics
+                .snapshot(self.backend.service_metrics(), hook_failures),
+        })
+    }
+
+    async fn export_otel_metrics(&self) {
+        match self.report().await {
+            Ok(report) => self.otel.export_metrics_snapshot(&report),
+            Err(error) => tracing::warn!(%error, "could not collect OTLP metrics snapshot"),
+        }
+    }
+
+    async fn export_periodic_metrics(&self) {
+        if !self.otel.enabled() {
             return;
         }
-
-        let file = prepared.file.clone();
-        if self
-            .queue
-            .send(Job::Prepared(Box::new(prepared)))
-            .await
-            .is_err()
-        {
-            tracing::warn!("upload queue closed; dropping prepared entry");
-            let _ = tokio::fs::remove_file(&file).await;
-            self.counters.settle(CacheClass::Durable, Outcome::Failed);
-        }
-    }
-
-    /// Resolve a request-scoped download capability and packed header.
-    /// The cache service controls URL validity; lookup time is not an expiry.
-    ///
-    /// # Errors
-    ///
-    /// Propagates [`BackendError`] from the underlying lookup.
-    pub async fn lookup_found(&self, hash: &str) -> Result<Option<FoundEntry>, BackendError> {
-        self.metrics.twirp_lookup();
-        match self.client.lookup(hash).await {
-            Ok(entry) => Ok(entry),
-            Err(e) => {
-                self.metrics.twirp_failure(&e);
-                Err(e)
+        let mut shutdown = self.shutdown.subscribe();
+        let mut ticks = interval_at(Instant::now() + METRICS_INTERVAL, METRICS_INTERVAL);
+        ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                biased;
+                () = stopping(&mut shutdown) => return,
+                _ = ticks.tick() => self.export_otel_metrics().await,
             }
         }
     }
 }
 
-/// Parse a `nix-store --generate-binary-cache-key` secret key file:
-/// `name:base64(64-byte libsodium ed25519 secret key)`.
-///
-/// # Errors
-///
-/// `InvalidData` on any shape violation; I/O errors reading the file.
-pub fn load_signer(path: &Path) -> io::Result<Signer> {
-    let invalid = |msg: String| io::Error::new(io::ErrorKind::InvalidData, msg);
-    let raw = std::fs::read_to_string(path)?;
-    let (name, b64) = raw
+struct Signer {
+    name: String,
+    key: SigningKey,
+}
+
+impl Signer {
+    fn sign(&self, narinfo: &mut NarInfo) {
+        let existing = narinfo.sigs.len();
+        narinfo.sign(&self.name, &self.key);
+        if narinfo.sigs[..existing].contains(&narinfo.sigs[existing]) {
+            narinfo.sigs.pop();
+        }
+    }
+}
+
+fn load_signer(path: &Path) -> anyhow::Result<Signer> {
+    let mut raw = String::new();
+    std::fs::File::open(path)?
+        .take(MAX_SIGNING_KEY_BYTES + 1)
+        .read_to_string(&mut raw)?;
+    ensure!(
+        raw.len() as u64 <= MAX_SIGNING_KEY_BYTES,
+        "signing key file exceeds its size limit"
+    );
+    let (name, encoded) = raw
         .trim()
         .split_once(':')
-        .ok_or_else(|| invalid("signing key must be 'name:base64'".to_owned()))?;
+        .context("expected a name:base64 signing key")?;
+    ensure!(
+        !name.is_empty()
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.')),
+        "invalid signing key name"
+    );
     let bytes = data_encoding::BASE64
-        .decode(b64.as_bytes())
-        .map_err(|e| invalid(format!("signing key base64: {e}")))?;
-    let keypair: [u8; 64] = bytes.try_into().map_err(|_| {
-        invalid("signing key must decode to 64 bytes (libsodium secret key)".to_owned())
-    })?;
+        .decode(encoded.as_bytes())
+        .context("invalid signing key base64")?;
+    let keypair: [u8; 64] = bytes
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("signing key must contain a 64-byte keypair"))?;
     let key = SigningKey::from_keypair_bytes(&keypair)
-        .map_err(|e| invalid(format!("signing key rejected: {e}")))?;
+        .map_err(|_| anyhow::anyhow!("invalid signing keypair"))?;
     Ok(Signer {
         name: name.to_owned(),
         key,
     })
 }
 
-/// Daemon entry point: runtime, tracing, state file, serve until SIGTERM.
+pub(crate) fn signing_public_key(path: &Path) -> anyhow::Result<String> {
+    let signer = load_signer(path)?;
+    Ok(format!(
+        "{}:{}",
+        signer.name,
+        data_encoding::BASE64.encode(signer.key.verifying_key().as_bytes())
+    ))
+}
+
+/// Serve requests until an authorized shutdown, SIGTERM, or SIGINT.
 ///
 /// # Errors
 ///
-/// Startup failures only (credentials, bind, state file, signing key);
-/// per-path and per-request failures never propagate here.
-pub fn run(config: DaemonConfig) -> anyhow::Result<()> {
-    let log_level = config.log_level;
-    init_tracing(log_level);
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .context("building tokio runtime")?;
-    runtime.block_on(async_main(config))
+/// Returns startup, listener, or shutdown failures. Work item failures go in the report.
+pub async fn run(
+    config: DaemonConfig,
+    backend: Arc<GhaBackend>,
+    path_info: Arc<dyn PathInfoSource>,
+) -> anyhow::Result<()> {
+    let mut terminate = signal(SignalKind::terminate()).context("installing SIGTERM handler")?;
+    let mut interrupt = signal(SignalKind::interrupt()).context("installing SIGINT handler")?;
+    let mut daemon = DaemonHandle::spawn(config, backend, path_info).await?;
+    tokio::select! {
+        result = &mut daemon.task => result.context("daemon task failed")?,
+        _ = terminate.recv() => daemon.shutdown().await,
+        _ = interrupt.recv() => daemon.shutdown().await,
+    }
 }
 
-/// Install the global tracing subscriber.
-///
-/// Filter precedence, highest first (also documented at the `--log-level`
-/// flag):
-///
-/// 1. an explicit `--log-level` flag (`GHA_NIX_CACHE_LOG_LEVEL`), forwarded
-///    here as `level`;
-/// 2. `RUST_LOG`, full `EnvFilter` syntax;
-/// 3. `RUNNER_DEBUG=1` (GitHub Actions debug mode) -> `debug`;
-/// 4. `info`.
-fn init_tracing(level: Option<config::LogLevel>) {
-    use tracing_subscriber::EnvFilter;
-    let filter = level.map_or_else(
-        || {
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-                if runner_debug() {
-                    EnvFilter::new("debug")
-                } else {
-                    EnvFilter::new("info")
-                }
-            })
-        },
-        |level| EnvFilter::new(level.as_str()),
-    );
-    // try_init: embedding contexts (tests) may already own a subscriber.
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .compact()
-        .with_writer(std::io::stderr)
-        .try_init();
+/// In-process daemon with injectable backend and Nix metadata source.
+pub struct DaemonHandle {
+    port: u16,
+    token: String,
+    shutdown: watch::Sender<bool>,
+    task: JoinHandle<anyhow::Result<()>>,
 }
 
-/// GitHub Actions debug mode: the runner sets `RUNNER_DEBUG=1` when re-run
-/// with debug logging or when `ACTIONS_RUNNER_DEBUG` is a repo secret.
-fn runner_debug() -> bool {
-    std::env::var("RUNNER_DEBUG").is_ok_and(|v| v.trim() == "1")
-}
-
-async fn async_main(config: DaemonConfig) -> anyhow::Result<()> {
-    let env = RunnerEnv::from_env().context("reading cache service credentials")?;
-    let client = CacheEntryClient::new(&env).context("building cache service client")?;
-    let (daemon, queue_rx) = Daemon::new(config, client).context("building daemon state")?;
-
-    let listener = tokio::net::TcpListener::bind(daemon.config.listen)
-        .await
-        .with_context(|| format!("binding {}", daemon.config.listen))?;
-    let addr = listener.local_addr().context("reading bound address")?;
-
-    state::write_atomic(
-        &daemon.config.state_file,
-        &StateFile {
-            port: addr.port(),
-            token: daemon.token.clone(),
-            pid: std::process::id(),
-        },
-    )
-    .with_context(|| {
-        format!(
-            "writing state file {} (its parent directory must already exist)",
-            daemon.config.state_file.display()
-        )
-    })?;
-
-    let source = events::detect();
-    if let EventSource::DeterminateEvents(socket) = &source {
-        tokio::spawn(events::run_sse(socket.clone(), Arc::clone(&daemon)));
+impl DaemonHandle {
+    /// Start a daemon without registering process signal handlers.
+    ///
+    /// # Errors
+    ///
+    /// Returns configuration, store snapshot, listener, or discovery-state errors.
+    pub async fn spawn(
+        config: DaemonConfig,
+        backend: Arc<GhaBackend>,
+        path_info: Arc<dyn PathInfoSource>,
+    ) -> anyhow::Result<Self> {
+        start(config, backend, path_info).await
     }
 
-    tracing::info!(
-        listen = %addr,
-        event_source = %source,
-        io_uring = %daemon.uring_status,
-        zstd_level = daemon.config.zstd_level,
-        upstream = %daemon.config.upstream,
-        priority = daemon.config.priority,
-        "gha-nix-cache daemon ready"
+    #[must_use]
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    #[must_use]
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+
+    #[must_use]
+    pub fn base_url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+
+    /// Stop admission, drain within the shutdown budget, and join the daemon.
+    ///
+    /// # Errors
+    ///
+    /// Returns a daemon shutdown failure or a task join error.
+    pub async fn shutdown(mut self) -> anyhow::Result<()> {
+        self.shutdown.send_replace(true);
+        (&mut self.task).await.context("daemon task failed")?
+    }
+}
+
+impl Drop for DaemonHandle {
+    fn drop(&mut self) {
+        self.shutdown.send_replace(true);
+    }
+}
+
+async fn start(
+    config: DaemonConfig,
+    backend: Arc<GhaBackend>,
+    path_info: Arc<dyn PathInfoSource>,
+) -> anyhow::Result<DaemonHandle> {
+    ensure!(
+        config.bind_addr.ip() == IpAddr::V4(Ipv4Addr::LOCALHOST),
+        "daemon must bind to 127.0.0.1"
+    );
+    ensure!(
+        (1..=MAX_QUEUE_CAPACITY).contains(&config.queue_capacity),
+        "queue capacity is outside the supported range"
+    );
+    ensure!(
+        (1..=MAX_PARALLEL_JOBS).contains(&config.encode_jobs),
+        "encode jobs is outside the supported range"
+    );
+    ensure!(
+        (1..=MAX_PARALLEL_JOBS).contains(&config.upload_jobs),
+        "upload jobs is outside the supported range"
     );
 
-    let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    tokio::spawn(pipeline::run(Arc::clone(&daemon), queue_rx));
-    let server_task = tokio::spawn(server::serve(Arc::clone(&daemon), listener, shutdown_rx));
+    let addr = config.bind_addr;
+    let listener = TcpListener::bind(addr)
+        .await
+        .with_context(|| format!("binding {addr}"))?;
+    let port = listener.local_addr()?.port();
+    tokio::fs::create_dir_all(&config.spool_dir)
+        .await
+        .context("creating spool directory")?;
+    let key_path = config.sign_key_path.clone();
+    let socket = config.determinate_socket.clone();
+    let store = config.passive_capture.then(|| config.store_root.clone());
+    let (signer, snapshot, source) = tokio::task::spawn_blocking(move || {
+        let signer = key_path
+            .as_deref()
+            .map(load_signer)
+            .transpose()
+            .context("loading Nix signing key")?;
+        let snapshot = store
+            .as_deref()
+            .map(StoreSnapshot::capture)
+            .transpose()
+            .context("capturing startup store paths")?;
+        Ok::<_, anyhow::Error>((signer, snapshot, events::detect(&socket)))
+    })
+    .await
+    .context("daemon startup task")??;
+    let otel = OtelHandle::new(config.otel.as_ref())?;
 
-    wait_for_signal().await;
-    tracing::info!("shutdown signal received");
-    let _ = shutdown_tx.send(true);
-    let snap = pipeline::drain(&daemon, Duration::from_secs(10)).await;
-    tracing::info!(
-        uploaded = snap.uploaded,
-        already_present = snap.already_present,
-        failed = snap.failed,
-        pending = snap.pending,
-        "final drain before exit"
+    let token = format!("{:032x}", rand::random::<u128>());
+    let event_source = source.kind();
+    let discovered = state::StateFile {
+        port,
+        token: token.clone(),
+        pid: std::process::id(),
+        event_source,
+    };
+    let state_file = config.state_file.clone();
+    tokio::task::spawn_blocking(move || {
+        state::reset_hook_failures(&state_file).context("resetting hook failure log")?;
+        state::write_atomic(&state_file, &discovered).context("publishing daemon discovery state")
+    })
+    .await
+    .context("daemon state publication task")??;
+
+    let cache_info = Bytes::from(format!(
+        "StoreDir: {STORE_DIR}\nWantMassQuery: 1\nPriority: {}\n",
+        config.priority
+    ));
+    let (uploads, jobs) = UploadQueue::new(config.queue_capacity, config.passive_capture);
+    let (spool_dir, reclaimer) = SpoolDirectory::new(
+        config.spool_dir.clone(),
+        config.queue_capacity + config.encode_jobs + server::MAX_CONNECTIONS,
     );
-    server_task.abort();
+    let (shutdown, _) = watch::channel(false);
+    let daemon = Arc::new(Daemon {
+        put_slots: Arc::new(Semaphore::new(config.encode_jobs)),
+        config,
+        backend,
+        path_info,
+        path_info_slot: Semaphore::new(1),
+        cache_info,
+        cache: server::Cache::default(),
+        uploads,
+        spools: SpoolMap::default(),
+        spool_dir,
+        signer,
+        token: token.clone(),
+        event_source,
+        metrics: Arc::new(Metrics::default()),
+        otel,
+        shutdown: shutdown.clone(),
+        write_denied_warned: AtomicBool::new(false),
+    });
+    tracing::info!(port, event_source = %daemon.event_source, "cache daemon ready");
+    let task = tokio::spawn(supervise(
+        daemon, listener, jobs, snapshot, source, reclaimer,
+    ));
+    Ok(DaemonHandle {
+        port,
+        token,
+        shutdown,
+        task,
+    })
+}
+
+async fn supervise(
+    daemon: Arc<Daemon>,
+    listener: TcpListener,
+    jobs: mpsc::Receiver<Job>,
+    snapshot: Option<StoreSnapshot>,
+    source: EventSource,
+    reclaimer: Reclaimer,
+) -> anyhow::Result<()> {
+    let state_file = daemon.config.state_file.clone();
+    let token = daemon.token.clone();
+    let (service, spools) = tokio::join!(
+        service(daemon, listener, jobs, snapshot, source),
+        reclaimer.run()
+    );
+    let remove = tokio::task::spawn_blocking(move || state::remove_owned(&state_file, &token))
+        .await
+        .context("daemon state removal task")?;
+    service.context("serving local cache connections")?;
+    spools.context("removing temporary NAR files")?;
+    remove.context("removing daemon discovery state")?;
     Ok(())
 }
 
-async fn wait_for_signal() {
-    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        .expect("installing SIGTERM handler");
-    tokio::select! {
-        _ = sigterm.recv() => {}
-        _ = tokio::signal::ctrl_c() => {}
+async fn service(
+    daemon: Arc<Daemon>,
+    listener: TcpListener,
+    jobs: mpsc::Receiver<Job>,
+    snapshot: Option<StoreSnapshot>,
+    source: EventSource,
+) -> io::Result<()> {
+    let (worker_stop, stopped) = watch::channel(false);
+    let finish = async {
+        stopping(&mut daemon.shutdown.subscribe()).await;
+        daemon.request_shutdown();
+        daemon.uploads.drain(Instant::now() + SHUTDOWN_DRAIN).await;
+        worker_stop.send_replace(true);
+    };
+    let (http, (), (), (), (), (), ()) = tokio::join!(
+        server::serve(&daemon, listener),
+        upload::run(&daemon, jobs, stopped.clone()),
+        daemon.uploads.capture(
+            snapshot,
+            &daemon.config.store_root,
+            &daemon.backend,
+            stopped,
+        ),
+        events::run(source, &daemon.uploads, daemon.shutdown.subscribe()),
+        daemon.spools.expire(daemon.shutdown.subscribe()),
+        daemon.export_periodic_metrics(),
+        finish,
+    );
+    if daemon.otel.enabled() {
+        daemon.export_otel_metrics().await;
+        daemon.otel.flush(OTEL_FLUSH_BUDGET).await;
+    }
+    http
+}
+
+async fn stopping(shutdown: &mut watch::Receiver<bool>) {
+    let _ = shutdown.wait_for(|stopped| *stopped).await;
+}
+
+fn class_name(class: CacheClass) -> &'static str {
+    match class {
+        CacheClass::Durable => "durable",
+        CacheClass::Passive => "passive",
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use ed25519_dalek::Signer as _;
+    use ed25519_dalek::SigningKey;
 
     #[test]
-    fn acceptance_promotes_passive_to_durable_and_never_demotes() {
-        let mut accepted = AcceptedPaths::default();
-        let hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-        assert_eq!(accepted.accept(hash, CacheClass::Passive), Acceptance::New);
-        assert_eq!(accepted.accept(hash, CacheClass::Durable), Acceptance::New);
+    fn derives_the_public_key_from_the_same_keypair_used_for_signing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("signing-key");
+        let key = SigningKey::from_bytes(&[7; 32]);
+        let pair = data_encoding::BASE64.encode(&key.to_keypair_bytes());
+        std::fs::write(&path, format!("cache-1:{pair}\n")).unwrap();
+        let public = data_encoding::BASE64.encode(key.verifying_key().as_bytes());
         assert_eq!(
-            accepted.accept(hash, CacheClass::Passive),
-            Acceptance::Duplicate
+            super::signing_public_key(&path).unwrap(),
+            format!("cache-1:{public}")
         );
-        assert_eq!(
-            accepted.accept(hash, CacheClass::Durable),
-            Acceptance::Duplicate
-        );
-    }
-
-    #[test]
-    fn signer_file_roundtrips_through_nix_store_key_format() {
-        // Build a deterministic 64-byte libsodium-style secret key
-        // (seed || public key), encode it the way
-        // `nix-store --generate-binary-cache-key` does, and load it.
-        let seed = [7_u8; 32];
-        let key = SigningKey::from_bytes(&seed);
-        let mut keypair = Vec::with_capacity(64);
-        keypair.extend_from_slice(&seed);
-        keypair.extend_from_slice(key.verifying_key().as_bytes());
-        let encoded = format!("test-key-1:{}", data_encoding::BASE64.encode(&keypair));
-
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("clock after epoch")
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!(
-            "gha-nix-cache-signer-{}-{nanos}",
-            std::process::id()
-        ));
-        std::fs::write(&path, format!("{encoded}\n")).unwrap();
-
-        let signer = load_signer(&path).unwrap();
-        assert_eq!(signer.name, "test-key-1");
-        let sig = signer.key.sign(b"fingerprint");
-        key.verifying_key()
-            .verify_strict(b"fingerprint", &sig)
-            .unwrap();
-        std::fs::remove_file(&path).unwrap();
-    }
-
-    #[test]
-    fn malformed_signer_files_are_invalid_data() {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("clock after epoch")
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!(
-            "gha-nix-cache-badsigner-{}-{nanos}",
-            std::process::id()
-        ));
-        for content in ["no-colon", "name:%%%", "name:AAAA"] {
-            std::fs::write(&path, content).unwrap();
-            let err = load_signer(&path).unwrap_err();
-            assert_eq!(err.kind(), io::ErrorKind::InvalidData, "content: {content}");
-        }
-        std::fs::remove_file(&path).unwrap();
     }
 }

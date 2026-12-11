@@ -12,7 +12,11 @@ permissions:
 
 jobs:
   passive-cache:
-    runs-on: ubuntu-24.04
+    runs-on: ${{ github.event.repository.fork && 'ubuntu-24.04' || 'depot-ubuntu-24.04-4' }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: ./actions/retention
+        with:
+          image: ghcr.io/${{ github.repository }}/cache:latest

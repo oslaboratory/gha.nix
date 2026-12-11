@@ -1,31 +1,63 @@
-//! `gha-nix-cache` command-line interface: the clap command tree and the
-//! entry point the binary drives.
+//! Command-line interface for the GitHub Actions Nix cache.
 
-pub mod action;
+mod action;
 pub mod backend;
 pub mod daemon;
-pub mod github;
+mod github;
 pub mod hook;
 pub mod nar;
+pub mod otel;
 mod passive_cleanup;
 
+use std::io::{self, Read as _};
 use std::net::SocketAddr;
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
-// Re-exported so the binary can call `Cli::parse` without a direct clap
-// dependency.
-pub use clap::Parser;
-use clap::{ArgAction, Args, Subcommand};
+use clap::{ArgAction, Args, Parser, Subcommand};
+use serde::{Deserialize, Serialize};
 
-use crate::daemon::config::{DaemonConfig, uring_override_from_env};
+use crate::backend::{BackendEnv, GhaBackend};
+use crate::daemon::config::DaemonConfig;
 use crate::daemon::control::Control;
+use crate::daemon::path_info::NixPathInfo;
 use crate::daemon::state;
+use crate::otel::OtelArgs;
+use crate::passive_cleanup::DEFAULT_PASSIVE_RETENTION_DAYS;
 
-/// Per-request budget for the `status` subcommand.
-const STATUS_BUDGET: Duration = Duration::from_secs(5);
+const STATUS_TIMEOUT: Duration = Duration::from_secs(5);
+const DAEMON_SECRETS_LIMIT: u64 = 1024 * 1024;
 
-/// The `gha-nix-cache` command line.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct DaemonSecrets {
+    results_url: String,
+    runtime_token: String,
+    otel: Option<OtelArgs>,
+}
+
+impl DaemonSecrets {
+    fn read_stdin() -> anyhow::Result<Self> {
+        let mut stdin = io::stdin().lock().take(DAEMON_SECRETS_LIMIT + 1);
+        let secrets = serde_json::from_reader(&mut stdin)
+            .map_err(|_| anyhow::anyhow!("invalid daemon secrets on stdin"))?;
+        anyhow::ensure!(stdin.limit() != 0, "daemon secrets exceed the size limit");
+        Ok(secrets)
+    }
+
+    fn encode(self) -> anyhow::Result<Vec<u8>> {
+        let bytes = serde_json::to_vec(&self)
+            .map_err(|_| anyhow::anyhow!("could not encode daemon secrets"))?;
+        anyhow::ensure!(
+            bytes.len() as u64 <= DAEMON_SECRETS_LIMIT,
+            "daemon secrets exceed the size limit"
+        );
+        Ok(bytes)
+    }
+}
+
 #[derive(Debug, Parser)]
 #[command(
     name = "gha-nix-cache",
@@ -33,226 +65,201 @@ const STATUS_BUDGET: Duration = Duration::from_secs(5);
     about = "GitHub Actions cache tooling"
 )]
 pub struct Cli {
+    /// Tracing filter. Falls back to `RUST_LOG`, runner debug, then info.
+    #[arg(long, global = true, env = "INPUT_LOG-LEVEL")]
+    log_level: Option<String>,
     #[command(subcommand)]
     pub command: Command,
 }
 
-/// Subcommands.
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Run the binary-cache bridge daemon (foreground; `action-start`
-    /// detaches it).
+    /// Run the binary-cache bridge in the foreground.
     Daemon(DaemonArgs),
-    /// Post-build-hook body: enqueue `OUT_PATHS` with the daemon. ALWAYS
-    /// exits 0 (a hook failure would fail the build); failures are counted
-    /// in `<state-file>.hook-failures`.
+    /// Enqueue `OUT_PATHS`. Record failures without failing the build.
     Hook(StateFileArg),
-    /// Print the daemon's `/api/status` counters as JSON.
+    /// Print the daemon report as JSON.
     Status(StateFileArg),
-    /// Action main phase: spawn the daemon, wait for health, register the
-    /// substituter, save state, write the step summary.
+    /// Start the cache daemon and register it with Nix.
     ActionStart(ActionStartArgs),
-    /// Action post phase: drain uploads, report, terminate the daemon.
+    /// Drain the cache daemon, report its results, and remove its registration.
     ActionStop(ActionStopArgs),
-    /// Delete passive cache entries idle for longer than the retention window.
+    /// Delete passive cache entries older than the inactivity window.
     PassiveCleanup(PassiveCleanupArgs),
-    /// Self-contained pipeline exercise: NAR encode, zstd, sha256, and the
-    /// HTTP surface against an in-process mock cache service. Hidden: it is
-    /// the PGO training workload and a build-time diagnostic, not part of
-    /// the user surface.
-    #[command(hide = true)]
-    Selftest,
+    /// Print the deterministic GitHub job or step traceparent.
+    Traceparent {
+        /// Exact GitHub step display name.
+        #[arg(long)]
+        step: Option<String>,
+    },
+    /// Export the GitHub workflow, jobs, and completed steps.
+    TraceRun(TraceRunArgs),
 }
 
-/// Flags mirroring [`DaemonConfig`]; every flag doubles as a `GHA_NIX_CACHE_*`
-/// environment variable.
 #[derive(Debug, Args)]
 pub struct DaemonArgs {
-    /// Listen address; port 0 lets the kernel pick.
-    #[arg(long, env = "GHA_NIX_CACHE_LISTEN", default_value = "127.0.0.1:0")]
-    pub listen: SocketAddr,
-    /// State file path (parent directory must exist).
-    #[arg(
-        long,
-        env = "GHA_NIX_CACHE_STATE_FILE",
-        default_value = state::DEFAULT_PATH
-    )]
-    pub state_file: PathBuf,
-    /// Spool directory (default: $RUNNER_TEMP/gha-nix-cache-spool).
+    /// Loopback listen address. Use port 0 to let the OS choose a port.
+    #[arg(long, env = "GHA_NIX_CACHE_LISTEN")]
+    listen: Option<SocketAddr>,
+    #[command(flatten)]
+    state: StateFileArg,
+    /// Directory for in-flight NARs.
     #[arg(long, env = "GHA_NIX_CACHE_SPOOL_DIR")]
-    pub spool_dir: Option<PathBuf>,
-    /// Upstream cache for the cutoff check.
-    #[arg(
-        long,
-        env = "GHA_NIX_CACHE_UPSTREAM",
-        default_value = crate::daemon::config::DEFAULT_UPSTREAM
-    )]
-    pub upstream: String,
-    /// zstd compression level for NAR payloads.
-    #[arg(
-        long,
-        env = "GHA_NIX_CACHE_ZSTD_LEVEL",
-        default_value_t = crate::daemon::config::DEFAULT_ZSTD_LEVEL
-    )]
-    pub zstd_level: i32,
-    /// Max concurrent uploads.
-    #[arg(
-        long,
-        env = "GHA_NIX_CACHE_UPLOAD_JOBS",
-        default_value_t = crate::daemon::config::DEFAULT_UPLOAD_JOBS
-    )]
-    pub upload_jobs: usize,
-    /// Narinfo signing key file (nix-store --generate-binary-cache-key).
+    spool_dir: Option<PathBuf>,
+    /// Maximum number of concurrent uploads.
+    #[arg(long, env = "GHA_NIX_CACHE_UPLOAD_JOBS")]
+    upload_jobs: Option<NonZeroUsize>,
+    /// Path to a Nix cache signing key.
     #[arg(long, env = "GHA_NIX_CACHE_SIGN_KEY")]
-    pub sign_key: Option<PathBuf>,
+    sign_key: Option<PathBuf>,
     /// Priority advertised in /nix-cache-info.
+    #[arg(long, env = "GHA_NIX_CACHE_PRIORITY")]
+    priority: Option<u32>,
+    /// Capture store paths that appear during the job. Use =false to disable.
     #[arg(
         long,
-        env = "GHA_NIX_CACHE_PRIORITY",
-        default_value_t = crate::daemon::config::DEFAULT_PRIORITY
+        env = "GHA_NIX_CACHE_PASSIVE_CACHE",
+        action = ArgAction::Set,
+        num_args = 0..=1,
+        default_missing_value = "true"
     )]
-    pub priority: u32,
-    /// Capture store paths that appear during the job as passive cache entries.
-    #[arg(long, env = "GHA_NIX_CACHE_PASSIVE_CACHE", action = ArgAction::SetTrue)]
-    pub passive_cache: bool,
-    /// Log verbosity. Precedence: this flag (`GHA_NIX_CACHE_LOG_LEVEL`) >
-    /// `RUST_LOG` > `RUNNER_DEBUG=1` (debug) > info; the daemon's tracing
-    /// init applies the fallbacks when the flag is absent.
-    #[arg(long, env = "GHA_NIX_CACHE_LOG_LEVEL")]
-    pub log_level: Option<crate::daemon::config::LogLevel>,
+    passive_cache: Option<bool>,
+    /// Read one JSON object with cache credentials and OTLP settings, then EOF.
+    #[arg(long)]
+    secrets_from_stdin: bool,
+    #[command(flatten)]
+    otel: OtelArgs,
 }
 
-/// The one flag `hook` and `status` share.
-#[derive(Debug, Args)]
-pub struct StateFileArg {
-    /// Daemon state file to read the port and token from.
-    #[arg(
-        long,
-        env = "GHA_NIX_CACHE_STATE_FILE",
-        default_value = state::DEFAULT_PATH
-    )]
-    pub state_file: PathBuf,
-}
-
-/// `action-start` flags. Every flag falls back to the corresponding
-/// `INPUT_*` action-input variable (empty input = absent), because the
-/// node shim passes no arguments.
-#[derive(Debug, Args)]
-pub struct ActionStartArgs {
-    /// State file path (INPUT_STATE-FILE, then /etc/nix/gha-nix-cache/state.json).
-    #[arg(long)]
-    pub state_file: Option<PathBuf>,
-    /// Narinfo signing key file (INPUT_SIGN-KEY when absent).
-    #[arg(long)]
-    pub sign_key: Option<PathBuf>,
-    /// Bring-up budget in milliseconds, measured from the composite
-    /// step's pre-installer mark to full daemon configuration
-    /// (INPUT_STARTUP-BUDGET-MS when absent; default 10000).
-    #[arg(long)]
-    pub startup_budget_ms: Option<u64>,
-    /// Fail the step when the measured bring-up total exceeds the budget
-    /// (INPUT_ENFORCE-BUDGET when absent; default false). Never enforced
-    /// in flake (dogfood build) mode.
-    #[arg(long, action = ArgAction::Set)]
-    pub enforce_budget: Option<bool>,
-    /// Passive cache inactivity retention in days (INPUT_PASSIVE-RETENTION-DAYS
-    /// when absent; default 2). Zero disables capture and cleanup.
-    #[arg(long)]
-    pub passive_retention_days: Option<u64>,
-    /// Delete stale passive entries in the post phase (INPUT_PASSIVE-CLEANUP
-    /// when absent; default true). Capture remains enabled independently.
-    #[arg(long, action = ArgAction::Set)]
-    pub passive_cleanup: Option<bool>,
-}
-
-/// `passive-cleanup` flags.
-#[derive(Debug, Args)]
-pub struct PassiveCleanupArgs {
-    /// Passive cache inactivity retention in days.
-    #[arg(long, default_value_t = 2)]
-    pub retention_days: u64,
-}
-
-/// `action-stop` flags.
-#[derive(Debug, Args)]
-pub struct ActionStopArgs {
-    /// Passive cache inactivity retention in days (INPUT_PASSIVE-RETENTION-DAYS
-    /// when absent; default 2). Zero disables cleanup.
-    #[arg(long)]
-    pub passive_retention_days: Option<u64>,
-    /// Delete stale passive entries in the post phase (saved action state
-    /// when absent; default true).
-    #[arg(long, action = ArgAction::Set)]
-    pub passive_cleanup: Option<bool>,
-}
-
-impl From<DaemonArgs> for DaemonConfig {
-    fn from(args: DaemonArgs) -> Self {
-        Self {
-            listen: args.listen,
-            state_file: args.state_file,
-            spool_dir: args.spool_dir,
-            upstream: args.upstream,
-            zstd_level: args.zstd_level,
-            upload_jobs: args.upload_jobs,
-            sign_key: args.sign_key,
-            priority: args.priority,
-            log_level: args.log_level,
-            passive_cache: args.passive_cache,
-            // GHA_NIX_CACHE_URING is a pure env override (no flag): it gates a
-            // machine-level capability probe, not per-invocation behavior.
-            uring_override: uring_override_from_env(
-                std::env::var("GHA_NIX_CACHE_URING").ok().as_deref(),
-            ),
-        }
+impl DaemonArgs {
+    async fn serve(self) -> anyhow::Result<()> {
+        let (env, otel) = if self.secrets_from_stdin {
+            let secrets = tokio::task::spawn_blocking(DaemonSecrets::read_stdin).await??;
+            (
+                BackendEnv::new(&secrets.results_url, secrets.runtime_token)?,
+                secrets.otel.unwrap_or_default().config()?,
+            )
+        } else {
+            (BackendEnv::from_env()?, self.otel.with_env()?.config()?)
+        };
+        let defaults = DaemonConfig::default();
+        let config = DaemonConfig {
+            bind_addr: self.listen.unwrap_or(defaults.bind_addr),
+            state_file: self.state.state_file,
+            spool_dir: self.spool_dir.unwrap_or(defaults.spool_dir),
+            upload_jobs: self
+                .upload_jobs
+                .map_or(defaults.upload_jobs, NonZeroUsize::get),
+            sign_key_path: self.sign_key,
+            priority: self.priority.unwrap_or(defaults.priority),
+            passive_capture: self.passive_cache.unwrap_or(defaults.passive_capture),
+            otel,
+            ..defaults
+        };
+        let backend = Arc::new(GhaBackend::new(&env)?);
+        daemon::run(config, backend, Arc::new(NixPathInfo)).await
     }
 }
 
-/// Run the parsed command line.
+#[derive(Debug, Args)]
+pub struct StateFileArg {
+    /// Daemon state file containing its port and control credential.
+    #[arg(long, env = "GHA_NIX_CACHE_STATE_FILE", default_value = state::DEFAULT_PATH)]
+    state_file: PathBuf,
+}
+
+#[derive(Debug, Args)]
+pub struct ActionStartArgs {
+    /// Override the state file selected by the action input.
+    #[arg(long)]
+    state_file: Option<PathBuf>,
+    /// Override the signing key selected by the action input.
+    #[arg(long)]
+    sign_key: Option<PathBuf>,
+    /// Passive cache inactivity window in days. Zero disables capture and cleanup.
+    #[arg(long)]
+    passive_retention_days: Option<u64>,
+    /// Delete expired passive entries in the post step.
+    #[arg(long, action = ArgAction::Set, num_args = 0..=1, default_missing_value = "true")]
+    passive_cleanup: Option<bool>,
+    /// Render the drain report in the job summary.
+    #[arg(long, action = ArgAction::Set, num_args = 0..=1, default_missing_value = "true")]
+    summary: Option<bool>,
+    #[command(flatten)]
+    otel: OtelArgs,
+}
+
+#[derive(Debug, Args)]
+pub struct ActionStopArgs {
+    /// Override the saved passive retention window. Zero disables cleanup.
+    #[arg(long)]
+    passive_retention_days: Option<u64>,
+    /// Override whether the post step deletes expired passive entries.
+    #[arg(long, action = ArgAction::Set, num_args = 0..=1, default_missing_value = "true")]
+    passive_cleanup: Option<bool>,
+    /// Override whether to render the job summary.
+    #[arg(long, action = ArgAction::Set, num_args = 0..=1, default_missing_value = "true")]
+    summary: Option<bool>,
+}
+
+#[derive(Debug, Args)]
+pub struct TraceRunArgs {
+    #[command(flatten)]
+    otel: OtelArgs,
+}
+
+#[derive(Debug, Args)]
+pub struct PassiveCleanupArgs {
+    /// Passive cache inactivity window in days.
+    #[arg(long, default_value_t = DEFAULT_PASSIVE_RETENTION_DAYS)]
+    retention_days: u64,
+}
+
+#[derive(Serialize)]
+struct PassiveCleanupReport {
+    deleted: usize,
+}
+
+/// Execute a parsed command on the caller's Tokio runtime.
 ///
 /// # Errors
 ///
-/// Returns any error produced while executing the requested command. The
-/// `hook` subcommand never errors by contract (a post-build hook exit != 0
-/// fails the build).
-pub fn run(cli: Cli) -> anyhow::Result<()> {
+/// Propagates command failures, except that the post-build hook records
+/// enqueue failures without failing the build.
+pub async fn run(cli: Cli) -> anyhow::Result<()> {
+    let log_level = cli.log_level.as_deref();
+    github::init_tracing(log_level);
     match cli.command {
-        Command::Daemon(args) => crate::daemon::run(args.into()),
-        Command::Selftest => crate::daemon::selftest::run(),
+        Command::Daemon(args) => args.serve().await,
         Command::Hook(args) => {
             let out_paths = std::env::var("OUT_PATHS").unwrap_or_default();
-            let drv_path = std::env::var("DRV_PATH").ok();
             if let hook::HookOutcome::Failed(reason) =
-                hook::run_hook(&args.state_file, &out_paths, drv_path.as_deref())
+                hook::run_hook(&args.state_file, &out_paths).await
             {
-                eprintln!("gha-nix-cache hook: enqueue failed (recorded): {reason}");
+                tracing::warn!(%reason, "post-build hook enqueue failed");
             }
             Ok(())
         }
         Command::Status(args) => {
             let state = state::read(&args.state_file)?;
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()?;
-            let control = Control::new(state.port, state.token, STATUS_BUDGET)?;
-            let status = runtime.block_on(control.status())?;
-            println!("{status}");
+            let control = Control::new(state.port, state.token, STATUS_TIMEOUT);
+            println!("{}", serde_json::to_string(&control.status().await?)?);
             Ok(())
         }
         Command::PassiveCleanup(args) => {
-            let deleted = passive_cleanup::cleanup(args.retention_days)?;
-            println!("{{\"deleted\":{deleted}}}");
+            let deleted = passive_cleanup::cleanup(args.retention_days).await?;
+            println!(
+                "{}",
+                serde_json::to_string(&PassiveCleanupReport { deleted })?
+            );
             Ok(())
         }
-        Command::ActionStart(args) => {
-            // Workflow-command tracing lives in the CLI (a step process);
-            // the detached daemon logs to a file and never emits commands.
-            github::init_tracing();
-            action::start(&args)
+        Command::ActionStart(args) => action::start(args, log_level).await,
+        Command::ActionStop(args) => action::stop(&args).await,
+        Command::Traceparent { step } => {
+            println!("{}", otel::github_traceparent(step.as_deref())?);
+            Ok(())
         }
-        Command::ActionStop(args) => {
-            github::init_tracing();
-            action::stop(&args)
-        }
+        Command::TraceRun(args) => otel::trace_run(args.otel).await,
     }
 }

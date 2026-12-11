@@ -1,132 +1,179 @@
-//! Runner-injected environment contract: only node/docker action steps receive the cache service
-//! credentials; `run:` steps never see them.
+//! Cache service credentials injected into GitHub Actions node and Docker steps.
 
 use std::fmt;
 
-/// Credentials and endpoint for the cache service v2, read from the job
-/// environment of a node/docker action step.
-#[derive(Clone, Debug)]
-pub struct RunnerEnv {
-    /// `ACTIONS_RUNTIME_TOKEN`: bearer token for twirp calls. NEVER attached
-    /// to SAS blob requests.
-    pub token: String,
-    /// `ACTIONS_RESULTS_URL`, normalized to end with exactly one `/` so
-    /// `{results_url}twirp/...` concatenation is well-formed.
-    pub results_url: String,
+use reqwest::header::HeaderValue;
+use url::{Host, Url};
+
+use super::BackendError;
+use super::error::is_http_url;
+use crate::github::env_value;
+
+pub const ENV_RUNTIME_TOKEN: &str = "ACTIONS_RUNTIME_TOKEN";
+pub const ENV_RESULTS_URL: &str = "ACTIONS_RESULTS_URL";
+
+const BEARER_PREFIX: &str = "Bearer ";
+
+#[derive(Clone)]
+pub struct BackendEnv {
+    authorization: HeaderValue,
+    results_url: Url,
 }
 
-const TOKEN_VAR: &str = "ACTIONS_RUNTIME_TOKEN";
-const RESULTS_URL_VAR: &str = "ACTIONS_RESULTS_URL";
-const V2_VAR: &str = "ACTIONS_CACHE_SERVICE_V2";
-
-impl RunnerEnv {
-    /// Read the cache service credentials from the process environment.
-    ///
+impl BackendEnv {
     /// # Errors
     ///
-    /// Returns [`EnvError`] when `ACTIONS_RUNTIME_TOKEN` or
-    /// `ACTIONS_RESULTS_URL` is missing or empty. The error text explains the
-    /// runner-side injection rule so the failure is self-diagnosing.
-    pub fn from_env() -> Result<Self, EnvError> {
-        Self::from_lookup(|name| std::env::var(name).ok())
-    }
-
-    /// [`RunnerEnv::from_env`] with an injectable variable source. Exists so
-    /// tests never mutate process-global environment (`std::env::set_var` is
-    /// `unsafe` in edition 2024).
-    ///
-    /// # Errors
-    ///
-    /// Same contract as [`RunnerEnv::from_env`].
-    fn from_lookup(get: impl Fn(&'static str) -> Option<String>) -> Result<Self, EnvError> {
-        let read = |name: &'static str| match get(name) {
-            Some(v) if !v.is_empty() => Ok(v),
-            _ => Err(EnvError { missing: name }),
-        };
-        let token = read(TOKEN_VAR)?;
-        let raw_url = read(RESULTS_URL_VAR)?;
-        // v2 presence is informational: on GitHub-hosted and Depot runners the
-        // variable is set; its absence is worth a warning but the twirp
-        // endpoint is still the only dialect this client speaks.
-        if get(V2_VAR).is_none() {
-            tracing::warn!(
-                var = V2_VAR,
-                "cache service v2 marker absent; proceeding with twirp anyway"
-            );
+    /// Returns [`BackendError::Config`] when the endpoint or token is invalid.
+    pub fn new(results_url: &str, mut runtime_token: String) -> Result<Self, BackendError> {
+        if runtime_token.trim().is_empty() {
+            return Err(BackendError::Config(
+                "ACTIONS_RUNTIME_TOKEN must not be empty",
+            ));
         }
-        let results_url = format!("{}/", raw_url.trim_end_matches('/'));
-        Ok(Self { token, results_url })
+        let mut results_url =
+            parse_http_base_url(results_url, true).map_err(|_| INVALID_RESULTS_URL)?;
+        if !results_url.path().ends_with('/') || results_url.path().ends_with("//") {
+            let directory = format!("{}/", results_url.path().trim_end_matches('/'));
+            results_url.set_path(&directory);
+        }
+        runtime_token.insert_str(0, BEARER_PREFIX);
+        let mut authorization = HeaderValue::try_from(runtime_token).map_err(|_| {
+            BackendError::Config("ACTIONS_RUNTIME_TOKEN is not a valid HTTP header value")
+        })?;
+        authorization.set_sensitive(true);
+        Ok(Self {
+            authorization,
+            results_url,
+        })
+    }
+
+    /// # Errors
+    ///
+    /// Returns [`BackendError::Config`] when the runner variables are absent or invalid.
+    pub fn from_env() -> Result<Self, BackendError> {
+        Self::from_lookup(env_value)
+    }
+
+    fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Result<Self, BackendError> {
+        let runtime_token = get(ENV_RUNTIME_TOKEN)
+            .filter(|token| !token.trim().is_empty())
+            .ok_or(BackendError::Config(
+                "ACTIONS_RUNTIME_TOKEN is required; launch from the gha.nix setup action",
+            ))?;
+        let raw = get(ENV_RESULTS_URL).ok_or(BackendError::Config(
+            "ACTIONS_RESULTS_URL is required; launch from the gha.nix setup action",
+        ))?;
+        Self::new(&raw, runtime_token)
+    }
+
+    /// # Panics
+    ///
+    /// Only if the internal UTF-8 invariant is broken. Construction accepts a `String`.
+    #[must_use]
+    pub fn runtime_token(&self) -> &str {
+        std::str::from_utf8(&self.authorization.as_bytes()[BEARER_PREFIX.len()..])
+            .expect("the bearer token came from a UTF-8 string")
+    }
+
+    #[must_use]
+    pub fn results_url(&self) -> &Url {
+        &self.results_url
+    }
+
+    pub(super) fn authorization(&self) -> HeaderValue {
+        self.authorization.clone()
     }
 }
 
-/// A required runner environment variable was missing or empty.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct EnvError {
-    /// The variable that was absent.
-    pub missing: &'static str,
+const INVALID_RESULTS_URL: BackendError = BackendError::Config(
+    "ACTIONS_RESULTS_URL must use HTTPS or loopback HTTP without credentials, query or fragment",
+);
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum UrlError {
+    #[error("expected an HTTP(S) base URL without credentials, query or fragment")]
+    InvalidBase,
+    #[error("credentials require HTTPS or a loopback IP address")]
+    InsecureTransport,
 }
 
-impl fmt::Display for EnvError {
+pub(crate) fn parse_http_base_url(
+    raw: &str,
+    require_https_unless_loopback: bool,
+) -> Result<Url, UrlError> {
+    let url = Url::parse(raw).map_err(|_| UrlError::InvalidBase)?;
+    if !is_http_url(&url)
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(UrlError::InvalidBase);
+    }
+    if require_https_unless_loopback && url.scheme() == "http" {
+        match url.host() {
+            Some(Host::Ipv4(addr)) if addr.is_loopback() => {}
+            Some(Host::Ipv6(addr)) if addr.is_loopback() => {}
+            _ => return Err(UrlError::InsecureTransport),
+        }
+    }
+    Ok(url)
+}
+
+impl fmt::Debug for BackendEnv {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "{} is not set: the GitHub runner injects it only into node/docker \
-                action steps (never `run:` steps); launch this process from the \
-                gha.nix setup action (oslaboratory/gha.nix), \
-                which captures and forwards the cache service credentials",
-            self.missing
-        )
+        f.debug_struct("BackendEnv")
+            .field(
+                "results_url",
+                &BackendError::redact_url(self.results_url.as_str()),
+            )
+            .field("runtime_token", &"<redacted>")
+            .field("authorization", &"<redacted>")
+            .finish()
     }
 }
-
-impl std::error::Error for EnvError {}
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn lookup(vars: &[(&'static str, &str)]) -> impl Fn(&'static str) -> Option<String> {
-        let owned: Vec<(&'static str, String)> =
-            vars.iter().map(|(k, v)| (*k, (*v).to_owned())).collect();
-        move |name| {
-            owned
-                .iter()
-                .find(|(k, _)| *k == name)
-                .map(|(_, v)| v.clone())
+    #[test]
+    fn config_preserves_a_base_path_and_redacts_the_token() {
+        let env = BackendEnv::from_lookup(|name| match name {
+            ENV_RUNTIME_TOKEN => Some("test-private-token".to_owned()),
+            ENV_RESULTS_URL => Some("https://results.example/cache///".to_owned()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(env.results_url().as_str(), "https://results.example/cache/");
+        assert_eq!(env.runtime_token(), "test-private-token");
+        assert!(!format!("{env:?}").contains("test-private-token"));
+    }
+
+    #[test]
+    fn invalid_endpoint_does_not_echo_the_supplied_url() {
+        let error = BackendEnv::from_lookup(|name| match name {
+            ENV_RUNTIME_TOKEN => Some("token".to_owned()),
+            ENV_RESULTS_URL => Some("https://results.example/?sig=test-private-sas".to_owned()),
+            _ => None,
+        })
+        .unwrap_err();
+        assert!(matches!(error, BackendError::Config(_)));
+        assert!(!format!("{error:?} {error}").contains("test-private-sas"));
+    }
+
+    #[test]
+    fn cleartext_credentials_require_a_loopback_address() {
+        for endpoint in ["http://127.0.0.2/cache", "http://[::1]/cache"] {
+            assert!(BackendEnv::new(endpoint, "token".to_owned()).is_ok());
         }
-    }
-
-    #[test]
-    fn missing_token_names_var_and_setup_action() {
-        let err = RunnerEnv::from_lookup(lookup(&[])).unwrap_err();
-        assert_eq!(err.missing, TOKEN_VAR);
-        assert!(err.to_string().contains("node/docker"));
-        assert!(err.to_string().contains("oslaboratory/gha.nix"));
-    }
-
-    #[test]
-    fn missing_results_url_reported_after_token() {
-        let err = RunnerEnv::from_lookup(lookup(&[(TOKEN_VAR, "tok")])).unwrap_err();
-        assert_eq!(err.missing, RESULTS_URL_VAR);
-    }
-
-    #[test]
-    fn empty_value_counts_as_missing() {
-        let err =
-            RunnerEnv::from_lookup(lookup(&[(TOKEN_VAR, ""), (RESULTS_URL_VAR, "u")])).unwrap_err();
-        assert_eq!(err.missing, TOKEN_VAR);
-    }
-
-    #[test]
-    fn results_url_normalized_to_single_trailing_slash() {
-        for raw in [
-            "https://results.local/path",
-            "https://results.local/path/",
-            "https://results.local/path///",
-        ] {
-            let env = RunnerEnv::from_lookup(lookup(&[(TOKEN_VAR, "tok"), (RESULTS_URL_VAR, raw)]))
-                .unwrap();
-            assert_eq!(env.results_url, "https://results.local/path/");
+        for endpoint in ["http://example.com/cache", "http://[::2]/cache"] {
+            assert!(matches!(
+                parse_http_base_url(endpoint, true),
+                Err(UrlError::InsecureTransport)
+            ));
+            assert!(parse_http_base_url(endpoint, false).is_ok());
         }
+        assert!(BackendEnv::new("https://example.com", "one\ntwo".to_owned()).is_err());
     }
 }
