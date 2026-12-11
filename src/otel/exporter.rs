@@ -196,6 +196,10 @@ impl OtelArgs {
             })
             .transpose()
     }
+
+    pub(super) fn log_redaction_credentials(&self) -> (Option<&str>, Option<&str>) {
+        (self.token.as_deref(), self.headers.as_deref())
+    }
 }
 
 pub(crate) fn clear_export_env(command: &mut Command) -> &mut Command {
@@ -273,7 +277,7 @@ fn sensitive(mut value: HeaderValue) -> HeaderValue {
     value
 }
 
-fn percent_decode(value: &str) -> Result<Cow<'_, [u8]>, OtelConfigError> {
+pub(super) fn percent_decode(value: &str) -> Result<Cow<'_, [u8]>, OtelConfigError> {
     let mut bytes = value.as_bytes();
     if !bytes.contains(&b'%') {
         return Ok(Cow::Borrowed(bytes));
