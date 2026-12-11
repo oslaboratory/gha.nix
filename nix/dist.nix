@@ -46,7 +46,10 @@ in
         image="ghcr.io/''${GITHUB_REPOSITORY,,}/cache"
         : "''${GITHUB_ACTOR:?GITHUB_ACTOR is required}"
         : "''${GITHUB_TOKEN:?GITHUB_TOKEN is required}"
-        oras login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<< "$GITHUB_TOKEN" >&2
+        registry_config="''${DOCKER_CONFIG:-$HOME/.docker}/config.json"
+        mkdir -p "$(dirname "$registry_config")"
+        auth=$(printf '%s:%s' "$GITHUB_ACTOR" "$GITHUB_TOKEN" | base64 | tr -d '\n')
+        (umask 077 && jq -n --arg a "$auth" '{auths: {"ghcr.io": {auth: $a}}}' >"$registry_config")
       '';
       verifyProvenance = ''
         verify_provenance() {
@@ -150,6 +153,7 @@ in
       publishPlatform = pkgs.writeShellApplication {
         name = "publish-platform";
         runtimeInputs = [
+          pkgs.coreutils
           pkgs.jq
           pkgs.oras
         ];
@@ -161,8 +165,8 @@ in
           ${registryLogin}
           tag="sha-$GITHUB_SHA-$2"
           expected=$(oras manifest fetch --oci-layout --descriptor "$1:platform" | jq -er .digest)
-          oras cp --from-oci-layout "$1:platform" "$image:$tag" >&2
-          digest=$(oras manifest fetch --descriptor "$image:$tag" | jq -er .digest)
+          oras cp --from-oci-layout --to-registry-config "$registry_config" "$1:platform" "$image:$tag" >&2
+          digest=$(oras manifest fetch --registry-config "$registry_config" --descriptor "$image:$tag" | jq -er .digest)
           if [ "$digest" != "$expected" ]; then
             echo "published manifest $digest differs from local manifest $expected" >&2
             exit 1
@@ -174,6 +178,7 @@ in
       publishIndex = pkgs.writeShellApplication {
         name = "publish-index";
         runtimeInputs = [
+          pkgs.coreutils
           pkgs.gh
           pkgs.jq
           pkgs.oras
@@ -189,7 +194,7 @@ in
             verify_provenance "$image@$digest"
           done
 
-          index=$(oras manifest index create "$image" "$@" --output - \
+          index=$(oras manifest index create --registry-config "$registry_config" "$image" "$@" --output - \
             --annotation "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
             --annotation "org.opencontainers.image.revision=$GITHUB_SHA")
           if ! jq -e --argjson platforms ${lib.escapeShellArg (builtins.toJSON shippedPlatforms)} '
@@ -199,7 +204,7 @@ in
             exit 1
           fi
           digest=$(printf %s "$index" |
-            oras manifest push --descriptor --media-type application/vnd.oci.image.index.v1+json \
+            oras manifest push --registry-config "$registry_config" --descriptor --media-type application/vnd.oci.image.index.v1+json \
               "$image:sha-$GITHUB_SHA" - | jq -er .digest)
           printf '%s@%s\n' "$image" "$digest"
         '';
@@ -208,6 +213,7 @@ in
       promoteIndex = pkgs.writeShellApplication {
         name = "promote-index";
         runtimeInputs = [
+          pkgs.coreutils
           pkgs.gh
           pkgs.jq
           pkgs.oras
@@ -220,7 +226,7 @@ in
           ${registryLogin}
           ${verifyProvenance}
           digest=$1
-          published=$(oras manifest fetch --descriptor "$image:sha-$GITHUB_SHA" | jq -er .digest)
+          published=$(oras manifest fetch --registry-config "$registry_config" --descriptor "$image:sha-$GITHUB_SHA" | jq -er .digest)
           if [ "$digest" != "$published" ]; then
             echo "revision tag resolves to $published, expected $digest" >&2
             exit 1
@@ -231,8 +237,8 @@ in
             echo 'main advanced; leaving latest unchanged' >&2
             exit 0
           fi
-          oras tag "$image@$digest" latest
-          latest=$(oras manifest fetch --descriptor "$image:latest" | jq -er .digest)
+          oras tag --registry-config "$registry_config" "$image@$digest" latest
+          latest=$(oras manifest fetch --registry-config "$registry_config" --descriptor "$image:latest" | jq -er .digest)
           if [ "$latest" != "$digest" ]; then
             echo "latest resolves to $latest, expected $digest" >&2
             exit 1
