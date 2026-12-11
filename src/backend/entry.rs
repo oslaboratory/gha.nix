@@ -1,73 +1,53 @@
-//! Packed cache entries: key/version scheme, the `GNC1` header, and the
-//! high-level [`CacheEntryClient`].
-//!
-//! One cache entry per store path packs the narinfo and the zstd NAR into a
-//! single blob (: two entries and ~6 round
-//! trips per path burn the 200 uploads/min/repo budget twice as fast).
+//! The `GNC1` packed header and the cache backend's lookup and upload contract.
 
-use std::fmt;
-use std::ops::Range;
+use std::fmt::{self, Write as _};
+use std::path::PathBuf;
 
-use crate::nar::NarInfo;
+use bytes::Bytes;
+use http_body::Body;
+use http_body_util::{BodyExt as _, combinators::UnsyncBoxBody};
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::time::Instant;
+use url::Url;
 
-use crate::backend::blob::{BlobReader, BlobWriter, ByteStream};
-use crate::backend::retry::WriteGate;
-use crate::backend::twirp::TwirpClient;
-use crate::backend::{BackendError, RunnerEnv};
+use crate::nar::{Compression, NarInfo, NarInfoError, StoreHash, StorePath};
 
-/// Magic prefix of a packed entry blob.
+use super::blob::{BlobIdentity, BlobReader, BlobWriter, PackedUpload};
+use super::retry::{
+    GatePermitResult, RatePacer, RetryFailure, RetryOutcome, RetryPolicy, WriteGate,
+};
+use super::twirp::{CreateResult, FinalizeResult, PACER_SCOPE, TwirpClient};
+use super::{BackendEnv, BackendError, BackendServiceMetrics, ErrorClass, TwirpCode, http_client};
+
 pub const MAGIC: [u8; 4] = *b"GNC1";
-
-/// Sanity bound on the narinfo segment. Real narinfos are a few hundred
-/// bytes; anything past 1 MiB is corruption, not data.
 pub const MAX_NARINFO_LEN: u32 = 1024 * 1024;
-
-/// Default first-probe window for [`CacheEntryClient::lookup`] (64 KiB
-/// covers every real-world narinfo in one round trip).
+const HEADER_BYTES: usize = 8;
 const PROBE_WINDOW: u64 = 64 * 1024;
-
-/// Compression label and salt baked into the version string.
 const VERSION_SUFFIX: &str = "|zstd|1.0";
 
-/// Retention class for a packed cache entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CacheClass {
-    /// Built paths and explicit `nix copy` uploads.
     Durable,
-    /// Paths discovered from the daemon's store delta.
     Passive,
 }
 
 impl CacheClass {
-    /// Cache key for a store path hash part.
     #[must_use]
-    pub fn key(self, hash_part: &str) -> String {
-        let prefix = match self {
+    pub fn key(self, hash: StoreHash) -> String {
+        format!("{}{hash}", self.prefix())
+    }
+
+    #[must_use]
+    pub const fn prefix(self) -> &'static str {
+        match self {
             Self::Durable => "nix/v1/",
             Self::Passive => "nix/passive/v1/",
-        };
-        let mut key = String::with_capacity(prefix.len() + hash_part.len());
-        key.push_str(prefix);
-        key.push_str(hash_part);
-        key
+        }
     }
 }
 
-/// Version discriminator for `key`: lowercase hex sha256 of
-/// `<key>|zstd|1.0`.
-///
-/// The input is the KEY, not the full store path: a narinfo `GET
-/// /{hash}.narinfo` gives the daemon only the 32-character hash part, so
-/// both lookup and upload must be able to derive the version from the hash
-/// part alone. The shape (sha256 over `|`-joined components plus the `1.0`
-/// salt) deliberately mirrors the toolkit's `getCacheVersion` so our entries
-/// live in a disjoint, well-formed version namespace on every
-/// actions-cache-compatible service ( "version
-/// computation": the server treats `version` as an opaque exact-match
-/// discriminator).
-#[must_use]
+// Lookup receives just the store hash, so the version must derive from the key
+// rather than from the name or the full path.
 fn cache_version(key: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(key.as_bytes());
@@ -75,490 +55,740 @@ fn cache_version(key: &str) -> String {
     data_encoding::HEXLOWER.encode(&hasher.finalize())
 }
 
-/// Parsed header of a packed entry.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct PackedHeader {
-    /// The narinfo stored in the entry.
     pub narinfo: NarInfo,
-    /// Byte offset of the zstd NAR segment within the blob.
     pub nar_offset: u64,
 }
 
-/// Malformed packed entry header.
-#[derive(Debug)]
-pub enum PackedError {
-    /// The first four bytes were not `GNC1`.
-    BadMagic([u8; 4]),
-    /// More bytes are required. `need` is the total prefix length that
-    /// would allow parsing to proceed; recoverable when the caller can
-    /// fetch a wider range.
-    Truncated {
-        /// Bytes available.
-        have: usize,
-        /// Total bytes required.
-        need: usize,
-    },
-    /// Declared narinfo length exceeds [`MAX_NARINFO_LEN`].
-    TooLarge(u32),
-    /// The narinfo segment is not UTF-8.
-    NotUtf8,
-    /// The narinfo text failed to parse.
-    NarInfo(crate::nar::NarInfoError),
-}
-
-impl fmt::Display for PackedError {
+impl fmt::Debug for PackedHeader {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::BadMagic(m) => write!(f, "bad magic {m:02x?} (expected GNC1)"),
-            Self::Truncated { have, need } => {
-                write!(f, "truncated header: have {have} bytes, need {need}")
-            }
-            Self::TooLarge(len) => write!(f, "narinfo length {len} exceeds 1 MiB sanity bound"),
-            Self::NotUtf8 => f.write_str("narinfo segment is not valid UTF-8"),
-            Self::NarInfo(e) => write!(f, "narinfo: {e}"),
-        }
+        f.debug_struct("PackedHeader")
+            .field("nar_offset", &self.nar_offset)
+            .finish_non_exhaustive()
     }
 }
 
-impl std::error::Error for PackedError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::NarInfo(e) => Some(e),
-            _ => None,
-        }
-    }
+#[derive(Debug, thiserror::Error)]
+pub enum PackedError {
+    #[error("bad packed entry magic {0:02x?} (expected GNC1)")]
+    BadMagic([u8; 4]),
+    #[error("truncated packed header: have {have} bytes, need {need}")]
+    Truncated { have: usize, need: usize },
+    #[error("narinfo length {0} exceeds the 1 MiB bound")]
+    TooLarge(u32),
+    #[error("packed narinfo is not UTF-8")]
+    NotUtf8,
+    #[error("packed narinfo: {0}")]
+    NarInfo(#[from] NarInfoError),
 }
 
-/// Serialize the packed entry header: `GNC1` + u32 LE narinfo byte length +
-/// the exact `NarInfo::to_string()` bytes. The zstd NAR stream follows
-/// immediately after in the blob.
-///
-/// # Panics
-///
-/// If the rendered narinfo text exceeds `u32::MAX` bytes; real narinfos are
-/// a few hundred bytes, and [`parse_packed_header`] bounds them at 1 MiB.
-#[must_use]
-pub fn write_packed_header(narinfo: &NarInfo) -> Vec<u8> {
-    let text = narinfo.to_string();
-    let len = u32::try_from(text.len()).expect("narinfo text always far below 4 GiB");
-    let mut out = Vec::with_capacity(8 + text.len());
-    out.extend_from_slice(&MAGIC);
-    out.extend_from_slice(&len.to_le_bytes());
-    out.extend_from_slice(text.as_bytes());
-    out
-}
-
-/// Parse a packed entry header from the blob prefix.
+/// Serialize `GNC1`, the little-endian narinfo length, and the narinfo bytes.
 ///
 /// # Errors
 ///
-/// [`PackedError::Truncated`] when `bytes` is a valid but incomplete prefix
-/// (its `need` field tells the caller how many bytes to fetch); the other
-/// variants are unrecoverable corruption.
+/// Fails when the narinfo exceeds the format's 1 MiB limit.
+///
+/// # Panics
+///
+/// Only if the internal formatter fails without recording an overflow.
+pub fn write_packed_header(narinfo: &NarInfo) -> Result<Vec<u8>, PackedError> {
+    let mut writer = HeaderWriter {
+        bytes: Vec::with_capacity(1024),
+        overflow: None,
+    };
+    writer.bytes.extend_from_slice(&MAGIC);
+    writer.bytes.extend_from_slice(&[0; 4]);
+    write!(writer, "{narinfo}").map_err(|_| {
+        PackedError::TooLarge(
+            writer
+                .overflow
+                .expect("the header writer only fails on overflow"),
+        )
+    })?;
+    let len = u32::try_from(writer.bytes.len() - HEADER_BYTES)
+        .map_err(|_| PackedError::TooLarge(u32::MAX))?;
+    writer.bytes[4..HEADER_BYTES].copy_from_slice(&len.to_le_bytes());
+    Ok(writer.bytes)
+}
+
+struct HeaderWriter {
+    bytes: Vec<u8>,
+    overflow: Option<u32>,
+}
+
+impl fmt::Write for HeaderWriter {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        let size = (self.bytes.len() - HEADER_BYTES).saturating_add(text.len());
+        if size > MAX_NARINFO_LEN as usize {
+            self.overflow = Some(u32::try_from(size).unwrap_or(u32::MAX));
+            return Err(fmt::Error);
+        }
+        self.bytes.extend_from_slice(text.as_bytes());
+        Ok(())
+    }
+}
+
+/// Parse the packed header without reading or allocating the compressed NAR.
+///
+/// # Errors
+///
+/// [`PackedError::Truncated`] reports the next total prefix length to read.
+/// Other errors mean the header cannot be decoded.
 pub fn parse_packed_header(bytes: &[u8]) -> Result<PackedHeader, PackedError> {
-    let truncated = |need: usize| PackedError::Truncated {
+    let truncated = |need| PackedError::Truncated {
         have: bytes.len(),
         need,
     };
-    let Some((magic, rest)) = bytes.split_first_chunk::<4>() else {
-        return Err(truncated(8));
-    };
+    let (magic, rest) = bytes
+        .split_first_chunk::<4>()
+        .ok_or_else(|| truncated(HEADER_BYTES))?;
     if *magic != MAGIC {
         return Err(PackedError::BadMagic(*magic));
     }
-    let Some((len_bytes, narinfo_bytes)) = rest.split_first_chunk::<4>() else {
-        return Err(truncated(8));
-    };
-    let len = u32::from_le_bytes(*len_bytes);
+    let (len, narinfo) = rest
+        .split_first_chunk::<4>()
+        .ok_or_else(|| truncated(HEADER_BYTES))?;
+    let len = u32::from_le_bytes(*len);
     if len > MAX_NARINFO_LEN {
         return Err(PackedError::TooLarge(len));
     }
-    let need = 8 + len as usize;
-    let Some(text_bytes) = narinfo_bytes.get(..len as usize) else {
-        return Err(truncated(need));
-    };
-    let text = std::str::from_utf8(text_bytes).map_err(|_| PackedError::NotUtf8)?;
-    let narinfo = NarInfo::parse(text).map_err(PackedError::NarInfo)?;
+    let need = HEADER_BYTES + len as usize;
+    let text = std::str::from_utf8(narinfo.get(..len as usize).ok_or_else(|| truncated(need))?)
+        .map_err(|_| PackedError::NotUtf8)?;
     Ok(PackedHeader {
-        narinfo,
+        narinfo: NarInfo::parse(text)?,
         nar_offset: need as u64,
     })
 }
 
-/// A request-scoped cache hit and the packed header fetched with its URL.
-#[derive(Debug)]
-pub struct FoundEntry {
-    /// `signed_download_url` for the packed blob. Treat as a secret; log
-    /// only through the SAS-redaction helper.
-    pub sas_url: String,
-    /// Parsed packed header (narinfo + NAR offset).
-    pub header: PackedHeader,
+#[derive(Clone)]
+pub struct LookupHit {
+    pub narinfo: NarInfo,
+    pub class: CacheClass,
 }
 
-/// Outcome of [`CacheEntryClient::upload`].
+impl fmt::Debug for LookupHit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LookupHit")
+            .field("class", &self.class)
+            .finish_non_exhaustive()
+    }
+}
+
+pub struct NarStream {
+    pub zstd_len: u64,
+    pub class: CacheClass,
+    pub body: UnsyncBoxBody<Bytes, BackendError>,
+}
+
+impl NarStream {
+    #[must_use]
+    pub fn new(
+        zstd_len: u64,
+        class: CacheClass,
+        body: impl Body<Data = Bytes, Error = BackendError> + Send + 'static,
+    ) -> Self {
+        Self {
+            zstd_len,
+            class,
+            body: body.boxed_unsync(),
+        }
+    }
+}
+
+impl fmt::Debug for NarStream {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NarStream")
+            .field("zstd_len", &self.zstd_len)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Metadata and a caller-owned compressed NAR.
+pub struct UploadRequest {
+    pub narinfo: NarInfo,
+    pub hash: StoreHash,
+    pub class: CacheClass,
+    pub zstd_len: u64,
+    /// Keep the spool file and its contents in place until the upload returns.
+    pub file: PathBuf,
+}
+
+impl fmt::Debug for UploadRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UploadRequest")
+            .field("hash", &self.hash)
+            .field("class", &self.class)
+            .field("zstd_len", &self.zstd_len)
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UploadOutcome {
-    /// The entry was uploaded and finalized.
-    Uploaded,
-    /// The (key, version) entry already exists; entries are immutable and
-    /// content-addressed, so this is success.
-    AlreadyExists,
-    /// The token lacks write access to this scope; a policy outcome, not an
-    /// error.
+    Uploaded {
+        raw_bytes: u64,
+        zstd_bytes: u64,
+        retries: u64,
+        twirp_calls: u64,
+    },
+    AlreadyPresent {
+        retries: u64,
+        twirp_calls: u64,
+    },
     WriteDenied,
+    RateLimited {
+        retry_after: Option<std::time::Duration>,
+    },
 }
 
-/// High-level client tying the twirp RPCs, blob transfer, and the write
-/// gate together around the packed entry format.
-#[derive(Debug)]
-pub struct CacheEntryClient {
-    /// Authenticated twirp client (the only holder of the runtime token).
-    pub twirp: TwirpClient,
-    /// Token-free blob writer (shares one pooled client with `reader`).
-    pub writer: BlobWriter,
-    /// Token-free blob reader.
-    pub reader: BlobReader,
-    /// Write-side circuit breaker; reads never consult it.
-    pub gate: WriteGate,
-    /// First-probe window for `lookup` ranged GETs.
-    pub probe_window: u64,
+pub struct GhaBackend {
+    twirp: TwirpClient,
+    writer: BlobWriter,
+    reader: BlobReader,
+    gate: WriteGate,
+    pacer: RatePacer,
 }
 
-impl CacheEntryClient {
-    /// Build the client stack from runner credentials.
-    ///
-    /// One token-free client is shared by the writer and reader so SAS
-    /// traffic pools connections across every block and path.
-    ///
+impl fmt::Debug for GhaBackend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GhaBackend")
+            .field("gate", &self.gate)
+            .finish_non_exhaustive()
+    }
+}
+
+struct LocatedEntry {
+    class: CacheClass,
+    header: PackedHeader,
+    url: Url,
+    identity: BlobIdentity,
+}
+
+impl GhaBackend {
     /// # Errors
     ///
-    /// [`BackendError::Transport`] when a TLS backend fails to initialize.
-    pub fn new(env: &RunnerEnv) -> Result<Self, BackendError> {
-        let twirp = TwirpClient::new(env)?;
-        let blob_client = reqwest::Client::builder()
-            .connect_timeout(std::time::Duration::from_secs(10))
-            .build()?;
+    /// Fails when the HTTP client cannot be initialized.
+    pub fn new(env: &BackendEnv) -> Result<Self, BackendError> {
+        let client = http_client()?;
         Ok(Self {
-            twirp,
-            writer: BlobWriter::new(blob_client.clone()),
-            reader: BlobReader::new(blob_client),
-            gate: WriteGate::new(),
-            probe_window: PROBE_WINDOW,
+            twirp: TwirpClient::new(env, client.clone()),
+            writer: BlobWriter::new(client.clone()),
+            reader: BlobReader::new(client),
+            gate: WriteGate::default(),
+            pacer: RatePacer::default(),
         })
     }
 
-    /// Look up a packed entry, preferring the durable class and falling back
-    /// to the passive class.
-    ///
-    /// Returns `Ok(None)` when both classes miss, including read-denied policy
-    /// outcomes and `not_found` envelopes.
-    ///
-    /// # Errors
-    ///
-    /// Transport, retry, and blob errors; also corruption of a found packed
-    /// header ([`BackendError::Packed`]).
-    pub async fn lookup(&self, hash_part: &str) -> Result<Option<FoundEntry>, BackendError> {
+    async fn locate(&self, hash: StoreHash) -> Result<Option<LocatedEntry>, BackendError> {
         for class in [CacheClass::Durable, CacheClass::Passive] {
-            if let Some(found) = self.lookup_class(class, hash_part).await? {
-                return Ok(Some(found));
-            }
+            let key = class.key(hash);
+            let lookup = self
+                .twirp
+                .get_cache_entry_download_url(&key, &cache_version(&key))
+                .await
+                .map_err(|failure| failure.error)?;
+            let Some(url) = lookup.value else { continue };
+            let (header, identity) = self.read_header(&url).await?;
+            let len = identity
+                .total
+                .checked_sub(header.nar_offset)
+                .filter(|len| *len != 0)
+                .ok_or(BackendError::InvalidRange("packed entry has no NAR bytes"))?;
+            validate_metadata(&header.narinfo, hash, len)?;
+            return Ok(Some(LocatedEntry {
+                class,
+                header,
+                url,
+                identity,
+            }));
         }
         Ok(None)
     }
 
-    async fn lookup_class(
-        &self,
-        class: CacheClass,
-        hash_part: &str,
-    ) -> Result<Option<FoundEntry>, BackendError> {
-        let key = class.key(hash_part);
-        let version = cache_version(&key);
-        let resp = match self
-            .twirp
-            .get_cache_entry_download_url(&key, &version)
-            .await
-        {
-            Ok(resp) => resp,
-            Err(BackendError::Twirp(e)) if e.is_read_denied() || e.http_status == 404 => {
-                tracing::info!(%key, code = %e.code, "lookup denied/absent; treating as miss");
-                return Ok(None);
-            }
-            Err(other) => return Err(other),
-        };
-        if !resp.ok || resp.signed_download_url.is_empty() {
-            tracing::debug!(%key, "cache miss");
-            return Ok(None);
-        }
-        tracing::debug!(%key, matched = %resp.matched_key, "cache hit; probing header");
-        let sas_url = resp.signed_download_url;
-
-        let probe_end = self.probe_window.max(8);
-        let mut bytes = self
+    async fn read_header(&self, url: &Url) -> Result<(PackedHeader, BlobIdentity), BackendError> {
+        let deadline = Instant::now() + RetryPolicy::default_read().operation_budget;
+        let first = self
             .reader
-            .get_range(&sas_url, 0..probe_end)
-            .await?
-            .collect()
+            .read_header_window(url, 0..PROBE_WINDOW, None, deadline)
             .await?;
-        let got_full_window = bytes.len() as u64 >= probe_end;
-        let header = match parse_packed_header(&bytes) {
+        let header = match parse_packed_header(&first.bytes) {
             Ok(header) => header,
-            Err(PackedError::Truncated { have, need }) if got_full_window && need > have => {
+            Err(PackedError::Truncated { have, need }) if (need as u64) <= first.identity.total => {
                 let remainder = self
                     .reader
-                    .get_range(&sas_url, bytes.len() as u64..need as u64)
-                    .await?
-                    .collect()
+                    .read_header_window(
+                        url,
+                        have as u64..need as u64,
+                        Some(&first.identity),
+                        deadline,
+                    )
                     .await?;
-                bytes.extend_from_slice(&remainder);
+                let mut bytes = Vec::with_capacity(need);
+                bytes.extend_from_slice(&first.bytes);
+                bytes.extend_from_slice(&remainder.bytes);
                 parse_packed_header(&bytes)?
             }
-            Err(e) => return Err(e.into()),
+            Err(error) => return Err(error.into()),
         };
-        Ok(Some(FoundEntry { sas_url, header }))
+        Ok((header, first.identity))
     }
 
-    /// Stream the zstd NAR segment of a found entry; `range` is relative to
-    /// the NAR segment (half-open), `None` streams it to the end.
+    /// Reserve and publish the immutable entry, or report why it was not written.
     ///
     /// # Errors
     ///
-    /// Blob, retry, and transport errors.
-    pub async fn nar_stream(
-        &self,
-        entry: &FoundEntry,
-        range: Option<Range<u64>>,
-    ) -> Result<ByteStream, BackendError> {
-        let base = entry.header.nar_offset;
-        match range {
-            None => self.reader.get_from(&entry.sas_url, base).await,
-            Some(r) => {
-                self.reader
-                    .get_range(&entry.sas_url, base + r.start..base + r.end)
-                    .await
+    /// Returns an error for invalid upload data, failed transfers or unconfirmed writes.
+    pub async fn upload(&self, req: &UploadRequest) -> Result<UploadOutcome, BackendError> {
+        let probe = match self.gate.try_enter() {
+            GatePermitResult::Open => None,
+            GatePermitResult::Probe(probe) => Some(probe),
+            GatePermitResult::Closed { retry_after } => {
+                return Ok(UploadOutcome::RateLimited {
+                    retry_after: Some(retry_after),
+                });
+            }
+        };
+        match self.upload_packed(req).await {
+            Ok(outcome) => {
+                if matches!(
+                    outcome,
+                    UploadOutcome::Uploaded { .. } | UploadOutcome::AlreadyPresent { .. }
+                ) && let Some(probe) = probe
+                {
+                    probe.record_success();
+                }
+                Ok(outcome)
+            }
+            Err(BackendError::WriteDenied) => Ok(UploadOutcome::WriteDenied),
+            Err(error) => {
+                if let ErrorClass::RateLimited { retry_after } = error.class() {
+                    if !matches!(
+                        error,
+                        BackendError::RateLimited {
+                            scope: PACER_SCOPE,
+                            ..
+                        }
+                    ) {
+                        self.gate.trip(retry_after);
+                    }
+                    return Ok(UploadOutcome::RateLimited { retry_after });
+                }
+                Err(error)
             }
         }
     }
 
-    /// Upload a packed entry: `GNC1` header + narinfo + pre-compressed zstd
-    /// NAR stream of `nar_zstd_len` bytes.
-    ///
-    /// # Errors
-    ///
-    /// [`BackendError::RateLimited`] when the write gate is closed or the
-    /// service returns 429 (which also trips the gate); transport, retry,
-    /// twirp, and blob errors otherwise. Policy denials and pre-existing
-    /// entries are `Ok` outcomes, not errors.
-    pub async fn upload(
-        &self,
-        class: CacheClass,
-        hash_part: &str,
-        narinfo: &NarInfo,
-        nar_zstd: impl AsyncRead + Send + Unpin,
-        nar_zstd_len: u64,
-    ) -> Result<UploadOutcome, BackendError> {
-        if let Err(remaining) = self.gate.check() {
-            tracing::debug!(
-                hash_part,
-                remaining_secs = remaining.as_secs(),
-                "write gate closed"
-            );
-            return Err(BackendError::RateLimited {
-                retry_after: Some(remaining),
-            });
-        }
-        let key = class.key(hash_part);
+    async fn upload_packed(&self, req: &UploadRequest) -> Result<UploadOutcome, BackendError> {
+        let zstd_len = req.zstd_len;
+        validate_metadata(&req.narinfo, req.hash, zstd_len)?;
+        let header = write_packed_header(&req.narinfo)?;
+        let transfer = PackedUpload::prepare(Bytes::from(header), &req.file, zstd_len).await?;
+        let total = transfer.total;
+        let key = req.class.key(req.hash);
         let version = cache_version(&key);
-
-        let created = match self.twirp.create_cache_entry(&key, &version).await {
-            Ok(resp) => resp,
-            Err(BackendError::Twirp(e)) if e.is_already_exists() => {
-                tracing::debug!(%key, "entry already exists; skipping upload");
-                return Ok(UploadOutcome::AlreadyExists);
+        let mut stats = UploadStats::default();
+        let create = stats.record(
+            self.twirp
+                .create_cache_entry(&key, &version, &self.pacer)
+                .await,
+        );
+        let url = match create {
+            Ok(CreateResult::Reserved { signed_upload_url }) => signed_upload_url,
+            Ok(CreateResult::WriteDenied) => return Ok(UploadOutcome::WriteDenied),
+            // A sibling's live reservation can exist before the download URL is published.
+            Ok(CreateResult::Taken) if stats.retries == 0 => return Ok(stats.already_present()),
+            Ok(CreateResult::Taken) => {
+                return self
+                    .reconcile(
+                        &key,
+                        &version,
+                        stats,
+                        BackendError::CommitUnconfirmed.uncertain("CreateCacheEntry"),
+                    )
+                    .await;
             }
-            Err(BackendError::Twirp(e)) if e.is_write_denied() => {
-                tracing::info!(%key, "cache write denied; skipping upload");
-                return Ok(UploadOutcome::WriteDenied);
+            Err(error) if stats.retries != 0 && error.class() == ErrorClass::UncertainCommit => {
+                return self.reconcile(&key, &version, stats, error).await;
             }
-            Err(e) => return Err(self.noting_rate_limit(e)),
+            Err(error) => return Err(error),
         };
-        if !created.ok {
-            // Per , an ok:false create means the
-            // (key, version) pair is already reserved or exists; with
-            // immutable content-addressed entries that is success.
-            tracing::debug!(%key, message = %created.message, "create not ok; treating as existing");
-            return Ok(UploadOutcome::AlreadyExists);
-        }
-
-        let header = write_packed_header(narinfo);
-        let total = header.len() as u64 + nar_zstd_len;
-        let body = header.as_slice().chain(nar_zstd);
-        self.writer
-            .upload(&created.signed_upload_url, body, total)
-            .await
-            .map_err(|e| self.noting_rate_limit(e))?;
-
-        let finalized = match self
-            .twirp
-            .finalize_cache_entry_upload(&key, &version, total)
-            .await
-        {
-            Ok(resp) => resp,
-            Err(BackendError::Twirp(e)) if e.is_already_exists() => {
-                tracing::debug!(%key, "finalize raced an existing entry");
-                return Ok(UploadOutcome::AlreadyExists);
-            }
-            Err(e) => return Err(self.noting_rate_limit(e)),
-        };
-        if !finalized.ok {
-            // Finalize-time race: parallel jobs building overlapping store
-            // paths can each pass CreateCacheEntry for the same (key,
-            // version) -- both reserve before either commits -- and the
-            // service rejects the loser's finalize with a 200 `ok: false`.
-            // Identical key means identical content-addressed narinfo/NAR
-            // bytes, so if the entry now exists the winner's commit
-            // satisfies this upload. Only when the entry is also absent is
-            // the failed finalize a real error.
-            match self
-                .twirp
-                .get_cache_entry_download_url(&key, &version)
+        stats.retries += self.writer.upload(&url, transfer).await?;
+        let finalize = stats.record(
+            self.twirp
+                .finalize_cache_entry_upload(&key, &version, total)
+                .await,
+        );
+        match finalize {
+            Ok(FinalizeResult::Committed) => Ok(UploadOutcome::Uploaded {
+                raw_bytes: req.narinfo.nar_size,
+                zstd_bytes: zstd_len,
+                retries: stats.retries,
+                twirp_calls: stats.twirp_calls,
+            }),
+            Ok(FinalizeResult::Unconfirmed) => {
+                self.reconcile(
+                    &key,
+                    &version,
+                    stats,
+                    BackendError::CommitUnconfirmed.uncertain("FinalizeCacheEntryUpload"),
+                )
                 .await
-            {
-                Ok(resp) if resp.ok && !resp.signed_download_url.is_empty() => {
-                    tracing::debug!(%key, "finalize lost a commit race; entry present");
-                    return Ok(UploadOutcome::AlreadyExists);
-                }
-                _ => {
-                    return Err(BackendError::InvalidResponse(format!(
-                        "FinalizeCacheEntryUpload not ok for {key}: {}",
-                        finalized.message
-                    )));
-                }
             }
+            Err(error)
+                if error.class() == ErrorClass::UncertainCommit
+                    || matches!(
+                        error,
+                        BackendError::Twirp {
+                            code: TwirpCode::AlreadyExists,
+                            ..
+                        }
+                    ) =>
+            {
+                self.reconcile(&key, &version, stats, error).await
+            }
+            Err(error) => Err(error),
         }
-        tracing::info!(%key, entry_id = %finalized.entry_id, bytes = total, "uploaded packed entry");
-        Ok(UploadOutcome::Uploaded)
     }
 
-    /// Trip the write gate when `err` is a rate limit, then pass it on.
-    fn noting_rate_limit(&self, err: BackendError) -> BackendError {
-        if let BackendError::RateLimited { retry_after } = &err {
-            self.gate.trip(*retry_after);
+    async fn reconcile(
+        &self,
+        key: &str,
+        version: &str,
+        mut stats: UploadStats,
+        original: BackendError,
+    ) -> Result<UploadOutcome, BackendError> {
+        let download = stats.record(self.twirp.get_cache_entry_download_url(key, version).await)?;
+        if download.is_none() {
+            return Err(original);
         }
-        err
+        Ok(stats.already_present())
+    }
+
+    /// Look up the preferred cache tier and validate its metadata.
+    ///
+    /// # Errors
+    ///
+    /// Propagates cache service, transfer or packed metadata errors.
+    pub async fn lookup(&self, hash: StoreHash) -> Result<Option<LookupHit>, BackendError> {
+        Ok(self.locate(hash).await?.map(|hit| LookupHit {
+            narinfo: hit.header.narinfo,
+            class: hit.class,
+        }))
+    }
+
+    /// Open a ranged stream for the compressed NAR in the preferred cache tier.
+    ///
+    /// # Errors
+    ///
+    /// Propagates cache service, metadata or stream initialization errors.
+    pub async fn open_nar(&self, hash: StoreHash) -> Result<Option<NarStream>, BackendError> {
+        let Some(hit) = self.locate(hash).await? else {
+            return Ok(None);
+        };
+        let len = hit.identity.total - hit.header.nar_offset;
+        let body = self
+            .reader
+            .open_nar_stream(hit.url, hit.header.nar_offset, hit.identity)
+            .await?;
+        Ok(Some(NarStream::new(len, hit.class, body)))
+    }
+
+    #[must_use]
+    pub fn write_gate_until(&self) -> Option<Instant> {
+        self.gate.closed_until()
+    }
+
+    #[must_use]
+    pub fn service_metrics(&self) -> BackendServiceMetrics {
+        self.twirp.service_metrics()
+    }
+}
+
+#[derive(Default)]
+struct UploadStats {
+    retries: u64,
+    twirp_calls: u64,
+}
+
+impl UploadStats {
+    fn already_present(&self) -> UploadOutcome {
+        UploadOutcome::AlreadyPresent {
+            retries: self.retries,
+            twirp_calls: self.twirp_calls,
+        }
+    }
+
+    fn record<T>(
+        &mut self,
+        operation: Result<RetryOutcome<T>, RetryFailure<BackendError>>,
+    ) -> Result<T, BackendError> {
+        match operation {
+            Ok(outcome) => {
+                self.retries += outcome.retries;
+                self.twirp_calls += outcome.attempts;
+                Ok(outcome.value)
+            }
+            Err(failure) => {
+                self.retries += failure.retries;
+                self.twirp_calls += failure.attempts;
+                Err(failure.error)
+            }
+        }
+    }
+}
+
+fn validate_metadata(info: &NarInfo, hash: StoreHash, zstd_len: u64) -> Result<(), BackendError> {
+    let path_hash = StorePath::validated_hash(&info.store_path)
+        .map_err(|_| BackendError::InvalidNarInfo("invalid store path"))?;
+    if path_hash != hash {
+        return Err(BackendError::InvalidNarInfo(
+            "store path does not match the cache key",
+        ));
+    }
+    if info.compression != Compression::Zstd {
+        return Err(BackendError::InvalidNarInfo(
+            "NAR must use zstd compression",
+        ));
+    }
+    if info.file_size.is_some_and(|declared| declared != zstd_len) {
+        return Err(BackendError::InvalidNarInfo(
+            "FileSize does not match the compressed NAR length",
+        ));
+    }
+    Ok(())
+}
+
+impl From<PackedError> for BackendError {
+    fn from(error: PackedError) -> Self {
+        match error {
+            PackedError::TooLarge(_) => Self::PayloadTooLarge {
+                operation: "packed narinfo",
+                limit: u64::from(MAX_NARINFO_LEN),
+            },
+            PackedError::BadMagic(_) => Self::InvalidResponse("bad packed entry magic"),
+            PackedError::Truncated { .. } => Self::InvalidResponse("truncated packed header"),
+            PackedError::NotUtf8 | PackedError::NarInfo(_) => {
+                Self::InvalidNarInfo("invalid packed text")
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write as _;
+    use std::net::SocketAddr;
+    use std::time::Duration;
+
+    use tokio::net::TcpListener;
+
+    use super::super::test_http::{json_reply, serve};
+
+    const HASH: &str = "0000000000000000000000000000000a";
 
     #[test]
-    fn key_shapes_are_stable() {
-        let hash = "0123456789abcdfghijklmnpqrsvwxyz";
-        assert_eq!(CacheClass::Durable.key(hash), format!("nix/v1/{hash}"));
+    fn durable_version_stays_wire_compatible() {
+        let key = CacheClass::Durable.key(StoreHash::parse(HASH).unwrap());
+        assert_eq!(key, format!("nix/v1/{HASH}"));
         assert_eq!(
-            CacheClass::Passive.key(hash),
-            format!("nix/passive/v1/{hash}")
-        );
-    }
-
-    #[test]
-    fn version_vector_is_key_derived_sha256() {
-        // sha256("nix/v1/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|zstd|1.0")
-        assert_eq!(
-            cache_version("nix/v1/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
-            "09744123a590dcc977fdae65b14fc3de0a06f37c0e472a676f7a3b9d94907ac9"
-        );
-        // sha256("nix/v1/0000000000000000000000000000000a|zstd|1.0")
-        assert_eq!(
-            cache_version("nix/v1/0000000000000000000000000000000a"),
+            cache_version(&key),
             "941abdc0e045eac0e42e053cff26d575ded0803db671544b0c6327d4331aa9f6"
         );
     }
 
     fn sample_narinfo() -> NarInfo {
-        NarInfo {
-            store_path: "/nix/store/0000000000000000000000000000000a-sample-1.0".to_owned(),
-            url: "nar/0000000000000000000000000000000a.nar.zst".to_owned(),
-            compression: "zstd".to_owned(),
-            file_hash: None,
-            file_size: None,
-            nar_hash: "sha256:0000000000000000000000000000000000000000000000000000".to_owned(),
-            nar_size: 120,
-            references: vec![],
-            deriver: None,
-            sigs: vec![],
-            ca: None,
-        }
+        NarInfo::parse(&format!("StorePath: /nix/store/{HASH}-sample\nURL: nar/sample.nar.zst\nCompression: zstd\nNarHash: sha256:0\nNarSize: 120\nProvenance: {{\"name\":\"sample\"}}\n")).unwrap()
+    }
+
+    fn backend_for(addr: SocketAddr) -> GhaBackend {
+        let env = BackendEnv::new(&format!("http://{addr}/"), "test-token".to_owned()).unwrap();
+        GhaBackend::new(&env).unwrap()
+    }
+
+    fn upload_request() -> (tempfile::NamedTempFile, UploadRequest) {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(b"nar").unwrap();
+        let request = UploadRequest {
+            narinfo: sample_narinfo(),
+            hash: StoreHash::parse(HASH).unwrap(),
+            class: CacheClass::Durable,
+            zstd_len: 3,
+            file: file.path().to_owned(),
+        };
+        (file, request)
     }
 
     #[test]
-    fn packed_header_roundtrip() {
+    fn packed_header_retains_wire_bytes_and_does_not_consume_nar_data() {
         let narinfo = sample_narinfo();
-        let bytes = write_packed_header(&narinfo);
-        assert_eq!(&bytes[0..4], b"GNC1");
-        let len = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
-        assert_eq!(bytes.len(), 8 + len);
-
+        let mut bytes = write_packed_header(&narinfo).unwrap();
+        let len = bytes.len();
+        assert_eq!(&bytes[..4], b"GNC1");
+        assert_eq!(&bytes[4..8], &u32::try_from(len - 8).unwrap().to_le_bytes());
+        assert_eq!(&bytes[8..], narinfo.to_string().as_bytes());
+        bytes.extend_from_slice(b"zstd-payload");
         let header = parse_packed_header(&bytes).unwrap();
-        assert_eq!(header.nar_offset, bytes.len() as u64);
+        assert_eq!(header.nar_offset, len as u64);
         assert_eq!(header.narinfo, narinfo);
-
-        // Trailing NAR bytes after the header must not disturb parsing.
-        let mut with_nar = bytes.clone();
-        with_nar.extend_from_slice(b"zstd-payload");
-        let header2 = parse_packed_header(&with_nar).unwrap();
-        assert_eq!(header2, header);
     }
 
     #[test]
-    fn packed_header_rejects_bad_magic() {
-        let narinfo = sample_narinfo();
-        let mut bytes = write_packed_header(&narinfo);
-        bytes[0] = b'X';
+    fn parsing_rejects_oversized_lengths_and_reports_prefix_truncation() {
+        let bytes = write_packed_header(&sample_narinfo()).unwrap();
+        let needed = bytes.len();
+        assert!(
+            matches!(parse_packed_header(&bytes[..10]), Err(PackedError::Truncated { have: 10, need }) if need == needed)
+        );
+        let mut oversized = Vec::from(MAGIC);
+        oversized.extend_from_slice(&(MAX_NARINFO_LEN + 1).to_le_bytes());
         assert!(matches!(
-            parse_packed_header(&bytes),
-            Err(PackedError::BadMagic(_))
-        ));
-    }
-
-    #[test]
-    fn packed_header_reports_recoverable_truncation() {
-        let narinfo = sample_narinfo();
-        let bytes = write_packed_header(&narinfo);
-        match parse_packed_header(&bytes[..10]) {
-            Err(PackedError::Truncated { have, need }) => {
-                assert_eq!(have, 10);
-                assert_eq!(need, bytes.len());
-            }
-            other => panic!("expected Truncated, got {other:?}"),
-        }
-        match parse_packed_header(&bytes[..3]) {
-            Err(PackedError::Truncated { have: 3, need: 8 }) => {}
-            other => panic!("expected Truncated to 8, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn packed_header_rejects_oversized_length() {
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(b"GNC1");
-        bytes.extend_from_slice(&(MAX_NARINFO_LEN + 1).to_le_bytes());
-        assert!(matches!(
-            parse_packed_header(&bytes),
+            parse_packed_header(&oversized),
             Err(PackedError::TooLarge(_))
         ));
     }
 
-    #[test]
-    fn packed_header_rejects_non_utf8_narinfo() {
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(b"GNC1");
-        bytes.extend_from_slice(&4u32.to_le_bytes());
-        bytes.extend_from_slice(&[0xff, 0xfe, 0xfd, 0xfc]);
-        assert!(matches!(
-            parse_packed_header(&bytes),
-            Err(PackedError::NotUtf8)
-        ));
+    #[tokio::test]
+    async fn taken_on_first_attempt_uses_the_sibling_reservation() {
+        let (_file, request) = upload_request();
+        for taken in [
+            json_reply("200 OK", r#"{"ok":false}"#),
+            json_reply("409 Conflict", r#"{"code":"already_exists"}"#),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let backend = backend_for(listener.local_addr().unwrap());
+            let replies = [taken.as_bytes()];
+            let (outcome, requests) = tokio::time::timeout(Duration::from_secs(2), async {
+                tokio::join!(backend.upload(&request), serve(listener, &replies))
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                outcome.unwrap(),
+                UploadOutcome::AlreadyPresent {
+                    retries: 0,
+                    twirp_calls: 1,
+                }
+            );
+            assert!(requests[0].contains("/CreateCacheEntry "));
+        }
+    }
+
+    #[tokio::test]
+    async fn taken_after_a_transport_retry_requires_reconciliation() {
+        let (_file, request) = upload_request();
+        for committed in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let backend = backend_for(addr);
+            let taken = json_reply("409 Conflict", r#"{"code":"already_exists"}"#);
+            let lookup = if committed {
+                json_reply(
+                    "200 OK",
+                    &format!(
+                        r#"{{"ok":true,"matched_key":"nix/v1/{HASH}","signed_download_url":"http://{addr}/blob"}}"#
+                    ),
+                )
+            } else {
+                json_reply("200 OK", r#"{"ok":false}"#)
+            };
+            let replies: &[&[u8]] = &[
+                b"HTTP/1.1 200 OK\r\nContent-Length: 13\r\nConnection: close\r\n\r\n{\"ok\":",
+                taken.as_bytes(),
+                lookup.as_bytes(),
+            ];
+            let (outcome, requests) = tokio::time::timeout(Duration::from_secs(2), async {
+                tokio::join!(backend.upload(&request), serve(listener, replies))
+            })
+            .await
+            .unwrap();
+            if committed {
+                assert_eq!(
+                    outcome.unwrap(),
+                    UploadOutcome::AlreadyPresent {
+                        retries: 1,
+                        twirp_calls: 3,
+                    }
+                );
+            } else {
+                assert!(matches!(
+                    outcome,
+                    Err(BackendError::UncertainCommit {
+                        operation: "CreateCacheEntry",
+                        ..
+                    })
+                ));
+            }
+            assert!(requests[0].contains("/CreateCacheEntry "));
+            assert!(requests[1].contains("/CreateCacheEntry "));
+            assert!(requests[2].contains("/GetCacheEntryDownloadURL "));
+        }
+    }
+
+    #[tokio::test]
+    async fn uncertain_finalize_confirms_commit_and_counts_reconciliation_attempt() {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let backend = backend_for(addr);
+            let server = tokio::spawn(async move {
+                let reserved = json_reply("200 OK", &format!(r#"{{"ok":true,"signed_upload_url":"http://{addr}/blob?sig=upload"}}"#));
+                let timeout = json_reply("504 Gateway Timeout", r#"{"code":"deadline_exceeded","msg":"lost acknowledgement"}"#);
+                let committed = json_reply("200 OK", &format!(r#"{{"ok":true,"matched_key":"nix/v1/{HASH}","signed_download_url":"http://{addr}/blob?sig=download"}}"#));
+                serve(listener, &[
+                    reserved.as_bytes(),
+                    b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    timeout.as_bytes(),
+                    committed.as_bytes(),
+                ]).await
+            });
+            let (_file, request) = upload_request();
+            let outcome = backend.upload(&request).await.unwrap();
+            assert_eq!(outcome, UploadOutcome::AlreadyPresent { retries: 0, twirp_calls: 3 });
+            assert_eq!(
+                backend.service_metrics(),
+                BackendServiceMetrics { twirp_calls: 3, twirp_retries: 0, twirp_rate_limited: 0 },
+            );
+            let requests = server.await.unwrap();
+            assert!(requests[1].starts_with("PUT /blob?sig=upload "));
+            assert!(!requests[1].contains("authorization:"));
+            assert!(requests[2].contains("/FinalizeCacheEntryUpload "));
+            assert!(requests[3].contains("/GetCacheEntryDownloadURL "));
+        }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn service_metrics_include_denials_and_errors_but_exclude_local_gating() {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let backend = backend_for(listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                let denied = json_reply("403 Forbidden", r#"{"code":"permission_denied","msg":"cache write denied: scope"}"#);
+                let bad_route = json_reply("404 Not Found", r#"{"code":"bad_route"}"#);
+                serve(listener, &[
+                    denied.as_bytes(),
+                    b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 60\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    bad_route.as_bytes(),
+                ]).await
+            });
+            let (_file, request) = upload_request();
+            assert_eq!(backend.upload(&request).await.unwrap(), UploadOutcome::WriteDenied);
+            assert_eq!(
+                backend.upload(&request).await.unwrap(),
+                UploadOutcome::RateLimited { retry_after: Some(Duration::from_secs(60)) },
+            );
+            assert!(matches!(backend.upload(&request).await, Ok(UploadOutcome::RateLimited { .. })));
+            assert!(matches!(
+                backend.open_nar(request.hash).await,
+                Err(BackendError::Twirp { code: TwirpCode::BadRoute, .. })
+            ));
+            assert_eq!(
+                backend.service_metrics(),
+                BackendServiceMetrics { twirp_calls: 3, twirp_retries: 0, twirp_rate_limited: 1 },
+            );
+            assert_eq!(server.await.unwrap().len(), 3);
+        }).await.unwrap();
     }
 }

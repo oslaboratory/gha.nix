@@ -1,99 +1,34 @@
-use std::process::Command;
-
-use gha_nix_cache::nar::{Base32Error, nix_base32_decode, nix_base32_encode};
-use sha2::{Digest, Sha256};
-
-/// Renders `hex` (a sha256 digest) in nix-base32 via the real nix binary.
-/// Returns `None` (skip) when nix is not on PATH.
-fn nix32_via_nix(hex: &str) -> Option<String> {
-    let output = Command::new("nix")
-        .args([
-            "--extra-experimental-features",
-            "nix-command flakes",
-            "hash",
-            "convert",
-            "--hash-algo",
-            "sha256",
-            "--to",
-            "nix32",
-            hex,
-        ])
-        .output()
-        .ok()?;
-    assert!(
-        output.status.success(),
-        "nix hash convert failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let stdout = String::from_utf8(output.stdout).expect("nix32 output is ASCII");
-    let trimmed = stdout.trim();
-    Some(
-        trimmed
-            .strip_prefix("sha256:")
-            .unwrap_or(trimmed)
-            .to_owned(),
-    )
-}
-
-fn hex(data: &[u8]) -> String {
-    use std::fmt::Write as _;
-    data.iter().fold(String::new(), |mut s, b| {
-        let _ = write!(s, "{b:02x}");
-        s
-    })
-}
+use gha_nix_cache::nar::{is_nix_base32_byte, nix_base32_encode};
 
 #[test]
-fn matches_nix_hash_convert_on_deterministic_digests() {
-    // Deterministic pseudo-random 32-byte digests: sha256 of a counter.
-    let digests: Vec<[u8; 32]> = (0u32..32)
-        .map(|i| Sha256::digest(i.to_le_bytes()).into())
-        .collect();
-    let Some(first) = nix32_via_nix(&hex(&digests[0])) else {
-        eprintln!("skipping: nix binary not available on PATH");
-        return;
-    };
-    assert_eq!(nix_base32_encode(&digests[0]), first);
-    for digest in &digests[1..] {
-        let expected = nix32_via_nix(&hex(digest)).expect("nix worked once already");
-        assert_eq!(
-            nix_base32_encode(digest),
-            expected,
-            "digest {}",
-            hex(digest)
-        );
+fn matches_nix_base32_golden_vectors() {
+    for (hex, encoded) in [
+        ("", ""),
+        ("ff", "7z"),
+        ("0001", "0080"),
+        ("0100", "0001"),
+        (
+            "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+            "07qy3lf1n6hr30bic58l2c91240g1q6hq2qa1440f1h50h1h4080",
+        ),
+        (
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "0mdqa9w1p6cmli6976v4wi0sw9r4p5prkj7lzfd1877wk11c9c73",
+        ),
+        (
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            "1b8m03r63zqhnjf7l5wnldhh7c134ap5vpj0850ymkq1iyzicy5s",
+        ),
+    ] {
+        let bytes = data_encoding::HEXLOWER.decode(hex.as_bytes()).unwrap();
+        assert_eq!(nix_base32_encode(&bytes), encoded, "encoding {hex}");
     }
 }
 
 #[test]
-fn encode_shape() {
-    assert_eq!(nix_base32_encode(&[]), "");
-    // 32 zero bytes -> ceil(256/5) = 52 zero digits.
-    assert_eq!(nix_base32_encode(&[0u8; 32]), "0".repeat(52));
-    // One byte -> 2 digits; 0xff = bits 11111111 -> high digit 0b111 = 7,
-    // low digit 0b11111 = 31 = 'z'.
-    assert_eq!(nix_base32_encode(&[0xff]), "7z");
-}
-
-#[test]
-fn roundtrips() {
-    for len in 0..=64usize {
-        let data: Vec<u8> = (0..len)
-            .map(|i| u8::try_from(i * 37 % 256).unwrap())
-            .collect();
-        let encoded = nix_base32_encode(&data);
-        assert_eq!(encoded.len(), (len * 8).div_ceil(5));
-        assert_eq!(nix_base32_decode(&encoded).unwrap(), data);
+fn recognizes_exactly_the_nix_base32_alphabet() {
+    let alphabet = b"0123456789abcdfghijklmnpqrsvwxyz";
+    for byte in u8::MIN..=u8::MAX {
+        assert_eq!(is_nix_base32_byte(byte), alphabet.contains(&byte), "{byte}");
     }
-}
-
-#[test]
-fn decode_rejects_bad_input() {
-    // 'e' is not in the nix alphabet.
-    assert_eq!(nix_base32_decode("7e"), Err(Base32Error::InvalidChar('e')));
-    // Length 1 is not ceil(n*8/5) for any n.
-    assert_eq!(nix_base32_decode("7"), Err(Base32Error::InvalidLength(1)));
-    // "zz" would need 10 bits in 1 byte: non-zero padding.
-    assert_eq!(nix_base32_decode("zz"), Err(Base32Error::NonZeroPadding));
-    assert_eq!(nix_base32_decode(""), Ok(Vec::new()));
 }

@@ -1,141 +1,232 @@
-//! State file (`{"port", "token", "pid"}`) and the hook failure counter.
+//! Daemon discovery state and the post-build hook's failure log.
 
-use std::fs;
-use std::io;
-use std::os::unix::fs::PermissionsExt;
+use std::fmt;
+use std::fs::{self, File, OpenOptions, Permissions};
+use std::io::{self, Read as _, Write as _};
+use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use tokio::io::AsyncReadExt as _;
 
-/// Default daemon state path shared by every writer and reader.
+use super::events::EventSourceKind;
+
 pub const DEFAULT_PATH: &str = "/etc/nix/gha-nix-cache/state.json";
+const STATE_LIMIT: u64 = 16 * 1024;
+const STATE_MODE: u32 = 0o600;
+const FAILURE_LOG_READ_BUDGET: Duration = Duration::from_secs(1);
 
-/// Contents of the daemon state file the action and the hook read.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+// O_NOFOLLOW and O_NONBLOCK in the platform fcntl.h. Opening the log
+// must neither follow a symlink nor block on a substituted FIFO.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) const FAILURE_LOG_OPEN_FLAGS: i32 = (1 << 17) | (1 << 11);
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(crate) const FAILURE_LOG_OPEN_FLAGS: i32 = (1 << 15) | (1 << 11);
+#[cfg(target_os = "macos")]
+pub(crate) const FAILURE_LOG_OPEN_FLAGS: i32 = 0x0100 | 0x0004;
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StateFile {
-    /// Bound listen port.
     pub port: u16,
-    /// Bearer token for `/api/*` (32 hex chars).
     pub token: String,
-    /// Daemon process id.
     pub pid: u32,
+    pub event_source: EventSourceKind,
 }
 
-/// Write the state file atomically (tmp + rename) with explicit 0644 mode.
-///
-/// The daemon usually runs as root while the hook and action read the file
-/// as the runner user; the box is a single-tenant runner VM and the daemon
-/// is loopback-only, so world-readability of the token is accepted by
-/// design (see the plan, step 4).
+impl fmt::Debug for StateFile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StateFile")
+            .field("port", &self.port)
+            .field("token", &"<redacted>")
+            .field("pid", &self.pid)
+            .field("event_source", &self.event_source)
+            .finish()
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum StateError {
+    #[error("daemon state I/O: {0}")]
+    Io(#[from] io::Error),
+    #[error("invalid daemon state JSON at line {line}, column {column}")]
+    Json { line: usize, column: usize },
+    #[error("daemon state exceeds 16 KiB")]
+    TooLarge,
+    #[error("daemon state must be a regular file")]
+    NotRegular,
+}
+
+impl From<serde_json::Error> for StateError {
+    fn from(error: serde_json::Error) -> Self {
+        Self::Json {
+            line: error.line(),
+            column: error.column(),
+        }
+    }
+}
+
+/// Publish the owner-only bearer token in one rename.
 ///
 /// # Errors
 ///
-/// I/O errors from writing, chmod, or rename; notably `NotFound` when the
-/// parent directory does not exist (the action must create it).
-///
-/// # Panics
-///
-/// Never in practice: [`StateFile`] serialization is infallible.
-pub fn write_atomic(path: &Path, state: &StateFile) -> io::Result<()> {
-    let json = serde_json::to_string(state).expect("StateFile serializes infallibly");
-    let tmp = tmp_sibling(path);
-    fs::write(&tmp, json)?;
-    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o644))?;
-    fs::rename(&tmp, path)
+/// Returns an error if the parent is absent, the state exceeds its size limit,
+/// or the temporary file cannot be written or renamed.
+pub fn write_atomic(path: &Path, state: &StateFile) -> Result<(), StateError> {
+    let json = serde_json::to_vec(state)?;
+    if json.len() as u64 > STATE_LIMIT {
+        return Err(StateError::TooLarge);
+    }
+    let tmp = append_suffix(path, &format!(".{:032x}.tmp", rand::random::<u128>()));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(STATE_MODE)
+        .open(&tmp)?;
+    let written = file
+        .write_all(&json)
+        .and_then(|()| file.set_permissions(Permissions::from_mode(STATE_MODE)))
+        .and_then(|()| fs::rename(&tmp, path));
+    if let Err(error) = written {
+        let _ = fs::remove_file(&tmp);
+        return Err(error.into());
+    }
+    Ok(())
 }
 
-/// Parse a state file.
-///
 /// # Errors
 ///
-/// I/O errors reading `path`; `InvalidData` when the JSON does not match
-/// [`StateFile`].
-pub fn read(path: &Path) -> io::Result<StateFile> {
-    let raw = fs::read_to_string(path)?;
-    serde_json::from_str(&raw).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+/// Returns an error if the file is inaccessible, oversized, or malformed.
+pub fn read(path: &Path) -> Result<StateFile, StateError> {
+    if !fs::metadata(path)?.is_file() {
+        return Err(StateError::NotRegular);
+    }
+    let mut raw = Vec::new();
+    File::open(path)?
+        .take(STATE_LIMIT + 1)
+        .read_to_end(&mut raw)?;
+    if raw.len() as u64 > STATE_LIMIT {
+        return Err(StateError::TooLarge);
+    }
+    Ok(serde_json::from_slice(&raw)?)
 }
 
-/// `<state_file>.hook-failures`: one line appended per failed hook POST.
-/// Shared between the daemon (reader) and the CLI hook (writer).
+pub(super) fn remove_owned(path: &Path, token: &str) -> Result<(), StateError> {
+    match read(path) {
+        Ok(state) if state.token == token => {
+            let reset = reset_hook_failures(path);
+            fs::remove_file(path)?;
+            reset.map_err(StateError::from)
+        }
+        Ok(_) => Ok(()),
+        Err(StateError::Io(error)) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
 #[must_use]
 pub fn hook_failures_path(state_file: &Path) -> PathBuf {
-    append_to_file_name(state_file, ".hook-failures")
+    append_suffix(state_file, ".hook-failures")
 }
 
-/// Number of recorded hook failures (0 when the counter file is absent).
-#[must_use]
-pub fn count_hook_failures(state_file: &Path) -> u64 {
-    fs::read_to_string(hook_failures_path(state_file)).map_or(0, |raw| raw.lines().map(|_| 1).sum())
+pub(super) fn reset_hook_failures(state_file: &Path) -> io::Result<()> {
+    match fs::remove_file(hook_failures_path(state_file)) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
 }
 
-/// Random 32-hex-char bearer token.
-#[must_use]
-pub fn generate_token() -> String {
-    format!("{:032x}", rand::random::<u128>())
+pub(super) async fn count_hook_failures(state_file: &Path) -> io::Result<u64> {
+    tokio::time::timeout(
+        FAILURE_LOG_READ_BUDGET,
+        count_lines(&hook_failures_path(state_file)),
+    )
+    .await
+    .map_err(io::Error::other)?
 }
 
-fn tmp_sibling(path: &Path) -> PathBuf {
-    append_to_file_name(path, &format!(".tmp.{}", std::process::id()))
+async fn count_lines(path: &Path) -> io::Result<u64> {
+    let mut file = match tokio::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FAILURE_LOG_OPEN_FLAGS)
+        .open(path)
+        .await
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error),
+    };
+    let metadata = file.metadata().await?;
+    if !metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "hook failure log is not a regular file",
+        ));
+    }
+    let mut remaining = metadata.len();
+    let mut buf = [0_u8; 8192];
+    let mut lines = 0;
+    let mut last = b'\n';
+    // Read only the snapshot length; hooks may append while this report runs.
+    while remaining != 0 {
+        let capacity = usize::try_from(remaining)
+            .unwrap_or(usize::MAX)
+            .min(buf.len());
+        let read = file.read(&mut buf[..capacity]).await?;
+        if read == 0 {
+            break;
+        }
+        for &byte in &buf[..read] {
+            if byte == b'\n' {
+                lines += 1;
+            }
+        }
+        remaining -= read as u64;
+        last = buf[read - 1];
+    }
+    Ok(lines + u64::from(last != b'\n'))
 }
 
-/// Append `suffix` to the final path component.
-fn append_to_file_name(path: &Path, suffix: &str) -> PathBuf {
-    let mut name = path
-        .file_name()
-        .map_or_else(|| "state.json".into(), std::ffi::OsStr::to_os_string);
-    name.push(suffix);
-    path.with_file_name(name)
+fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut file = path.as_os_str().to_owned();
+    file.push(suffix);
+    PathBuf::from(file)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::os::unix::fs::PermissionsExt as _;
 
-    fn temp_path(label: &str) -> PathBuf {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("clock after epoch")
-            .as_nanos();
-        std::env::temp_dir().join(format!(
-            "gha-nix-cache-state-{label}-{}-{nanos}",
-            std::process::id()
-        ))
-    }
+    use super::{
+        EventSourceKind, StateFile, fs, hook_failures_path, read, remove_owned, write_atomic,
+    };
 
     #[test]
-    fn write_then_read_roundtrips() {
-        let path = temp_path("roundtrip");
+    fn replacement_keeps_the_bearer_private_and_cleanup_respects_ownership() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
         let state = StateFile {
             port: 8080,
-            token: generate_token(),
-            pid: std::process::id(),
+            token: "private-bearer".to_owned(),
+            pid: 1,
+            event_source: EventSourceKind::Hook,
         };
+        fs::write(&path, "stale").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
         write_atomic(&path, &state).unwrap();
         assert_eq!(read(&path).unwrap(), state);
-        let mode = fs::metadata(&path).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o644);
-        fs::remove_file(&path).unwrap();
-    }
-
-    #[test]
-    fn token_is_32_lowercase_hex() {
-        let token = generate_token();
-        assert_eq!(token.len(), 32);
-        assert!(
-            token
-                .chars()
-                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
         );
-    }
-
-    #[test]
-    fn hook_failures_counts_lines() {
-        let state = temp_path("hookfail");
-        assert_eq!(count_hook_failures(&state), 0);
-        let counter = hook_failures_path(&state);
-        assert!(counter.to_string_lossy().ends_with(".hook-failures"));
-        fs::write(&counter, "1 connect refused\n2 timeout\n").unwrap();
-        assert_eq!(count_hook_failures(&state), 2);
-        fs::remove_file(&counter).unwrap();
+        assert!(!format!("{state:?}").contains(&state.token));
+        let failures = hook_failures_path(&path);
+        fs::write(&failures, "failed\n").unwrap();
+        remove_owned(&path, "old-bearer").unwrap();
+        assert!(path.exists());
+        assert!(failures.exists());
+        remove_owned(&path, &state.token).unwrap();
+        assert!(!path.exists());
+        assert!(!failures.exists());
     }
 }

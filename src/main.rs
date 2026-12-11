@@ -1,10 +1,9 @@
-//! `gha-nix-cache` -- GitHub Actions cache tooling.
-//!
-//! This application binary stays thin; all real logic sits in the library
-//! target so tests can drive it.
+//! Binary entry point for the GitHub Actions Nix cache.
 
-use gha_nix_cache::{Cli, Parser};
+use clap::Parser;
+use gha_nix_cache::{Cli, run};
 
-fn main() -> anyhow::Result<()> {
-    gha_nix_cache::run(Cli::parse())
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    run(Cli::parse()).await
 }

@@ -1,384 +1,403 @@
-//! Loopback control-plane client for the daemon's `/api/*` endpoints.
-//!
-//! One shared implementation for everything that talks to a running
-//! daemon: the post-build hook (`gha-nix-cache hook`), the status printer
-//! (`gha-nix-cache status`), and the action lifecycle commands
-//! (`action-start`, `action-stop`). Requests go over plain HTTP/1.1 to
-//! `127.0.0.1:<port>` with the state-file bearer token.
+//! Plain HTTP/1.1 client for the daemon's local control plane.
 
+use std::error::Error as _;
 use std::fmt;
+use std::io;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
+use bytes::Bytes;
+use http_body_util::{BodyExt as _, Full, Limited};
+use hyper::header::{AUTHORIZATION, CONNECTION, CONTENT_TYPE, HOST, HeaderValue};
+use hyper::{Method, Request, StatusCode};
+use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
+use tokio::net::TcpStream;
+use tokio::time::{sleep, timeout};
 
-/// Extra per-request headroom a drain call gets on top of the daemon-side
-/// deadline, so the HTTP timeout never races the drain loop it is waiting
-/// on.
-const DRAIN_HEADROOM: Duration = Duration::from_secs(30);
+use super::report::DaemonReport;
 
-/// One cache class's upload outcomes in a drain report.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OutcomeReport {
-    pub uploaded: u64,
-    pub already_present: u64,
-    pub failed: u64,
-    pub pending: u64,
-    pub write_denied: u64,
-}
+pub(super) const MAX_DRAIN_TIMEOUT: Duration = Duration::from_mins(15);
+pub(super) const CONTROL_BODY_LIMIT: usize = 128 * 1024;
+const GET_RETRY_DELAY: Duration = Duration::from_millis(25);
+const DRAIN_HEADROOM: Duration = Duration::from_secs(2);
 
-/// Report returned by `POST /api/drain`. Top-level outcomes are durable;
-/// passive best-effort outcomes are reported separately.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DrainReport {
-    pub uploaded: u64,
-    pub already_present: u64,
-    pub failed: u64,
-    pub pending: u64,
-    pub write_denied: u64,
-    pub passive: OutcomeReport,
-    /// Failed hook POSTs counted from the failure file.
-    pub hook_failures: u64,
-}
-
-impl DrainReport {
-    /// True when durable work settled without a terminal failure. Passive
-    /// best-effort outcomes and hook failures are orthogonal.
-    #[must_use]
-    pub fn clean(&self) -> bool {
-        self.failed == 0 && self.pending == 0
-    }
-}
-
-/// Control-plane failure: transport-level or an unexpected daemon answer.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum ControlError {
-    /// Connection, timeout, or protocol error from the HTTP client.
-    Transport(reqwest::Error),
-    /// The daemon answered, but not with the expected status code.
-    Status {
-        /// HTTP status code received.
-        status: u16,
-        /// Response body (trimmed) for the error message.
-        body: String,
-    },
-    /// The daemon answered 2xx but the body did not parse.
-    Body(serde_json::Error),
+    #[error("invalid daemon bearer token")]
+    InvalidBearer,
+    #[error("invalid daemon Host header")]
+    InvalidHost,
+    #[error("invalid daemon traceparent header")]
+    InvalidTraceparent,
+    #[error("daemon request exceeded its time budget")]
+    Deadline,
+    #[error("daemon connection: {0}")]
+    Connect(#[from] io::Error),
+    #[error("daemon HTTP exchange: {0}")]
+    Http(#[from] hyper::Error),
+    #[error("daemon answered HTTP {0}")]
+    Status(StatusCode),
+    #[error("daemon control body exceeds its size limit")]
+    BodyLimit,
+    #[error("invalid daemon control JSON at line {line}, column {column}")]
+    Json { line: usize, column: usize },
 }
 
-impl fmt::Display for ControlError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl From<serde_json::Error> for ControlError {
+    fn from(error: serde_json::Error) -> Self {
+        Self::Json {
+            line: error.line(),
+            column: error.column(),
+        }
+    }
+}
+
+impl ControlError {
+    fn transient(&self) -> bool {
         match self {
-            Self::Transport(e) => write!(f, "request failed: {e}"),
-            Self::Status { status, body } => {
-                write!(f, "daemon answered {status}: {}", body.trim())
+            Self::Connect(error) => transient_io(error),
+            Self::Http(error) => {
+                if error.is_closed() || error.is_incomplete_message() {
+                    return true;
+                }
+                let mut cause = error.source();
+                while let Some(source) = cause {
+                    if source.downcast_ref::<io::Error>().is_some_and(transient_io) {
+                        return true;
+                    }
+                    cause = source.source();
+                }
+                false
             }
-            Self::Body(e) => write!(f, "unparsable daemon response: {e}"),
+            Self::Status(status) => matches!(
+                *status,
+                StatusCode::REQUEST_TIMEOUT
+                    | StatusCode::BAD_GATEWAY
+                    | StatusCode::SERVICE_UNAVAILABLE
+                    | StatusCode::GATEWAY_TIMEOUT
+            ),
+            _ => false,
         }
     }
 }
 
-impl std::error::Error for ControlError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Transport(e) => Some(e),
-            Self::Status { .. } => None,
-            Self::Body(e) => Some(e),
-        }
-    }
+fn transient_io(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::TimedOut
+            | io::ErrorKind::Interrupted
+            | io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::BrokenPipe
+    )
 }
 
-impl From<reqwest::Error> for ControlError {
-    fn from(e: reqwest::Error) -> Self {
-        Self::Transport(e)
-    }
-}
-
-/// Client bound to one daemon instance on the loopback interface.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Control {
-    base: String,
-    token: String,
-    http: reqwest::Client,
+    port: u16,
+    authorization: Option<HeaderValue>,
+    timeout: Duration,
+}
+
+impl fmt::Debug for Control {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Control")
+            .field("port", &self.port)
+            .field("authorization", &"<redacted>")
+            .field("timeout", &self.timeout)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub(super) struct EnqueueRequest<P> {
+    pub(super) out_paths: P,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct EnqueueResponse {
+    pub queued: usize,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct DrainRequest {
+    pub(super) deadline_secs: f64,
+}
+
+impl DrainRequest {
+    pub(super) fn timeout(&self) -> Option<Duration> {
+        if !self.deadline_secs.is_finite() || self.deadline_secs < 0.0 {
+            return None;
+        }
+        Duration::try_from_secs_f64(self.deadline_secs.min(MAX_DRAIN_TIMEOUT.as_secs_f64())).ok()
+    }
 }
 
 impl Control {
-    /// Build a client with `timeout` as the default per-request budget.
-    ///
-    /// # Errors
-    ///
-    /// [`ControlError::Transport`] when the HTTP client cannot be
-    /// constructed (backend initialization failure).
-    pub fn new(
-        port: u16,
-        token: impl Into<String>,
-        timeout: Duration,
-    ) -> Result<Self, ControlError> {
-        let http = reqwest::Client::builder().timeout(timeout).build()?;
-        Ok(Self {
-            base: format!("http://127.0.0.1:{port}"),
-            token: token.into(),
-            http,
-        })
+    #[must_use]
+    pub fn new(port: u16, mut token: String, timeout: Duration) -> Self {
+        let authorization = if token.is_empty() {
+            None
+        } else {
+            token.insert_str(0, "Bearer ");
+            HeaderValue::from_maybe_shared(Bytes::from(token))
+                .ok()
+                .map(|mut value| {
+                    value.set_sensitive(true);
+                    value
+                })
+        };
+        Self {
+            port,
+            authorization,
+            timeout,
+        }
     }
 
-    /// `GET /healthz` -- true iff the daemon answers 200 within the budget.
-    pub async fn healthy(&self) -> bool {
-        (self.http.get(format!("{}/healthz", self.base)).send().await)
-            .is_ok_and(|resp| resp.status().is_success())
+    pub(crate) async fn post_traces(&self, body: Vec<u8>) -> Result<(), ControlError> {
+        self.post(
+            "/v1/traces",
+            Bytes::from(body),
+            StatusCode::OK,
+            self.timeout,
+            None,
+        )
+        .await
+        .map(drop)
     }
 
-    /// `POST /api/enqueue` -- returns the number of paths the daemon queued.
-    ///
     /// # Errors
     ///
-    /// [`ControlError`] on transport failure or a non-202 answer.
+    /// Returns an error if the daemon does not return HTTP 200 before the deadline.
+    pub async fn health(&self) -> Result<(), ControlError> {
+        self.get("/healthz").await.map(drop)
+    }
+
+    /// # Errors
+    ///
+    /// Returns an error if the request is oversized, rejected, or fails in transit.
     pub async fn enqueue(
         &self,
-        out_paths: &[&str],
-        drv_path: Option<&str>,
-    ) -> Result<u64, ControlError> {
-        let body = serde_json::json!({
-            "out_paths": out_paths,
-            "drv_path": drv_path.unwrap_or(""),
-        });
-        let value = self
-            .post_json("/api/enqueue", body.to_string(), None, 202)
-            .await?;
-        Ok(value
-            .get("queued")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(0))
-    }
-
-    /// `GET /api/status` -- the daemon's counter snapshot as JSON.
-    ///
-    /// # Errors
-    ///
-    /// [`ControlError`] on transport failure or a non-200 answer.
-    pub async fn status(&self) -> Result<serde_json::Value, ControlError> {
-        let resp = self
-            .http
-            .get(format!("{}/api/status", self.base))
-            .bearer_auth(&self.token)
-            .send()
-            .await?;
-        Self::parse(resp, 200).await
-    }
-
-    /// `GET /api/metrics` -- the daemon's frozen metrics report as JSON
-    /// (contract owned by `gha_nix_cache_daemon::metrics`; the CLI renders it
-    /// verbatim at drain time).
-    ///
-    /// # Errors
-    ///
-    /// [`ControlError`] on transport failure or a non-200 answer.
-    pub async fn fetch_metrics(&self) -> Result<serde_json::Value, ControlError> {
-        let resp = self
-            .http
-            .get(format!("{}/api/metrics", self.base))
-            .bearer_auth(&self.token)
-            .send()
-            .await?;
-        Self::parse(resp, 200).await
-    }
-
-    /// `POST /api/drain` with a daemon-side deadline of `deadline`.
-    ///
-    /// The request timeout is `deadline` plus headroom so the client never
-    /// gives up on a drain the daemon is still honoring.
-    ///
-    /// # Errors
-    ///
-    /// [`ControlError`] on transport failure, a non-200 answer, or an
-    /// unparsable report.
-    pub async fn drain(&self, deadline: Duration) -> Result<DrainReport, ControlError> {
-        let body = serde_json::json!({ "deadline_secs": deadline.as_secs() });
-        let value = self
-            .post_json(
-                "/api/drain",
-                body.to_string(),
-                Some(deadline + DRAIN_HEADROOM),
-                200,
+        paths: &[&str],
+        traceparent: Option<&str>,
+    ) -> Result<EnqueueResponse, ControlError> {
+        let traceparent = traceparent
+            .map(HeaderValue::from_str)
+            .transpose()
+            .map_err(|_| ControlError::InvalidTraceparent)?;
+        let body = encode(&EnqueueRequest { out_paths: paths })?;
+        let reply = self
+            .post(
+                "/api/enqueue",
+                body,
+                StatusCode::ACCEPTED,
+                self.timeout,
+                traceparent,
             )
             .await?;
-        serde_json::from_value(value).map_err(ControlError::Body)
+        Ok(serde_json::from_slice(&reply)?)
     }
 
-    async fn post_json(
+    /// # Errors
+    ///
+    /// Returns an error if the request fails or the report is invalid.
+    pub async fn drain(&self, timeout: Duration) -> Result<DaemonReport, ControlError> {
+        let timeout = timeout.min(MAX_DRAIN_TIMEOUT);
+        let body = encode(&DrainRequest {
+            deadline_secs: timeout.as_secs_f64(),
+        })?;
+        let reply = self
+            .post(
+                "/api/drain",
+                body,
+                StatusCode::OK,
+                self.timeout.max(timeout + DRAIN_HEADROOM),
+                None,
+            )
+            .await?;
+        Ok(serde_json::from_slice(&reply)?)
+    }
+
+    /// # Errors
+    ///
+    /// Returns an error if the request fails or the report is invalid.
+    pub async fn status(&self) -> Result<DaemonReport, ControlError> {
+        Ok(serde_json::from_slice(&self.get("/api/status").await?)?)
+    }
+
+    /// Request shutdown. A successful response acknowledges the request, not process exit.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the request fails or the daemon rejects it.
+    pub async fn shutdown(&self) -> Result<(), ControlError> {
+        self.post(
+            "/api/shutdown",
+            Bytes::new(),
+            StatusCode::ACCEPTED,
+            self.timeout,
+            None,
+        )
+        .await
+        .map(drop)
+    }
+
+    async fn get(&self, path: &'static str) -> Result<Bytes, ControlError> {
+        timeout(self.timeout, async {
+            let result = self
+                .exchange(Method::GET, path, Bytes::new(), StatusCode::OK, None)
+                .await;
+            match result {
+                Err(error) if error.transient() => {
+                    sleep(GET_RETRY_DELAY).await;
+                    self.exchange(Method::GET, path, Bytes::new(), StatusCode::OK, None)
+                        .await
+                }
+                result => result,
+            }
+        })
+        .await
+        .map_err(|_| ControlError::Deadline)?
+    }
+
+    async fn post(
         &self,
-        path: &str,
-        body: String,
-        timeout: Option<Duration>,
-        expect: u16,
-    ) -> Result<serde_json::Value, ControlError> {
-        let mut request = self
-            .http
-            .post(format!("{}{path}", self.base))
-            .bearer_auth(&self.token)
-            .header("Content-Type", "application/json")
-            .body(body);
-        if let Some(timeout) = timeout {
-            request = request.timeout(timeout);
-        }
-        Self::parse(request.send().await?, expect).await
+        path: &'static str,
+        body: Bytes,
+        expected: StatusCode,
+        budget: Duration,
+        traceparent: Option<HeaderValue>,
+    ) -> Result<Bytes, ControlError> {
+        timeout(
+            budget,
+            self.exchange(Method::POST, path, body, expected, traceparent),
+        )
+        .await
+        .map_err(|_| ControlError::Deadline)?
     }
 
-    async fn parse(
-        resp: reqwest::Response,
-        expect: u16,
-    ) -> Result<serde_json::Value, ControlError> {
-        let status = resp.status().as_u16();
-        let text = resp.text().await?;
-        if status != expect {
-            return Err(ControlError::Status { status, body: text });
+    async fn exchange(
+        &self,
+        method: Method,
+        path: &'static str,
+        body: Bytes,
+        expected: StatusCode,
+        traceparent: Option<HeaderValue>,
+    ) -> Result<Bytes, ControlError> {
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, self.port));
+        let has_body = !body.is_empty();
+        let mut request = Request::new(Full::new(body));
+        *request.method_mut() = method;
+        *request.uri_mut() = hyper::Uri::from_static(path);
+        let headers = request.headers_mut();
+        headers.insert(
+            HOST,
+            HeaderValue::from_str(&addr.to_string()).map_err(|_| ControlError::InvalidHost)?,
+        );
+        headers.insert(CONNECTION, HeaderValue::from_static("close"));
+        if has_body {
+            headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         }
-        serde_json::from_str(&text).map_err(ControlError::Body)
+        if path.starts_with("/api/") {
+            headers.insert(
+                AUTHORIZATION,
+                self.authorization
+                    .clone()
+                    .ok_or(ControlError::InvalidBearer)?,
+            );
+        }
+        if let Some(traceparent) = traceparent {
+            headers.insert("traceparent", traceparent);
+        }
+
+        let stream = TcpStream::connect(addr).await?;
+        let (mut sender, connection) =
+            hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
+        let receive = async {
+            let response = sender.send_request(request).await?;
+            if response.status() != expected {
+                return Err(ControlError::Status(response.status()));
+            }
+            Limited::new(response.into_body(), CONTROL_BODY_LIMIT)
+                .collect()
+                .await
+                .map(http_body_util::Collected::to_bytes)
+                .map_err(|error| match error.downcast::<hyper::Error>() {
+                    Ok(error) => ControlError::Http(*error),
+                    Err(_) => ControlError::BodyLimit,
+                })
+        };
+        tokio::pin!(receive);
+        tokio::select! {
+            biased;
+            result = &mut receive => result,
+            result = connection => {
+                result?;
+                receive.await
+            }
+        }
     }
+}
+
+fn encode(value: &impl Serialize) -> Result<Bytes, ControlError> {
+    let json = serde_json::to_vec(value)?;
+    if json.len() > CONTROL_BODY_LIMIT {
+        return Err(ControlError::BodyLimit);
+    }
+    Ok(Bytes::from(json))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use super::{Control, ControlError, Duration, MAX_DRAIN_TIMEOUT, StatusCode};
+    use crate::backend::test_http::{json_reply, serve};
     use tokio::net::TcpListener;
 
-    /// One-shot test server: accept a single connection, read the full
-    /// request (headers + Content-Length body), answer `response`, return
-    /// the raw request text.
-    async fn one_shot(listener: TcpListener, response: &'static str) -> String {
-        let (mut stream, _) = listener.accept().await.expect("accept");
-        let mut raw = Vec::new();
-        let mut buf = [0_u8; 4096];
-        loop {
-            let n = stream.read(&mut buf).await.expect("read");
-            if n == 0 {
-                break;
-            }
-            raw.extend_from_slice(&buf[..n]);
-            if request_complete(&raw) {
-                break;
-            }
-        }
-        stream.write_all(response.as_bytes()).await.expect("write");
-        stream.shutdown().await.expect("shutdown");
-        String::from_utf8_lossy(&raw).into_owned()
-    }
-
-    /// Headers fully received and, when Content-Length is present, the
-    /// body too.
-    fn request_complete(raw: &[u8]) -> bool {
-        let Some(header_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
-            return false;
-        };
-        let headers = String::from_utf8_lossy(&raw[..header_end]);
-        let content_length = headers
-            .lines()
-            .find_map(|l| {
-                l.to_ascii_lowercase()
-                    .strip_prefix("content-length:")
-                    .map(str::trim)
-                    .map(str::to_owned)
-            })
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(0);
-        raw.len() >= header_end + 4 + content_length
-    }
-
     #[tokio::test]
-    async fn drain_parses_report_and_sends_bearer() {
+    async fn retries_safe_get_but_not_enqueue() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let report = r#"{"uploaded":3,"already_present":1,"failed":0,"pending":0,"write_denied":0,"passive":{"uploaded":0,"already_present":0,"failed":0,"pending":0,"write_denied":0},"hook_failures":0}"#;
-        let server = tokio::spawn(one_shot(
-            listener,
-            "HTTP/1.1 200 OK\r\nContent-Length: 177\r\nConnection: close\r\n\r\n{\"uploaded\":3,\"already_present\":1,\"failed\":0,\"pending\":0,\"write_denied\":0,\"passive\":{\"uploaded\":0,\"already_present\":0,\"failed\":0,\"pending\":0,\"write_denied\":0},\"hook_failures\":0}",
+        let control = Control::new(
+            listener.local_addr().unwrap().port(),
+            "private-token".to_owned(),
+            Duration::from_secs(1),
+        );
+        let server = tokio::spawn(async move {
+            let busy = json_reply("503 Service Unavailable", "busy");
+            let ok = json_reply("200 OK", "ok");
+            serve(listener, &[busy.as_bytes(), ok.as_bytes(), busy.as_bytes()]).await
+        });
+        control.health().await.unwrap();
+        let result = control
+            .enqueue(
+                &["/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-output"],
+                None,
+            )
+            .await;
+        assert!(matches!(
+            result,
+            Err(ControlError::Status(StatusCode::SERVICE_UNAVAILABLE))
         ));
-        assert_eq!(
-            report.len(),
-            177,
-            "fixture length must match Content-Length"
-        );
-
-        let control = Control::new(port, "tok", Duration::from_secs(5)).unwrap();
-        let parsed = control.drain(Duration::from_secs(1)).await.unwrap();
-        assert_eq!(
-            parsed,
-            DrainReport {
-                uploaded: 3,
-                already_present: 1,
-                failed: 0,
-                pending: 0,
-                write_denied: 0,
-                passive: OutcomeReport::default(),
-                hook_failures: 0,
-            }
-        );
-        assert!(parsed.clean());
-
-        let request = server.await.unwrap().to_ascii_lowercase();
+        let requests = server.await.unwrap();
         assert!(
-            request.starts_with("post /api/drain http/1.1\r\n"),
-            "{request}"
+            requests[..2]
+                .iter()
+                .all(|request| request.starts_with("GET /healthz HTTP/1.1\r\n"))
         );
-        assert!(request.contains("authorization: bearer tok"));
-        assert!(request.contains(r#""deadline_secs":1"#));
-    }
-
-    #[tokio::test]
-    async fn enqueue_rejects_unexpected_status() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let server = tokio::spawn(one_shot(
-            listener,
-            "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-        ));
-
-        let control = Control::new(port, "wrong", Duration::from_secs(5)).unwrap();
-        let err = control
-            .enqueue(&["/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-x"], None)
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(err, ControlError::Status { status: 401, .. }),
-            "{err}"
-        );
-        server.await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn refused_connection_is_a_transport_error() {
-        // Bind then drop for a dead port.
-        let port = {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            listener.local_addr().unwrap().port()
-        };
-        let control = Control::new(port, "tok", Duration::from_millis(500)).unwrap();
-        assert!(!control.healthy().await);
-        let err = control.status().await.unwrap_err();
-        assert!(matches!(err, ControlError::Transport(_)), "{err}");
+        assert!(requests[2].contains("authorization: Bearer private-token\r\n"));
+        assert!(!format!("{control:?}").contains("private-token"));
     }
 
     #[test]
-    fn clean_requires_no_failed_and_no_pending() {
-        let base = DrainReport {
-            uploaded: 1,
-            already_present: 0,
-            failed: 0,
-            pending: 0,
-            write_denied: 0,
-            passive: OutcomeReport {
-                failed: 4,
-                pending: 9,
-                ..OutcomeReport::default()
-            },
-            hook_failures: 5,
+    fn drain_timeout_is_bounded_and_rejects_negative_seconds() {
+        let mut request = super::DrainRequest {
+            deadline_secs: 90_000.0,
         };
-        assert!(
-            base.clean(),
-            "passive leftovers are best-effort and nonfatal"
-        );
-        assert!(!DrainReport { failed: 1, ..base }.clean());
-        assert!(!DrainReport { pending: 2, ..base }.clean());
+        assert_eq!(request.timeout(), Some(MAX_DRAIN_TIMEOUT));
+        request.deadline_secs = -1.0;
+        assert_eq!(request.timeout(), None);
     }
 }

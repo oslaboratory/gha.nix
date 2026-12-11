@@ -1,103 +1,254 @@
-//! Spooling NAR payloads to disk with in-flight hashing and compression.
-//!
-//! Two producers write spool files:
-//! - `PUT /nar/...` bodies from `nix copy` (streamed here chunk by chunk,
-//!   recompressed to zstd when the client sent an uncompressed `.nar`);
-//! - the upload pipeline's own NAR encoding of local store paths.
-//!
-//! Every spool file holds ZSTD bytes; raw NAR hash and size are computed
-//! in flight on both routes so corruption is caught before upload.
+//! Immutable spool files shared by local NAR encoding and HTTP PUTs.
 
-use std::collections::HashMap;
-use std::io::{self, Write};
+use std::collections::{BTreeSet, HashMap};
+use std::fs::{File, OpenOptions};
+use std::io::{self, BufWriter, Write};
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use sha2::{Digest, Sha256};
-use tokio::sync::RwLock;
+use bytes::Bytes;
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, watch};
+use tokio::time::{Instant, sleep_until};
+use zstd::stream::raw::{DParameter, Decoder, Operation as _};
 
-use crate::nar::{nar_encode, nix_base32_encode};
+use crate::backend::retry::lock_or_recover;
+use crate::nar::{NarEncodeError, NarHasher, encode_path};
 
-/// How the client encoded the NAR it is `PUT`ting, derived from the URL
-/// suffix (`.nar` = uncompressed, `.nar.zst` = zstd). Anything else is
-/// rejected at the HTTP layer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum NarEncoding {
-    /// `.nar`: recompress to zstd while spooling.
+use super::stopping;
+
+const ZSTD_LEVEL: i32 = 3;
+const UNPAIRED_TTL: Duration = Duration::from_mins(5);
+const MAX_UNPAIRED_ENTRIES: usize = 1024;
+const FILE_BYTE_BUDGET: u32 = 2 * 1024 * 1024 * 1024;
+const MAX_UNPAIRED_BYTES: u64 = FILE_BYTE_BUDGET as u64;
+const TOTAL_BYTE_BUDGET: usize = 4 * FILE_BYTE_BUDGET as usize;
+const MAX_RAW_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+// Bound each decoder's window independently of network and file size.
+const MAX_DECODE_WINDOW_LOG: u32 = 27;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum NarEncoding {
     Raw,
-    /// `.nar.zst`: store as-is; decompress on the side for raw hashing.
     Zstd,
 }
 
-/// A fully spooled zstd NAR with both-side digests.
-#[derive(Clone, Debug)]
-pub struct SpooledNar {
-    /// Spool file containing the zstd bytes.
-    pub file: PathBuf,
-    /// Stored (compressed) byte count.
-    pub zstd_len: u64,
-    /// nix-base32 sha256 of the stored bytes (narinfo `FileHash` value,
-    /// without the `sha256:` prefix).
-    pub zstd_sha256_b32: String,
-    /// Uncompressed NAR byte count.
-    pub raw_len: u64,
-    /// nix-base32 sha256 of the uncompressed NAR.
-    pub raw_sha256_b32: String,
+pub(super) enum Chunk {
+    Data(Bytes),
+    End,
 }
 
-/// Spooled `PUT /nar/...` bodies keyed by their URL name, waiting for the
-/// matching narinfo PUT (nix uploads the narinfo LAST;
-///  `nix copy` PUT order).
-#[derive(Debug, Default)]
-pub struct SpoolState {
-    map: RwLock<HashMap<String, SpooledNar>>,
+#[derive(Debug, thiserror::Error)]
+pub(super) enum SpoolError {
+    #[error("spool I/O: {0}")]
+    Io(#[from] io::Error),
+    #[error(transparent)]
+    Encode(#[from] NarEncodeError),
+    #[error("request ended before the complete NAR arrived")]
+    Incomplete,
+    #[error("invalid or incomplete zstd stream")]
+    InvalidZstd,
 }
 
-impl SpoolState {
-    /// Register a spooled NAR under its PUT URL name (replacing -- and
-    /// deleting -- any stale spool under the same name).
-    pub async fn insert(&self, name: String, nar: SpooledNar) {
-        if let Some(stale) = self.map.write().await.insert(name, nar) {
-            let _ = std::fs::remove_file(&stale.file);
-        }
-    }
-
-    /// Claim the spooled NAR for `name`, removing it from the registry.
-    pub async fn take(&self, name: &str) -> Option<SpooledNar> {
-        self.map.write().await.remove(name)
-    }
+pub(super) struct SpooledNar {
+    pub(super) file: SpoolFile,
+    pub(super) zstd_hash: String,
+    pub(super) raw_len: u64,
+    pub(super) raw_hash: String,
+    pub(super) encoding: NarEncoding,
 }
 
-/// `Write` adapter hashing and counting everything that passes through.
-struct HashCount<W: Write> {
-    inner: W,
-    hasher: Sha256,
+pub(super) struct SpoolFile {
+    path: PathBuf,
     len: u64,
+    cleanup: Option<(mpsc::OwnedPermit<Reclaim>, OwnedSemaphorePermit)>,
 }
 
-impl<W: Write> HashCount<W> {
-    fn new(inner: W) -> Self {
-        Self {
-            inner,
-            hasher: Sha256::new(),
-            len: 0,
-        }
+impl SpoolFile {
+    pub(super) fn path(&self) -> &Path {
+        &self.path
     }
 
-    fn finish(self) -> (W, String, u64) {
+    pub(super) fn byte_len(&self) -> u64 {
+        self.len
+    }
+
+    fn release_unused_bytes(&mut self) {
+        let (_, bytes) = self
+            .cleanup
+            .as_mut()
+            .expect("live spool owns a reservation");
+        let len = usize::try_from(self.len).expect("spool length fits its reservation");
+        let unused = bytes.num_permits() - len;
+        if unused != 0 {
+            drop(bytes.split(unused));
+        }
+    }
+}
+
+impl Drop for SpoolFile {
+    fn drop(&mut self) {
+        if let Some((slot, bytes)) = self.cleanup.take() {
+            // Keep the byte reservation until the reclaimer unlinks the file.
+            slot.send(Reclaim {
+                path: std::mem::take(&mut self.path),
+                bytes,
+            });
+        }
+    }
+}
+
+struct Reclaim {
+    path: PathBuf,
+    bytes: OwnedSemaphorePermit,
+}
+
+pub(super) struct SpoolDirectory {
+    path: Arc<Path>,
+    reclaim: mpsc::Sender<Reclaim>,
+    capacity: Arc<Semaphore>,
+}
+
+pub(super) struct Reclaimer {
+    receiver: mpsc::Receiver<Reclaim>,
+}
+
+pub(super) struct SpoolReservation {
+    directory: Arc<Path>,
+    slot: mpsc::OwnedPermit<Reclaim>,
+    bytes: OwnedSemaphorePermit,
+}
+
+impl SpoolDirectory {
+    pub(super) fn new(path: PathBuf, active_limit: usize) -> (Self, Reclaimer) {
+        let (reclaim, receiver) = mpsc::channel(MAX_UNPAIRED_ENTRIES + active_limit);
+        let reclaimer = Reclaimer { receiver };
         (
-            self.inner,
-            nix_base32_encode(&self.hasher.finalize()),
-            self.len,
+            Self {
+                path: Arc::from(path),
+                reclaim,
+                capacity: Arc::new(Semaphore::new(TOTAL_BYTE_BUDGET)),
+            },
+            reclaimer,
         )
     }
+
+    pub(super) async fn reserve(&self) -> Option<SpoolReservation> {
+        // Reserve the largest possible file before encoding or reading a PUT.
+        // Holding only the bytes written so far could leave every writer
+        // blocked on space and unable to produce a file that can be reclaimed.
+        let bytes = Arc::clone(&self.capacity)
+            .acquire_many_owned(FILE_BYTE_BUDGET)
+            .await
+            .ok()?;
+        let slot = self.reclaim.clone().reserve_owned().await.ok()?;
+        Some(SpoolReservation {
+            directory: Arc::clone(&self.path),
+            slot,
+            bytes,
+        })
+    }
 }
 
-impl<W: Write> Write for HashCount<W> {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let n = self.inner.write(buf)?;
-        self.hasher.update(&buf[..n]);
-        self.len += n as u64;
-        Ok(n)
+impl SpoolReservation {
+    fn create(self, identity: &str) -> io::Result<SpoolWriter> {
+        let path = self
+            .directory
+            .join(format!("{:032x}-{identity}.spool", rand::random::<u128>()));
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)?;
+        let spool = SpoolFile {
+            path,
+            len: 0,
+            cleanup: Some((self.slot, self.bytes)),
+        };
+        Ok(SpoolWriter { file, spool })
+    }
+}
+
+impl Reclaimer {
+    pub(super) async fn run(mut self) -> io::Result<()> {
+        let mut failure = None;
+        while let Some(reclaim) = self.receiver.recv().await {
+            if let Err(error) = Self::unlink(reclaim).await {
+                tracing::warn!(%error, "spool unlink failed");
+                failure.get_or_insert(error);
+            }
+        }
+        failure.map_or(Ok(()), Err)
+    }
+
+    async fn unlink(reclaim: Reclaim) -> io::Result<()> {
+        match tokio::fs::remove_file(reclaim.path).await {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                reclaim.bytes.forget();
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+}
+
+struct SpoolWriter {
+    file: File,
+    spool: SpoolFile,
+}
+
+impl Write for SpoolWriter {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let bytes = data.len() as u64;
+        if bytes > u64::from(FILE_BYTE_BUDGET) - self.spool.len {
+            return Err(io::Error::new(
+                io::ErrorKind::FileTooLarge,
+                "compressed NAR exceeds spool limit",
+            ));
+        }
+        let written = self.file.write(data)?;
+        self.spool.len += written as u64;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+}
+
+struct RawLimit<'a, W> {
+    inner: W,
+    remaining: u64,
+    stop: &'a watch::Receiver<bool>,
+}
+
+impl<'a, W> RawLimit<'a, W> {
+    fn new(inner: W, stop: &'a watch::Receiver<bool>) -> Self {
+        Self {
+            inner,
+            remaining: MAX_RAW_BYTES,
+            stop,
+        }
+    }
+}
+
+impl<W: Write> Write for RawLimit<'_, W> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if *self.stop.borrow() {
+            return Err(io::Error::other("NAR spooling canceled"));
+        }
+        if data.len() as u64 > self.remaining {
+            return Err(io::Error::new(
+                io::ErrorKind::FileTooLarge,
+                "decoded NAR exceeds spool limit",
+            ));
+        }
+        let written = self.inner.write(data)?;
+        self.remaining -= written as u64;
+        Ok(written)
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -105,238 +256,350 @@ impl<W: Write> Write for HashCount<W> {
     }
 }
 
-/// Spool an incoming `PUT /nar/...` body (fed as chunks over `rx`) into
-/// `dest` as zstd bytes, hashing both representations in flight.
-///
-/// Blocking work (compression, hashing, file writes) runs on the blocking
-/// pool; the async side only pumps body frames into the channel.
-///
-/// # Errors
-///
-/// I/O errors writing `dest`; `InvalidData` when a `.nar.zst` body is not
-/// valid zstd.
-pub async fn spool_body(
+type Stored = NarHasher<BufWriter<SpoolWriter>>;
+
+pub(super) fn encode_store_path(
+    reservation: SpoolReservation,
+    identity: &str,
+    path: &Path,
+    stop: &watch::Receiver<bool>,
+) -> Result<SpooledNar, SpoolError> {
+    compress(reservation, identity, stop, |writer| {
+        encode_path(path, writer).map_err(SpoolError::from)
+    })
+}
+
+pub(super) fn spool_put(
+    reservation: SpoolReservation,
+    name: &str,
     encoding: NarEncoding,
-    dest: PathBuf,
-    zstd_level: i32,
-    mut rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
-) -> io::Result<SpooledNar> {
-    tokio::task::spawn_blocking(move || {
-        let file = std::fs::File::create(&dest)?;
-        let digests = match encoding {
-            NarEncoding::Raw => spool_raw(file, zstd_level, &mut rx),
-            NarEncoding::Zstd => spool_zstd(file, &mut rx),
+    mut chunks: mpsc::Receiver<Chunk>,
+    stop: &watch::Receiver<bool>,
+) -> Result<SpooledNar, SpoolError> {
+    match encoding {
+        NarEncoding::Raw => compress(reservation, name, stop, |writer| {
+            consume(&mut chunks, |data| Ok(writer.write_all(data)?))
+        }),
+        NarEncoding::Zstd => {
+            let mut stored = NarHasher::new(BufWriter::new(reservation.create(name)?));
+            let mut decoder = Decoder::new()?;
+            decoder.set_parameter(DParameter::WindowLogMax(MAX_DECODE_WINDOW_LOG))?;
+            let mut raw = RawLimit::new(NarHasher::new(io::sink()), stop);
+            let mut output = vec![0; 64 * 1024];
+            let mut frame_complete = false;
+            consume(&mut chunks, |mut input| {
+                if input.is_empty() {
+                    return Ok(());
+                }
+                stored.write_all(input)?;
+                loop {
+                    let status = decoder
+                        .run_on_buffers(input, &mut output)
+                        .map_err(|_| SpoolError::InvalidZstd)?;
+                    raw.write_all(&output[..status.bytes_written])?;
+                    frame_complete = status.remaining == 0;
+                    input = &input[status.bytes_read..];
+                    // A full output window can leave decoded bytes after input is exhausted.
+                    if input.is_empty() && (frame_complete || status.bytes_written < output.len()) {
+                        break;
+                    }
+                    if status.bytes_read == 0 && status.bytes_written == 0 {
+                        return Err(SpoolError::InvalidZstd);
+                    }
+                }
+                Ok(())
+            })?;
+            let (_, raw_hash, raw_len) = raw.inner.finish();
+            if !frame_complete || raw_len == 0 {
+                return Err(SpoolError::InvalidZstd);
+            }
+            finish_spool(stored, raw_hash, raw_len, encoding)
         }
-        .inspect_err(|_| {
-            let _ = std::fs::remove_file(&dest);
-        })?;
-        Ok(SpooledNar {
-            file: dest,
-            zstd_len: digests.zstd_len,
-            zstd_sha256_b32: digests.zstd_sha256_b32,
-            raw_len: digests.raw_len,
-            raw_sha256_b32: digests.raw_sha256_b32,
-        })
-    })
-    .await
-    .map_err(|join| io::Error::other(format!("spool task panicked: {join}")))?
+    }
 }
 
-fn spool_raw(
-    file: std::fs::File,
-    zstd_level: i32,
-    rx: &mut tokio::sync::mpsc::Receiver<Vec<u8>>,
-) -> io::Result<EncodedNar> {
-    let mut raw = HashCount::new(zstd::stream::write::Encoder::new(
-        HashCount::new(io::BufWriter::new(file)),
-        zstd_level,
-    )?);
-    while let Some(chunk) = rx.blocking_recv() {
-        raw.write_all(&chunk)?;
+fn consume(
+    chunks: &mut mpsc::Receiver<Chunk>,
+    mut write: impl FnMut(&[u8]) -> Result<(), SpoolError>,
+) -> Result<(), SpoolError> {
+    while let Some(chunk) = chunks.blocking_recv() {
+        match chunk {
+            Chunk::Data(data) => write(&data)?,
+            Chunk::End => return Ok(()),
+        }
     }
-    let (encoder, raw_sha256_b32, raw_len) = raw.finish();
-    let (writer, zstd_sha256_b32, zstd_len) = encoder.finish()?.finish();
-    writer.into_inner()?.sync_all()?;
-    Ok(EncodedNar {
+    Err(SpoolError::Incomplete)
+}
+
+fn compress(
+    reservation: SpoolReservation,
+    identity: &str,
+    stop: &watch::Receiver<bool>,
+    write: impl FnOnce(&mut dyn Write) -> Result<(), SpoolError>,
+) -> Result<SpooledNar, SpoolError> {
+    let stored = NarHasher::new(BufWriter::new(reservation.create(identity)?));
+    let encoder = zstd::stream::write::Encoder::new(stored, ZSTD_LEVEL)?;
+    let mut raw = RawLimit::new(NarHasher::new(encoder), stop);
+    write(&mut raw)?;
+    let (encoder, raw_hash, raw_len) = raw.inner.finish();
+    finish_spool(encoder.finish()?, raw_hash, raw_len, NarEncoding::Raw)
+}
+
+fn finish_spool(
+    stored: Stored,
+    raw_hash: String,
+    raw_len: u64,
+    encoding: NarEncoding,
+) -> Result<SpooledNar, SpoolError> {
+    let (buffer, zstd_hash, _) = stored.finish();
+    let mut writer = buffer
+        .into_inner()
+        .map_err(std::io::IntoInnerError::into_error)?;
+    writer.spool.release_unused_bytes();
+    Ok(SpooledNar {
+        file: writer.spool,
         raw_len,
-        raw_sha256_b32,
-        zstd_len,
-        zstd_sha256_b32,
+        raw_hash,
+        zstd_hash,
+        encoding,
     })
 }
 
-fn spool_zstd(
-    file: std::fs::File,
-    rx: &mut tokio::sync::mpsc::Receiver<Vec<u8>>,
-) -> io::Result<EncodedNar> {
-    let mut stored = HashCount::new(io::BufWriter::new(file));
-    let mut side_decoder = zstd::stream::write::Decoder::new(HashCount::new(io::sink()))?;
-    while let Some(chunk) = rx.blocking_recv() {
-        stored.write_all(&chunk)?;
-        side_decoder.write_all(&chunk).map_err(|e| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("body is not valid zstd: {e}"),
-            )
-        })?;
-    }
-    side_decoder.flush()?;
-    let (_sink, raw_sha256_b32, raw_len) = side_decoder.into_inner().finish();
-    let (writer, zstd_sha256_b32, zstd_len) = stored.finish();
-    writer.into_inner()?.sync_all()?;
-    Ok(EncodedNar {
-        raw_len,
-        raw_sha256_b32,
-        zstd_len,
-        zstd_sha256_b32,
-    })
+struct UnpairedNar {
+    nar: SpooledNar,
+    expires: Instant,
 }
 
-/// Digest bundle for a locally encoded store path.
-#[derive(Clone, Debug)]
-pub struct EncodedNar {
-    /// NAR byte count as reported by [`nar_encode`].
-    pub raw_len: u64,
-    /// nix-base32 sha256 of the raw NAR.
-    pub raw_sha256_b32: String,
-    /// Compressed byte count written to the spool file.
-    pub zstd_len: u64,
-    /// nix-base32 sha256 of the compressed bytes.
-    pub zstd_sha256_b32: String,
+#[derive(Default)]
+struct Unpaired {
+    by_name: HashMap<Arc<str>, UnpairedNar>,
+    by_expiry: BTreeSet<(Instant, Arc<str>)>,
+    bytes: u64,
 }
 
-/// NAR-encode `store_path` into `dest` as zstd, hashing both streams in
-/// flight (blocking; callers wrap in `spawn_blocking`).
-///
-/// Store file reads happen inside [`nar_encode`] via `std::fs`; the
-/// `io_uring` fast path applies to re-reading the spooled result during
-/// upload (see `crate::daemon::uring`).
-///
-/// # Errors
-///
-/// Traversal and I/O errors from encoding or writing `dest` (the partial
-/// spool file is removed on failure).
-pub fn encode_to_spool(store_path: &Path, dest: &Path, zstd_level: i32) -> io::Result<EncodedNar> {
-    let attempt = (|| {
-        let file = std::fs::File::create(dest)?;
-        let mut raw = HashCount::new(zstd::stream::write::Encoder::new(
-            HashCount::new(io::BufWriter::new(file)),
-            zstd_level,
-        )?);
-        let raw_len = nar_encode(store_path, &mut raw)?;
-        let (encoder, raw_sha256_b32, counted) = raw.finish();
-        debug_assert_eq!(raw_len, counted, "nar_encode return equals bytes written");
-        let (writer, zstd_sha256_b32, zstd_len) = encoder.finish()?.finish();
-        writer.into_inner()?.sync_all()?;
-        Ok(EncodedNar {
-            raw_len,
-            raw_sha256_b32,
-            zstd_len,
-            zstd_sha256_b32,
-        })
-    })();
-    if attempt.is_err() {
-        let _ = std::fs::remove_file(dest);
+impl Unpaired {
+    fn remove(&mut self, name: &str) -> Option<SpooledNar> {
+        let (name, entry) = self.by_name.remove_entry(name)?;
+        self.by_expiry.remove(&(entry.expires, name));
+        self.bytes -= entry.nar.file.byte_len();
+        Some(entry.nar)
     }
-    attempt
+
+    fn evict_oldest(&mut self) {
+        if let Some((_, name)) = self.by_expiry.pop_first()
+            && let Some(entry) = self.by_name.remove(&name)
+        {
+            self.bytes -= entry.nar.file.byte_len();
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct SpoolMap {
+    pending: Mutex<Unpaired>,
+    changed: Notify,
+}
+
+impl SpoolMap {
+    pub(super) fn insert(&self, name: String, nar: SpooledNar) {
+        let name: Arc<str> = Arc::from(name);
+        let expires = Instant::now() + UNPAIRED_TTL;
+        let len = nar.file.byte_len();
+        {
+            let mut pending = lock_or_recover(&self.pending);
+            drop(pending.remove(&name));
+            while pending.by_name.len() == MAX_UNPAIRED_ENTRIES
+                || pending.bytes + len > MAX_UNPAIRED_BYTES
+            {
+                pending.evict_oldest();
+            }
+            pending.bytes += len;
+            pending
+                .by_name
+                .insert(Arc::clone(&name), UnpairedNar { nar, expires });
+            pending.by_expiry.insert((expires, name));
+        }
+        self.changed.notify_one();
+    }
+
+    pub(super) fn claim<E>(
+        &self,
+        name: &str,
+        verify: impl FnOnce(&SpooledNar) -> Result<(), E>,
+    ) -> Result<Option<SpooledNar>, E> {
+        let mut pending = lock_or_recover(&self.pending);
+        let Some(entry) = pending.by_name.get(name) else {
+            return Ok(None);
+        };
+        if entry.expires <= Instant::now() {
+            drop(pending.remove(name));
+            return Ok(None);
+        }
+        verify(&entry.nar)?;
+        Ok(pending.remove(name))
+    }
+
+    pub(super) async fn expire(&self, mut stop: watch::Receiver<bool>) {
+        loop {
+            let next = lock_or_recover(&self.pending)
+                .by_expiry
+                .first()
+                .map(|entry| entry.0);
+            let wait = async {
+                match next {
+                    Some(next) => sleep_until(next).await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                biased;
+                () = stopping(&mut stop) => return,
+                () = wait => {
+                    let now = Instant::now();
+                    let mut pending = lock_or_recover(&self.pending);
+                    while pending.by_expiry.first().is_some_and(|entry| entry.0 <= now) {
+                        pending.evict_oldest();
+                    }
+                }
+                () = self.changed.notified() => {}
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::future::poll_fn;
+    use std::pin::Pin;
+    use std::task::Poll;
 
-    fn temp_file(label: &str) -> PathBuf {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("clock after epoch")
-            .as_nanos();
-        std::env::temp_dir().join(format!(
-            "gha-nix-cache-spool-{label}-{}-{nanos}",
-            std::process::id()
-        ))
-    }
+    use super::{
+        Bytes, Chunk, NarEncoding, Reclaimer, SpoolDirectory, SpoolError, SpoolMap, SpooledNar,
+        mpsc, spool_put, watch,
+    };
+    use crate::nar::nix_base32_encode;
+    use sha2::{Digest as _, Sha256};
 
-    fn sha256_b32(data: &[u8]) -> String {
-        nix_base32_encode(&Sha256::digest(data))
-    }
-
-    fn feed(chunks: Vec<Vec<u8>>) -> tokio::sync::mpsc::Receiver<Vec<u8>> {
-        let (tx, rx) = tokio::sync::mpsc::channel(4);
-        tokio::spawn(async move {
-            for c in chunks {
-                if tx.send(c).await.is_err() {
-                    break;
-                }
-            }
-        });
+    fn input(bytes: Vec<u8>) -> mpsc::Receiver<Chunk> {
+        let (tx, rx) = mpsc::channel(2);
+        assert!(tx.try_send(Chunk::Data(Bytes::from(bytes))).is_ok());
+        assert!(tx.try_send(Chunk::End).is_ok());
         rx
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn raw_body_is_recompressed_and_double_hashed() {
-        let payload = b"nar bytes that pretend to be a real archive".repeat(1000);
-        let dest = temp_file("raw");
-        let rx = feed(payload.chunks(1024).map(<[u8]>::to_vec).collect());
-        let spooled = spool_body(NarEncoding::Raw, dest.clone(), 3, rx)
-            .await
-            .unwrap();
+    async fn spool_zstd(
+        dir: &SpoolDirectory,
+        compressed: Vec<u8>,
+    ) -> Result<SpooledNar, SpoolError> {
+        let reservation = dir.reserve().await.unwrap();
+        let (_, stop) = watch::channel(false);
+        tokio::task::spawn_blocking(move || {
+            spool_put(
+                reservation,
+                "nar",
+                NarEncoding::Zstd,
+                input(compressed),
+                &stop,
+            )
+        })
+        .await
+        .unwrap()
+    }
 
+    #[tokio::test]
+    async fn refuses_truncated_zstd_even_if_the_payload_was_decoded() {
+        let root = tempfile::tempdir().unwrap();
+        let (dir, mut reclaim) = SpoolDirectory::new(root.path().to_owned(), 2);
+        let mut compressed = zstd::encode_all(&b"some raw NAR bytes"[..], 3).unwrap();
+        compressed.pop();
+        let result = spool_zstd(&dir, compressed).await;
+        assert!(matches!(result, Err(SpoolError::InvalidZstd)));
+        assert!(reclaim.receiver.try_recv().is_ok());
+    }
+
+    #[tokio::test]
+    async fn decodes_a_full_zstd_frame_larger_than_the_output_window() {
+        let root = tempfile::tempdir().unwrap();
+        let (dir, _reclaim) = SpoolDirectory::new(root.path().to_owned(), 2);
+        let payload = vec![b'x'; 256 * 1024];
+        let compressed = zstd::encode_all(payload.as_slice(), 3).unwrap();
+        let spooled = spool_zstd(&dir, compressed).await.unwrap();
         assert_eq!(spooled.raw_len, payload.len() as u64);
-        assert_eq!(spooled.raw_sha256_b32, sha256_b32(&payload));
-        let stored = std::fs::read(&dest).unwrap();
-        assert_eq!(stored.len() as u64, spooled.zstd_len);
-        assert_eq!(spooled.zstd_sha256_b32, sha256_b32(&stored));
-        assert_eq!(zstd::decode_all(stored.as_slice()).unwrap(), payload);
-        std::fs::remove_file(&dest).unwrap();
+        assert_eq!(
+            spooled.raw_hash,
+            nix_base32_encode(&Sha256::digest(&payload))
+        );
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn zstd_body_is_stored_verbatim_and_raw_hashed_via_side_decode() {
-        let payload = b"the raw nar the client compressed".repeat(500);
-        let compressed = zstd::encode_all(payload.as_slice(), 5).unwrap();
-        let dest = temp_file("zstd");
-        let rx = feed(compressed.chunks(700).map(<[u8]>::to_vec).collect());
-        let spooled = spool_body(NarEncoding::Zstd, dest.clone(), 3, rx)
-            .await
+    async fn poll_once<F: Future>(mut future: Pin<&mut F>) -> Poll<F::Output> {
+        poll_fn(move |cx| Poll::Ready(future.as_mut().poll(cx))).await
+    }
+
+    #[tokio::test]
+    async fn a_full_spool_waits_for_unlink_before_admitting_another_writer() {
+        let root = tempfile::tempdir().unwrap();
+        let (dir, mut reclaimer) = SpoolDirectory::new(root.path().to_owned(), 5);
+        let writer = dir.reserve().await.unwrap().create("pending").unwrap();
+        let _other_writers = [
+            dir.reserve().await.unwrap(),
+            dir.reserve().await.unwrap(),
+            dir.reserve().await.unwrap(),
+        ];
+        let waiting = dir.reserve();
+        tokio::pin!(waiting);
+        assert!(matches!(poll_once(waiting.as_mut()).await, Poll::Pending));
+        drop(writer);
+        assert!(matches!(poll_once(waiting.as_mut()).await, Poll::Pending));
+
+        let removed = reclaimer.receiver.try_recv().unwrap();
+        Reclaimer::unlink(removed).await.unwrap();
+        assert!(matches!(
+            poll_once(waiting.as_mut()).await,
+            Poll::Ready(Some(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn unlinks_replaced_spool_without_unlinking_its_replacement() {
+        let root = tempfile::tempdir().unwrap();
+        let (dir, mut reclaim) = SpoolDirectory::new(root.path().to_owned(), 2);
+        let (_, stop) = watch::channel(false);
+        let map = SpoolMap::default();
+        let old_reservation = dir.reserve().await.unwrap();
+        let new_reservation = dir.reserve().await.unwrap();
+        let (old, new) = tokio::task::spawn_blocking(move || {
+            let old = spool_put(
+                old_reservation,
+                "same",
+                NarEncoding::Raw,
+                input(b"old".to_vec()),
+                &stop,
+            )
             .unwrap();
-
-        assert_eq!(std::fs::read(&dest).unwrap(), compressed);
-        assert_eq!(spooled.zstd_len, compressed.len() as u64);
-        assert_eq!(spooled.zstd_sha256_b32, sha256_b32(&compressed));
-        assert_eq!(spooled.raw_len, payload.len() as u64);
-        assert_eq!(spooled.raw_sha256_b32, sha256_b32(&payload));
-        std::fs::remove_file(&dest).unwrap();
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn garbage_zstd_body_is_rejected_and_cleaned_up() {
-        let dest = temp_file("garbage");
-        let rx = feed(vec![b"definitely not zstd frames".to_vec()]);
-        let err = spool_body(NarEncoding::Zstd, dest.clone(), 3, rx)
-            .await
-            .unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
-        assert!(!dest.exists());
-    }
-
-    #[test]
-    fn encode_to_spool_matches_nar_encode_digests() {
-        let dir = temp_file("tree");
-        std::fs::create_dir(&dir).unwrap();
-        std::fs::write(dir.join("hello.txt"), b"hello spool\n").unwrap();
-
-        let mut reference = Vec::new();
-        let reference_len = nar_encode(&dir, &mut reference).unwrap();
-
-        let dest = temp_file("encoded");
-        let encoded = encode_to_spool(&dir, &dest, 3).unwrap();
-        assert_eq!(encoded.raw_len, reference_len);
-        assert_eq!(encoded.raw_sha256_b32, sha256_b32(&reference));
-        let stored = std::fs::read(&dest).unwrap();
-        assert_eq!(stored.len() as u64, encoded.zstd_len);
-        assert_eq!(zstd::decode_all(stored.as_slice()).unwrap(), reference);
-
-        std::fs::remove_file(&dest).unwrap();
-        std::fs::remove_dir_all(&dir).unwrap();
+            let new = spool_put(
+                new_reservation,
+                "same",
+                NarEncoding::Raw,
+                input(b"new".to_vec()),
+                &stop,
+            )
+            .unwrap();
+            (old, new)
+        })
+        .await
+        .unwrap();
+        let old_path = old.file.path().to_owned();
+        let new_path = new.file.path().to_owned();
+        map.insert("same".to_owned(), old);
+        map.insert("same".to_owned(), new);
+        let retired = reclaim.receiver.try_recv().unwrap();
+        Reclaimer::unlink(retired).await.unwrap();
+        assert!(!old_path.exists());
+        let keep = map.claim("same", |_| Ok::<_, ()>(())).unwrap().unwrap();
+        assert_eq!(keep.raw_hash, nix_base32_encode(&Sha256::digest(b"new")));
+        assert_eq!(
+            zstd::decode_all(std::fs::File::open(new_path).unwrap()).unwrap(),
+            b"new"
+        );
     }
 }

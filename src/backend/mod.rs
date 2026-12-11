@@ -1,156 +1,145 @@
-//! GitHub Actions cache service v2 client: twirp RPCs, Block Blob transfer,
-//! packed entry format. Wire contract: ; the
-//! Block Blob subset whitelist is ; the compatibility envelope is enforced here.
+//! GitHub Actions cache v2 RPCs and packed NAR transfer.
 
-pub mod blob;
-pub mod entry;
-pub mod env;
+mod blob;
+mod entry;
+mod env;
+mod error;
 pub mod retry;
-pub mod twirp;
+mod twirp;
 
-pub use blob::{BlobReader, BlobWriter, ByteStream};
-pub use entry::{
-    CacheClass, CacheEntryClient, FoundEntry, PackedError, PackedHeader, UploadOutcome,
-    parse_packed_header, write_packed_header,
-};
-pub use env::{EnvError, RunnerEnv};
-pub use retry::WriteGate;
-pub use twirp::{TwirpClient, TwirpCode, TwirpError};
-
-use std::fmt;
 use std::time::Duration;
 
-/// Strip the query string from a URL so SAS credentials never reach logs.
-///
-/// GitHub-issued blob URLs carry the entire authorization in query parameters
-/// (`sig`, `sv`, `se`, ...;  "SAS auth is entirely
-/// in the query string"). Every trace call that mentions a signed URL MUST go
-/// through this helper (: "never log SAS
-/// query strings").
-#[must_use]
-pub(crate) fn redact_sas(url: &str) -> &str {
-    url.split('?').next().unwrap_or(url)
+use bytes::{Bytes, BytesMut};
+use reqwest::{Client, Response};
+use tokio::time::Instant;
+
+pub use entry::{
+    CacheClass, GhaBackend, LookupHit, MAGIC, MAX_NARINFO_LEN, NarStream, PackedError,
+    PackedHeader, UploadOutcome, UploadRequest, parse_packed_header, write_packed_header,
+};
+pub(crate) use env::parse_http_base_url;
+pub use env::{BackendEnv, ENV_RESULTS_URL, ENV_RUNTIME_TOKEN};
+pub use error::{BackendError, BlobCode, ErrorClass, TwirpCode};
+pub use twirp::BackendServiceMetrics;
+
+use retry::{RetryFailure, RetryOutcome, RetryPolicy, retry_async};
+
+pub(crate) fn http_client() -> Result<Client, BackendError> {
+    Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .read_timeout(Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .build()
+        .map_err(BackendError::from)
 }
 
-/// Unified error type for all backend operations.
-#[derive(Debug)]
-pub enum BackendError {
-    /// Required runner environment variables were missing or malformed.
-    Env(EnvError),
-    /// The HTTP transport failed (connect, TLS, body I/O).
-    Transport(reqwest::Error),
-    /// The cache service answered with a twirp error envelope.
-    Twirp(TwirpError),
-    /// The service rate-limited us (HTTP 429). Writes are gated for
-    /// `retry_after` (: 429 is never auto-retried;
-    /// : degrade writes independently of
-    /// reads).
-    RateLimited {
-        /// Parsed `Retry-After` header (seconds), when the service sent one.
-        retry_after: Option<Duration>,
-    },
-    /// A retryable HTTP status persisted through every retry attempt.
-    RetriesExhausted {
-        /// Last observed HTTP status code.
-        status: u16,
-        /// Number of attempts made.
-        attempts: u32,
-    },
-    /// A blob endpoint returned an unexpected status.
-    Blob {
-        /// HTTP status code returned by the blob endpoint.
-        status: u16,
-        /// Which blob operation failed.
-        context: &'static str,
-    },
-    /// The packed entry header was malformed.
-    Packed(PackedError),
-    /// Reading the caller-supplied NAR stream failed.
-    Io(std::io::Error),
-    /// The service response violated the documented schema.
-    InvalidResponse(String),
-}
-
-impl fmt::Display for BackendError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Env(e) => write!(f, "runner environment: {e}"),
-            Self::Transport(e) => write!(f, "http transport: {e}"),
-            Self::Twirp(e) => write!(f, "cache service: {e}"),
-            Self::RateLimited { retry_after } => match retry_after {
-                Some(d) => write!(f, "rate limited (retry after {}s)", d.as_secs()),
-                None => write!(f, "rate limited (no Retry-After header)"),
-            },
-            Self::RetriesExhausted { status, attempts } => {
-                write!(
-                    f,
-                    "gave up after {attempts} attempts (last status {status})"
-                )
-            }
-            Self::Blob { status, context } => {
-                write!(f, "blob {context} failed with status {status}")
-            }
-            Self::Packed(e) => write!(f, "packed entry: {e}"),
-            Self::Io(e) => write!(f, "nar stream read: {e}"),
-            Self::InvalidResponse(msg) => write!(f, "invalid service response: {msg}"),
-        }
+/// Read at most `limit` bytes. A caller requiring a complete body reads one
+/// extra byte to distinguish a limit violation from an exact-length response.
+pub(crate) async fn read_body_prefix(
+    response: &mut Response,
+    limit: usize,
+) -> Result<Bytes, BackendError> {
+    let Some(first) = response.chunk().await? else {
+        return Ok(Bytes::new());
+    };
+    if first.len() >= limit {
+        return Ok(first.slice(..limit));
     }
+    let Some(second) = response.chunk().await? else {
+        return Ok(first);
+    };
+    let mut bytes = BytesMut::with_capacity(limit.min(first.len().saturating_add(second.len())));
+    bytes.extend_from_slice(&first);
+    bytes.extend_from_slice(&second[..second.len().min(limit - bytes.len())]);
+    while bytes.len() < limit {
+        let Some(chunk) = response.chunk().await? else {
+            break;
+        };
+        bytes.extend_from_slice(&chunk[..chunk.len().min(limit - bytes.len())]);
+    }
+    Ok(bytes.freeze())
 }
 
-impl std::error::Error for BackendError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Env(e) => Some(e),
-            Self::Transport(e) => Some(e),
-            Self::Twirp(e) => Some(e),
-            Self::Packed(e) => Some(e),
-            Self::Io(e) => Some(e),
-            _ => None,
-        }
+/// Limit attempts, their bodies, and retry waits under one absolute deadline.
+pub(crate) async fn retry_http<T, F, Fut>(
+    policy: RetryPolicy,
+    deadline: Instant,
+    operation: &'static str,
+    classify: impl Fn(&BackendError) -> ErrorClass,
+    mut op: F,
+) -> Result<RetryOutcome<T>, RetryFailure<BackendError>>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<T, BackendError>>,
+{
+    let now = Instant::now();
+    let operation_budget = policy
+        .operation_budget
+        .min(deadline.saturating_duration_since(now));
+    let policy = RetryPolicy {
+        operation_budget,
+        ..policy
+    };
+    let mut attempts = 0_u64;
+    if !operation_budget.is_zero()
+        && let Ok(result) = tokio::time::timeout_at(
+            now + operation_budget,
+            retry_async(&policy, classify, || {
+                attempts += 1;
+                op()
+            }),
+        )
+        .await
+    {
+        return result;
     }
-}
-
-impl From<EnvError> for BackendError {
-    fn from(e: EnvError) -> Self {
-        Self::Env(e)
-    }
-}
-
-impl From<reqwest::Error> for BackendError {
-    fn from(e: reqwest::Error) -> Self {
-        Self::Transport(e)
-    }
-}
-
-impl From<TwirpError> for BackendError {
-    fn from(e: TwirpError) -> Self {
-        Self::Twirp(e)
-    }
-}
-
-impl From<PackedError> for BackendError {
-    fn from(e: PackedError) -> Self {
-        Self::Packed(e)
-    }
-}
-
-impl From<std::io::Error> for BackendError {
-    fn from(e: std::io::Error) -> Self {
-        Self::Io(e)
-    }
+    Err(RetryFailure {
+        error: BackendError::Timeout(operation),
+        attempts,
+        retries: attempts.saturating_sub(1),
+    })
 }
 
 #[cfg(test)]
-mod tests {
-    use super::redact_sas;
+pub(crate) mod test_http {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpListener;
 
-    #[test]
-    fn redact_sas_strips_query() {
-        assert_eq!(
-            redact_sas("https://host/container/blob?sig=SECRET&sv=1"),
-            "https://host/container/blob"
-        );
-        assert_eq!(redact_sas("https://host/plain"), "https://host/plain");
-        assert_eq!(redact_sas(""), "");
+    pub(crate) fn json_reply(status: &str, body: &str) -> String {
+        format!(
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    pub(crate) async fn serve(listener: TcpListener, replies: &[&[u8]]) -> Vec<String> {
+        let mut requests = Vec::with_capacity(replies.len());
+        for reply in replies {
+            let (mut conn, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let head_end = loop {
+                if let Some(end) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
+                    break end + 4;
+                }
+                assert!(conn.read_buf(&mut request).await.unwrap() > 0);
+            };
+            let head = std::str::from_utf8(&request[..head_end]).unwrap();
+            let body_len = head
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().unwrap())
+                })
+                .unwrap_or_default();
+            while request.len() < head_end + body_len {
+                assert!(conn.read_buf(&mut request).await.unwrap() > 0);
+            }
+            requests.push(String::from_utf8_lossy(&request).into_owned());
+            conn.write_all(reply).await.unwrap();
+            conn.shutdown().await.unwrap();
+        }
+        requests
     }
 }

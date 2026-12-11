@@ -1,30 +1,41 @@
-// GitHub node-action ABI trampoline. It exists only because GitHub hands
-// ACTIONS_RUNTIME_TOKEN/ACTIONS_RESULTS_URL exclusively to node and docker
-// action steps, and docker actions cannot run on macOS or host Nix. All
-// lifecycle, config, and workflow-file logic lives in the Rust binary.
 import { spawnSync } from "node:child_process";
-import { readdirSync } from "node:fs";
+import { appendFileSync } from "node:fs";
+import { dirname } from "node:path";
+import { resolveAndImportDaemon } from "../lib/artifact.mjs";
+import { findDaemonBinary, hasDaemonAlias } from "../lib/nix-closure.mjs";
+import { reportFailure } from "../lib/process.mjs";
 
-// STATE_main/STATE_binary are saved to GITHUB_STATE by action-start
-// (src/action.rs, from current_exe); their presence marks the post phase.
-const post = "STATE_main" in process.env;
-// The imported closure ships exactly one program (dist.nix `shipped`,
-// meta.mainProgram), so probe bin/ instead of hardcoding the binary name.
-// This keeps the immutably pinned trampoline valid across binary renames
-// and lets new action code drive an older, not-yet-republished artifact.
-const findBinary = () => {
-  const binDir = `${process.env["INPUT_DAEMON-PATH"]}/bin`;
-  const entries = readdirSync(binDir);
-  if (entries.length !== 1) {
-    throw new Error(
-      `expected exactly one program in ${binDir}, found: ${entries.join(", ") || "<none>"}`,
-    );
+async function main(env) {
+  if (!env.GITHUB_STATE) throw new Error("GITHUB_STATE is required");
+  // The runner invokes post even if setup fails before Rust can save STATE_binary.
+  appendFileSync(env.GITHUB_STATE, "cache_daemon_main=1\n");
+  const daemonPath = env["INPUT_DAEMON-PATH"];
+  const binary = daemonPath && findDaemonBinary(daemonPath);
+  if (binary && hasDaemonAlias(binary, env.RUNNER_TEMP, env.PATH)) return binary;
+  if (!env.GITHUB_PATH) throw new Error("GITHUB_PATH is required");
+  const daemon = binary
+    ? { binary, binDir: dirname(binary) }
+    : await resolveAndImportDaemon({ env, image: env.INPUT_IMAGE, flake: env.INPUT_FLAKE });
+  if (/[\r\n]/u.test(daemon.binDir)) throw new Error("daemon bin path must fit on one line");
+  appendFileSync(env.GITHUB_PATH, `${daemon.binDir}\n`);
+  return daemon.binary;
+}
+
+try {
+  const env = process.env;
+  // The Node handler exports caller-supplied inputs even when undeclared.
+  delete env["INPUT_GITHUB-TOKEN"];
+  const post = env.STATE_cache_daemon_main === "1";
+  const binary = post ? env.STATE_binary : await main(env);
+  if (binary) {
+    const { status, error } = spawnSync(binary, [post ? "action-stop" : "action-start"], {
+      env,
+      stdio: "inherit",
+    });
+    if (error) throw error;
+    process.exitCode = status ?? 1;
   }
-  return `${binDir}/${entries[0]}`;
-};
-const binary = post ? process.env.STATE_binary : findBinary();
-const { status, error } = spawnSync(binary, [post ? "action-stop" : "action-start"], {
-  stdio: "inherit",
-});
-if (error) throw error;
-process.exit(status ?? 1);
+} catch (error) {
+  reportFailure("Cache daemon", error);
+  process.exitCode = 1;
+}

@@ -7,53 +7,55 @@ edition = "2024"
 name = "gha-nix-cache"
 path = "src/main.rs"
 
-[features]
-default = ["uring"]
-uring = ["dep:io-uring"]
-
-# PGO training workload (consumed by nix/lib/rust/packages.nix): the hidden
-# `selftest` subcommand exercises the real hot paths -- NAR encode, zstd,
-# sha256, the hyper server surface, and the backend upload/download client
-# -- fully in-process, with no network and no GHA credentials, and exits
-# non-zero on any mismatch so a broken workload fails the build.
-[[package.metadata.pgo.gha-nix-cache.runs]]
-args = ["selftest"]
-
 [dependencies]
-anyhow = "1.0.104"
-# Named so block ids and chunk buffers can use the exact types already in the
-# dependency graph (reqwest/hyper pull both in); zero new compile units.
-bytes = "1.12.1"
-clap = { version = "4.6.7", features = ["derive", "env"] }
+anyhow = "1.0.105"
+bytes = "1.12.2"
+clap = { version = "4.6.10", features = ["derive", "env"] }
 data-encoding = "2.11.1"
 ed25519-dalek = "3.0.0"
+flate2 = { version = "1.1.11", default-features = false, features = [
+  "rust_backend",
+] }
+http-body = "1.1.0"
 http-body-util = "0.1.5"
-hyper = { version = "1.12.0", features = ["http1", "server", "client"] }
-hyper-util = { version = "0.1.21", features = ["tokio"] }
-rand = "0.10.3"
+httpdate = "1.0.3"
+hyper = { version = "1.13.1", features = ["http1", "server", "client"] }
+hyper-util = { version = "0.1.22", features = ["tokio"] }
+jiff = { version = "1.1.1", default-features = false, features = ["std"] }
+rand = "0.10.5"
 # rustls-only TLS; the default-features cut drops native-tls and HTTP/2,
 # neither needed by the Azure Blob endpoints. Trust roots come from the
 # runner system store; the nix build sandbox supplies them via SSL_CERT_FILE
-# from cacert (see nix/lib/rust/source.nix).
+# from cacert (see nix/rust/checks.nix).
 reqwest = { version = "0.13.5", default-features = false, features = [
   "rustls",
+  "stream",
 ] }
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
-sha2 = "0.11.1"
-tokio = { version = "1.54.1", features = ["full"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.11.3"
+subtle = "2.6.1"
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = [
+  "rt-multi-thread",
+  "macros",
+  "net",
+  "io-util",
+  "fs",
+  "time",
+  "sync",
+  "process",
+  "signal",
+] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
-zstd = "0.14.3"
-
-# Raw io_uring bindings for the optional Linux file-read fast path. Runtime
-# probing selects a blocking pread fallback when unavailable.
-[target.'cfg(target_os = "linux")'.dependencies]
-io-uring = { version = "0.7.15", optional = true }
+url = "2.5.9"
+zstd = "0.14.5"
 
 [dev-dependencies]
 # Test-only: poison-free locks for the in-process mock cache service.
 parking_lot = "0.13.0"
+tempfile = "3.27.0"
 
 [lints.clippy]
 # Broad, opinionated groups sit at the lowest priority so more specific entries
@@ -63,6 +65,9 @@ parking_lot = "0.13.0"
 all = { level = "warn", priority = -2 }
 pedantic = { level = "warn", priority = -2 }
 correctness = { level = "deny", priority = -1 }
+
+[lints.rust]
+unsafe_code = "forbid"
 
 [profile.release]
 # Whole-program optimization for the distributed `gha-nix-cache` binary.

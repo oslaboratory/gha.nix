@@ -1,185 +1,336 @@
-//! Built-path event sources.
-//!
-//! Preferred: determinate-nixd's documented SSE stream on
-//! `/nix/var/determinate/determinate-nixd.socket` (`GET /events`,
-//! `BuiltPathResponseEventV1 { drv, outputs }`; unknown events must be
-//! ignored). Fallback: the stock-nix
-//! post-build-hook installed by the action, which POSTs `/api/enqueue`;
-//! that path needs nothing from this module.
+//! Built outputs arrive over Determinate's local SSE socket or the Nix hook.
 
+use std::convert::Infallible;
+use std::fmt;
+use std::io;
+use std::os::unix::fs::FileTypeExt as _;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use http_body_util::{BodyExt, Empty};
-use hyper::body::Bytes;
+use bytes::Bytes;
+use http_body_util::{BodyExt as _, Empty};
+use hyper::body::Incoming;
+use hyper::header::{ACCEPT, CONTENT_TYPE, HOST, HeaderValue};
+use hyper::{Request, StatusCode, Uri};
 use hyper_util::rt::TokioIo;
+use serde::{Deserialize, Serialize};
 use tokio::net::UnixStream;
+use tokio::sync::watch;
+use tokio::time::{Instant, sleep, timeout_at};
 
 use crate::nar::StorePath;
 
-/// Default determinate-nixd unix socket location.
+use super::{stopping, upload::UploadQueue};
+
 pub const DETERMINATE_SOCKET: &str = "/nix/var/determinate/determinate-nixd.socket";
+const MIN_BACKOFF: Duration = Duration::from_millis(250);
+const MAX_BACKOFF: Duration = Duration::from_secs(10);
+const CONNECT_BUDGET: Duration = Duration::from_secs(5);
+const FRAME_LIMIT: usize = 64 * 1024;
 
-/// The event discriminant carrying freshly built outputs.
-const BUILT_PATH_EVENT: &str = "BuiltPathResponseEventV1";
-
-/// Which JIT source feeds the queue this run.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EventSource {
-    /// Subscribed to determinate-nixd SSE; no hook required.
-    DeterminateEvents(PathBuf),
-    /// Stock nix: the action installs a post-build-hook that enqueues.
+    DeterminateSse(PathBuf),
     Hook,
 }
 
-impl std::fmt::Display for EventSource {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl EventSource {
+    pub(super) fn kind(&self) -> EventSourceKind {
         match self {
-            Self::DeterminateEvents(_) => f.write_str("determinate-events"),
-            Self::Hook => f.write_str("hook"),
+            Self::DeterminateSse(_) => EventSourceKind::DeterminateSse,
+            Self::Hook => EventSourceKind::Hook,
         }
     }
 }
 
-/// Pick the event source: determinate SSE when its socket exists.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EventSourceKind {
+    #[serde(rename = "determinate-nixd-sse")]
+    DeterminateSse,
+    #[default]
+    #[serde(rename = "post-build-hook")]
+    Hook,
+}
+
+impl fmt::Display for EventSourceKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::DeterminateSse => f.write_str("determinate-nixd-sse"),
+            Self::Hook => f.write_str("post-build-hook"),
+        }
+    }
+}
+
 #[must_use]
-pub fn detect() -> EventSource {
-    let socket = Path::new(DETERMINATE_SOCKET);
-    if socket.exists() {
-        EventSource::DeterminateEvents(socket.to_path_buf())
+pub fn detect(socket: &Path) -> EventSource {
+    if std::fs::metadata(socket).is_ok_and(|meta| meta.file_type().is_socket()) {
+        EventSource::DeterminateSse(socket.to_owned())
     } else {
         EventSource::Hook
     }
 }
 
-/// Subscribe to the SSE stream and enqueue every built output.
-///
-/// On ANY failure this warns once and returns -- the daemon keeps serving
-/// and the hook path remains available; an event-source hiccup must never
-/// kill the daemon or fail the build.
-pub async fn run_sse(socket: PathBuf, daemon: std::sync::Arc<crate::daemon::Daemon>) {
-    if let Err(e) = sse_loop(&socket, &daemon).await {
-        tracing::warn!(
-            socket = %socket.display(),
-            error = %e,
-            "determinate-nixd event stream failed; relying on hook enqueues"
-        );
+#[derive(Deserialize)]
+struct BuiltPathResponseEvent {
+    v: String,
+    c: String,
+    outputs: Vec<String>,
+}
+
+#[must_use]
+fn parse_built_outputs(payload: &str) -> Option<Vec<String>> {
+    let event: BuiltPathResponseEvent = serde_json::from_str(payload).ok()?;
+    (event.v == "1" && event.c == "BuiltPathResponseEventV1").then_some(event.outputs)
+}
+
+#[derive(Debug, thiserror::Error)]
+enum StreamError {
+    #[error("connecting to determinate-nixd: {0}")]
+    Connect(#[from] io::Error),
+    #[error("determinate-nixd HTTP stream: {0}")]
+    Http(#[from] hyper::Error),
+    #[error("determinate-nixd did not open an event stream before the deadline")]
+    Deadline,
+    #[error("GET /events answered HTTP {0}")]
+    Status(StatusCode),
+    #[error("GET /events did not return text/event-stream")]
+    ContentType,
+    #[error("SSE line or event exceeded 64 KiB")]
+    Oversized,
+    #[error("SSE stream contains invalid UTF-8")]
+    Utf8(#[from] std::str::Utf8Error),
+    #[error("SSE stream reached EOF")]
+    Eof,
+}
+
+pub(super) async fn run(
+    source: EventSource,
+    uploads: &UploadQueue,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let EventSource::DeterminateSse(socket) = source else {
+        return;
+    };
+    let mut backoff = MIN_BACKOFF;
+    loop {
+        let start = Instant::now();
+        let error = tokio::select! {
+            biased;
+            () = stopping(&mut shutdown) => return,
+            result = subscribe(&socket, uploads) => match result {
+                Err(error) => error,
+                Ok(never) => match never {},
+            },
+        };
+        tracing::warn!(%error, "determinate-nixd event stream interrupted; reconnecting");
+        if start.elapsed() >= MAX_BACKOFF {
+            backoff = MIN_BACKOFF;
+        }
+        let jitter_limit = MAX_BACKOFF.saturating_sub(backoff).min(backoff / 4);
+        let jitter_ms = u64::try_from(jitter_limit.as_millis()).unwrap_or_default();
+        let jitter = Duration::from_millis(rand::random::<u64>() % (jitter_ms + 1));
+        tokio::select! {
+            biased;
+            () = stopping(&mut shutdown) => return,
+            () = sleep(backoff + jitter) => {}
+        }
+        backoff = (backoff * 2).min(MAX_BACKOFF);
     }
 }
 
-async fn sse_loop(
-    socket: &Path,
-    daemon: &crate::daemon::Daemon,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let stream = UnixStream::connect(socket).await?;
-    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
-    tokio::spawn(async move {
-        if let Err(e) = conn.await {
-            tracing::debug!(error = %e, "determinate-nixd connection closed");
+async fn subscribe(socket: &Path, uploads: &UploadQueue) -> Result<Infallible, StreamError> {
+    let deadline = Instant::now() + CONNECT_BUDGET;
+    let (mut sender, connection) = timeout_at(deadline, async {
+        let stream = UnixStream::connect(socket).await?;
+        Ok::<_, StreamError>(hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?)
+    })
+    .await
+    .map_err(|_| StreamError::Deadline)??;
+    let mut request = Request::new(Empty::<Bytes>::new());
+    *request.uri_mut() = Uri::from_static("/events");
+    request
+        .headers_mut()
+        .insert(HOST, HeaderValue::from_static("localhost"));
+    request
+        .headers_mut()
+        .insert(ACCEPT, HeaderValue::from_static("text/event-stream"));
+    let read = async {
+        let response = timeout_at(deadline, sender.send_request(request))
+            .await
+            .map_err(|_| StreamError::Deadline)??;
+        if response.status() != StatusCode::OK {
+            return Err(StreamError::Status(response.status()));
         }
-    });
-    let req = hyper::Request::get("http://localhost/events")
-        .header("Accept", "text/event-stream")
-        .body(Empty::<Bytes>::new())?;
-    let resp = sender.send_request(req).await?;
-    if !resp.status().is_success() {
-        return Err(format!("GET /events returned {}", resp.status()).into());
+        let event_stream = response
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split(';').next())
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case("text/event-stream"));
+        if !event_stream {
+            return Err(StreamError::ContentType);
+        }
+        read_events(response.into_body(), uploads).await
+    };
+    tokio::pin!(read);
+    tokio::select! {
+        biased;
+        result = &mut read => result,
+        result = connection => {
+            result?;
+            read.await
+        }
     }
-    tracing::info!("subscribed to determinate-nixd /events");
+}
 
-    let mut body = resp.into_body();
-    let mut buffer: Vec<u8> = Vec::new();
+async fn read_events(mut body: Incoming, uploads: &UploadQueue) -> Result<Infallible, StreamError> {
+    let mut frames = Frames::default();
     while let Some(frame) = body.frame().await {
-        let frame = frame?;
-        let Some(data) = frame.data_ref() else {
+        let Ok(data) = frame?.into_data() else {
             continue;
         };
-        buffer.extend_from_slice(data);
-        while let Some(pos) = buffer.iter().position(|&b| b == b'\n') {
-            let line: Vec<u8> = buffer.drain(..=pos).collect();
-            let line = String::from_utf8_lossy(&line);
-            let line = line.trim_end_matches(['\n', '\r']);
-            if let Some(payload) = line.strip_prefix("data:") {
-                handle_event(payload.trim_start(), daemon).await;
+        let mut rest = data.as_ref();
+        while !rest.is_empty() {
+            if let Some(outputs) = frames.next(&mut rest)? {
+                let mut paths = Vec::with_capacity(outputs.len());
+                for output in outputs {
+                    match StorePath::parse(&output) {
+                        Ok(path) => paths.push(path),
+                        Err(error) => {
+                            tracing::warn!(%error, "invalid store path in Determinate event");
+                        }
+                    }
+                }
+                if let Err(error) = uploads.enqueue_paths(paths, None).await {
+                    tracing::warn!(%error, "determinate-nixd outputs could not enter the upload queue");
+                }
             }
         }
     }
-    Err("event stream ended".into())
+    Err(StreamError::Eof)
 }
 
-async fn handle_event(payload: &str, daemon: &crate::daemon::Daemon) {
-    let Some(outputs) = extract_built_outputs(payload) else {
-        tracing::trace!(%payload, "ignoring unknown event shape");
-        return;
-    };
-    let mut paths = Vec::with_capacity(outputs.len());
-    for raw in outputs {
-        match StorePath::parse(&raw) {
-            Ok(p) => paths.push(p),
-            Err(e) => tracing::warn!(path = %raw, error = %e, "event output is not a store path"),
+#[derive(Default)]
+struct Frames {
+    line: Vec<u8>,
+    data: Vec<u8>,
+    skip_lf: bool,
+    seen_line: bool,
+}
+
+impl Frames {
+    fn next(&mut self, chunk: &mut &[u8]) -> Result<Option<Vec<String>>, StreamError> {
+        while !chunk.is_empty() {
+            if self.skip_lf {
+                self.skip_lf = false;
+                if let Some(lf) = chunk.strip_prefix(b"\n") {
+                    *chunk = lf;
+                    continue;
+                }
+            }
+            let Some(end) = chunk.iter().position(|byte| matches!(byte, b'\r' | b'\n')) else {
+                extend(&mut self.line, chunk)?;
+                *chunk = &[];
+                break;
+            };
+            let (line, rest) = chunk.split_at(end);
+            self.skip_lf = rest[0] == b'\r';
+            *chunk = &rest[1..];
+            let first = !std::mem::replace(&mut self.seen_line, true);
+            let event = if self.line.is_empty() {
+                handle_line(line, &mut self.data, first)?
+            } else {
+                extend(&mut self.line, line)?;
+                let event = handle_line(&self.line, &mut self.data, first)?;
+                self.line.clear();
+                event
+            };
+            if event.is_some() {
+                return Ok(event);
+            }
         }
+        Ok(None)
     }
-    daemon.enqueue_paths(paths).await;
 }
 
-/// Pull `outputs` out of a `BuiltPathResponseEventV1` event, parsing
-/// defensively: the discriminant may appear as the documented `c` field, a
-/// `type` field, or an envelope object keyed by the event name. Anything
-/// else is "not our event".
-#[must_use]
-pub fn extract_built_outputs(payload: &str) -> Option<Vec<String>> {
-    let value: serde_json::Value = serde_json::from_str(payload).ok()?;
-    let object = value.as_object()?;
-    let event = if is_built_path_marker(object.get("c")) || is_built_path_marker(object.get("type"))
-    {
-        object
+fn handle_line(
+    line: &[u8],
+    data: &mut Vec<u8>,
+    first: bool,
+) -> Result<Option<Vec<String>>, StreamError> {
+    if line.len() > FRAME_LIMIT {
+        return Err(StreamError::Oversized);
+    }
+    let line = std::str::from_utf8(line)?;
+    let line = if first {
+        line.strip_prefix('\u{feff}').unwrap_or(line)
     } else {
-        object.get(BUILT_PATH_EVENT)?.as_object()?
+        line
     };
-    let outputs = event.get("outputs")?.as_array()?;
-    Some(
-        outputs
-            .iter()
-            .filter_map(|v| v.as_str().map(str::to_owned))
-            .collect(),
-    )
+    if line.is_empty() {
+        let outputs = parse_built_outputs(std::str::from_utf8(
+            data.strip_suffix(b"\n").unwrap_or(data),
+        )?);
+        data.clear();
+        return Ok(outputs);
+    }
+    let (field, value) = line.split_once(':').unwrap_or((line, ""));
+    if field == "data" {
+        extend(data, value.strip_prefix(' ').unwrap_or(value).as_bytes())?;
+        extend(data, b"\n")?;
+    }
+    Ok(None)
 }
 
-fn is_built_path_marker(value: Option<&serde_json::Value>) -> bool {
-    value.and_then(serde_json::Value::as_str) == Some(BUILT_PATH_EVENT)
+fn extend(buffer: &mut Vec<u8>, bytes: &[u8]) -> Result<(), StreamError> {
+    if bytes.len() > FRAME_LIMIT - buffer.len() {
+        return Err(StreamError::Oversized);
+    }
+    buffer.extend_from_slice(bytes);
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{FRAME_LIMIT, Frames, StreamError, parse_built_outputs};
 
     #[test]
-    fn documented_event_shape_yields_outputs() {
-        let payload = r#"{"v":"1","c":"BuiltPathResponseEventV1","drv":"/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-x.drv","outputs":["/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-x"]}"#;
+    fn only_documented_version_and_discriminant_admit_outputs() {
         assert_eq!(
-            extract_built_outputs(payload).unwrap(),
-            vec!["/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-x".to_owned()]
+            parse_built_outputs(r#"{"v":"1","c":"BuiltPathResponseEventV1","outputs":["output"]}"#),
+            Some(vec!["output".to_owned()])
         );
+        assert_eq!(
+            parse_built_outputs(r#"{"v":"\u0031","c":"BuiltPathResponseEventV1","outputs":[]}"#),
+            Some(Vec::new())
+        );
+        for payload in [
+            r#"{"v":1,"c":"BuiltPathResponseEventV1","outputs":[]}"#,
+            r#"{"v":"2","c":"BuiltPathResponseEventV1","outputs":[]}"#,
+            r#"{"v":"1","type":"BuiltPathResponseEventV1","outputs":[]}"#,
+        ] {
+            assert_eq!(parse_built_outputs(payload), None);
+        }
     }
 
     #[test]
-    fn type_field_and_envelope_variants_are_accepted() {
-        let typed = r#"{"type":"BuiltPathResponseEventV1","outputs":["/nix/store/cccccccccccccccccccccccccccccccc-y"]}"#;
-        assert!(extract_built_outputs(typed).is_some());
-        let envelope = r#"{"BuiltPathResponseEventV1":{"outputs":["/nix/store/dddddddddddddddddddddddddddddddd-z"]}}"#;
-        assert!(extract_built_outputs(envelope).is_some());
+    fn joins_split_lines_and_dispatches_at_the_sse_frame_boundary() {
+        let mut frames = Frames::default();
+        let mut first = b"data: {\"v\":\"1\",\"c\":\"BuiltPathResponseEventV1\",\r".as_slice();
+        let mut second = b"\ndata: \"outp".as_slice();
+        let mut third = b"uts\":[\"output\"]}\r\n\r\n".as_slice();
+        assert!(frames.next(&mut first).unwrap().is_none());
+        assert!(frames.next(&mut second).unwrap().is_none());
+        assert_eq!(frames.next(&mut third).unwrap().unwrap(), ["output"]);
     }
 
     #[test]
-    fn unknown_events_and_garbage_are_skipped() {
-        assert_eq!(
-            extract_built_outputs(r#"{"c":"BuildFailureResponseEventV1"}"#),
-            None
-        );
-        assert_eq!(extract_built_outputs("not json"), None);
-        assert_eq!(extract_built_outputs("[1,2,3]"), None);
-        assert_eq!(
-            extract_built_outputs(r#"{"c":"BuiltPathResponseEventV1"}"#),
-            None
-        );
+    fn bounds_an_unterminated_line_before_another_network_frame_arrives() {
+        let mut frames = Frames::default();
+        let input = vec![b'x'; FRAME_LIMIT + 1];
+        assert!(matches!(
+            frames.next(&mut input.as_slice()),
+            Err(StreamError::Oversized)
+        ));
     }
 }

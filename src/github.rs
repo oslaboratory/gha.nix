@@ -1,489 +1,437 @@
-//! GitHub Actions workflow-command emission: escaping, annotation
-//! emitters, and a `tracing` layer that renders events as workflow
-//! commands.
-//!
-//! Design principle: workflow commands are only interpreted on a STEP's
-//! stdout, so the CLI (which runs as the step process) emits them; the
-//! detached daemon never does -- its output goes to a log file, and its
-//! metrics are rendered by `action-stop` at drain time.
-//!
-//! Everything here is gated on `GITHUB_ACTIONS=true`; off a runner the
-//! emitters degrade to plain lines so local runs stay readable.
+//! GitHub Actions REST requests, workflow files, and safe log output.
 
-use std::fmt::Write as _;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::fs::OpenOptions;
+use std::io::{self, Write as _};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
-use tracing::field::{Field, Visit};
-use tracing::span::{Attributes, Id};
-use tracing::{Event, Level, Subscriber};
-use tracing_subscriber::layer::{Context, Layer};
-use tracing_subscriber::registry::LookupSpan;
+use anyhow::Context as _;
+use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderValue, USER_AGENT};
+use reqwest::{Client, Method, Response, StatusCode};
+use serde::de::DeserializeOwned;
+use tokio::time::Instant;
+use tracing_subscriber::EnvFilter;
+use url::Url;
 
-/// Annotation title used by every cache-related annotation.
-pub const TITLE: &str = "gha.nix cache";
+use crate::backend::retry::{RatePacer, RetryPolicy, parse_github_rate_limit, parse_retry_after};
+use crate::backend::{
+    BackendError, ErrorClass, http_client, parse_http_base_url, read_body_prefix, retry_http,
+};
 
-/// Action input / saved-state lookup: unset and empty are both absent.
-pub(crate) fn env_value(name: &str) -> Option<String> {
-    std::env::var(name).ok().filter(|v| !v.trim().is_empty())
+pub(crate) const PRODUCT_USER_AGENT: &str = concat!("gha-nix-cache/", env!("CARGO_PKG_VERSION"));
+const API_VERSION: &str = "2026-03-10";
+const REQUEST_BUDGET: Duration = Duration::from_secs(10);
+const MAX_ERROR_BODY: usize = 4 * 1024;
+
+pub(crate) struct GithubRestClient {
+    client: Client,
+    actions: Url,
+    authorization: HeaderValue,
 }
 
-/// True when running inside a GitHub Actions step (`GITHUB_ACTIONS=true`).
-#[must_use]
-pub fn active() -> bool {
-    std::env::var("GITHUB_ACTIONS").is_ok_and(|v| v == "true")
-}
-
-/// Escape command data: `%` -> `%25`, CR -> `%0D`, LF -> `%0A`.
-///
-/// `%` must be escaped first or the escapes themselves get re-escaped.
-#[must_use]
-pub fn escape_data(s: &str) -> String {
-    s.replace('%', "%25")
-        .replace('\r', "%0D")
-        .replace('\n', "%0A")
-}
-
-/// Escape a command property value: data escapes plus `:` -> `%3A` and
-/// `,` -> `%2C` (both are property-list delimiters).
-#[must_use]
-pub fn escape_property(s: &str) -> String {
-    escape_data(s).replace(':', "%3A").replace(',', "%2C")
-}
-
-/// Render a workflow command line; an empty `title` omits the property.
-fn command(cmd: &str, title: &str, msg: &str) -> String {
-    if title.is_empty() {
-        format!("::{cmd}::{}", escape_data(msg))
-    } else {
-        format!(
-            "::{cmd} title={}::{}",
-            escape_property(title),
-            escape_data(msg)
+impl GithubRestClient {
+    pub(crate) fn from_env() -> Result<Self, BackendError> {
+        let token = env_value("GITHUB_TOKEN").ok_or(BackendError::Config(
+            "GITHUB_TOKEN is required for the Actions API",
+        ))?;
+        let repository = env_value("GITHUB_REPOSITORY").ok_or(BackendError::Config(
+            "GITHUB_REPOSITORY is required for the Actions API",
+        ))?;
+        let api_url = env_value("GITHUB_API_URL");
+        Self::new(
+            &token,
+            &repository,
+            api_url.as_deref().unwrap_or("https://api.github.com"),
         )
     }
-}
 
-/// Emit an `::error::` annotation (plain stderr line off a runner).
-pub fn error(title: &str, msg: &str) {
-    if active() {
-        println!("{}", command("error", title, msg));
-    } else {
-        eprintln!("error: {title}: {msg}");
+    pub(crate) fn new(token: &str, repository: &str, api_url: &str) -> Result<Self, BackendError> {
+        let (owner, repo) = repository
+            .split_once('/')
+            .filter(|(owner, repo)| {
+                valid_repository_segment(owner) && valid_repository_segment(repo)
+            })
+            .ok_or(BackendError::Config(
+                "GITHUB_REPOSITORY must have the form owner/repository",
+            ))?;
+        let mut actions = parse_http_base_url(api_url, true).map_err(|_| {
+            BackendError::Config(
+                "GITHUB_API_URL must use HTTPS or loopback HTTP without credentials, query or fragment",
+            )
+        })?;
+        actions
+            .path_segments_mut()
+            .expect("an HTTP base URL has path segments")
+            .pop_if_empty()
+            .extend(["repos", owner, repo, "actions"]);
+        let mut authorization = HeaderValue::try_from(format!("Bearer {token}"))
+            .map_err(|_| BackendError::Config("GITHUB_TOKEN is not a valid HTTP header value"))?;
+        authorization.set_sensitive(true);
+        Ok(Self {
+            client: http_client()?,
+            actions,
+            authorization,
+        })
     }
-}
 
-/// Emit a `::warning::` annotation (plain stderr line off a runner).
-pub fn warning(title: &str, msg: &str) {
-    if active() {
-        println!("{}", command("warning", title, msg));
-    } else {
-        eprintln!("warning: {title}: {msg}");
-    }
-}
-
-/// Emit a `::notice::` annotation (plain line off a runner).
-pub fn notice(title: &str, msg: &str) {
-    if active() {
-        println!("{}", command("notice", title, msg));
-    } else {
-        println!("notice: {title}: {msg}");
-    }
-}
-
-/// Emit a `::debug::` line. GitHub hides it unless step debug logging is
-/// enabled, so emitting unconditionally is correct; off a runner the line
-/// is dropped entirely.
-pub fn debug(msg: &str) {
-    if active() {
-        println!("{}", command("debug", "", msg));
-    }
-}
-
-/// Open a collapsible log group (plain header line off a runner).
-pub fn group(name: &str) {
-    if active() {
-        println!("::group::{}", escape_data(name));
-    } else {
-        println!("-- {name}");
-    }
-}
-
-/// Close the current log group.
-pub fn endgroup() {
-    if active() {
-        println!("::endgroup::");
-    }
-}
-
-/// Annotation policy from the `annotations` action input.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Annotations {
-    /// No annotations at all (and no tracing layer).
-    Off,
-    /// Only `::error::`; warnings stay plain lines.
-    Errors,
-    /// Errors and warnings annotate.
-    #[default]
-    Warnings,
-}
-
-impl Annotations {
-    /// Parse the input value; unknown or absent values mean the default
-    /// (`warnings`).
-    #[must_use]
-    pub fn parse(value: Option<&str>) -> Self {
-        match value.map(str::trim) {
-            Some(v) if v.eq_ignore_ascii_case("off") => Self::Off,
-            Some(v) if v.eq_ignore_ascii_case("errors") => Self::Errors,
-            _ => Self::Warnings,
+    pub(crate) async fn get_json<T: DeserializeOwned>(
+        &self,
+        path: &[&str],
+        query: &[(&str, &str)],
+        limit: usize,
+        deadline: Instant,
+        operation: &'static str,
+    ) -> Result<T, BackendError> {
+        let mut url = self.url(path);
+        if !query.is_empty() {
+            url.query_pairs_mut().extend_pairs(query.iter().copied());
         }
+        retry_rest(deadline, operation, || async {
+            let mut response = self.request(Method::GET, &url).await?;
+            if response.status() != StatusCode::OK {
+                return Err(rest_error(response, operation).await);
+            }
+            let body = read_body_prefix(&mut response, limit + 1).await?;
+            if body.len() > limit {
+                return Err(BackendError::PayloadTooLarge {
+                    operation,
+                    limit: limit as u64,
+                });
+            }
+            serde_json::from_slice(&body).map_err(|_| BackendError::Decode(operation))
+        })
+        .await
     }
 
-    /// `INPUT_ANNOTATIONS`, defaulting to `warnings`.
-    #[must_use]
-    pub fn from_env() -> Self {
-        Self::parse(env_value("INPUT_ANNOTATIONS").as_deref())
+    pub(crate) async fn delete_cache(
+        &self,
+        id: u64,
+        deadline: Instant,
+        pacer: &RatePacer,
+    ) -> Result<bool, BackendError> {
+        const OPERATION: &str = "deleting passive cache";
+        let url = self.url(&["caches", &id.to_string()]);
+        retry_rest(deadline, OPERATION, || async {
+            if !pacer.acquire(deadline).await {
+                return Err(BackendError::Timeout(OPERATION));
+            }
+            let response = self.request(Method::DELETE, &url).await?;
+            match response.status() {
+                StatusCode::NO_CONTENT => Ok(true),
+                StatusCode::NOT_FOUND => Ok(false),
+                _ => Err(rest_error(response, OPERATION).await),
+            }
+        })
+        .await
     }
 
-    /// Whether `::error::` annotations are enabled.
-    #[must_use]
-    pub fn errors(self) -> bool {
-        self != Self::Off
+    fn url(&self, path: &[&str]) -> Url {
+        let mut url = self.actions.clone();
+        url.path_segments_mut()
+            .expect("an HTTP base URL has path segments")
+            .extend(path.iter().copied());
+        url
     }
 
-    /// Whether `::warning::` annotations are enabled.
-    #[must_use]
-    pub fn warnings(self) -> bool {
-        self == Self::Warnings
-    }
-
-    /// Whether `::notice::` annotations are enabled.
-    #[must_use]
-    pub fn notices(self) -> bool {
-        self == Self::Warnings
-    }
-}
-
-/// Log level resolution, in GitHub's official precedence: an explicit
-/// input wins, then `RUST_LOG`, then debug mode (`RUNNER_DEBUG=1` implies
-/// `debug`), then `info`.
-#[must_use]
-pub fn resolve_level(explicit: Option<&str>, rust_log: Option<&str>, runner_debug: bool) -> String {
-    let pick = |v: Option<&str>| {
-        v.map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-    };
-    pick(explicit)
-        .or_else(|| pick(rust_log))
-        .unwrap_or_else(|| if runner_debug { "debug" } else { "info" }.to_owned())
-}
-
-/// [`resolve_level`] against the process environment (`INPUT_LOG-LEVEL`,
-/// `RUST_LOG`, `RUNNER_DEBUG`).
-#[must_use]
-pub fn level_from_env() -> String {
-    resolve_level(
-        env_value("INPUT_LOG-LEVEL").as_deref(),
-        env_value("RUST_LOG").as_deref(),
-        std::env::var("RUNNER_DEBUG").is_ok_and(|v| v.trim() == "1"),
-    )
-}
-
-/// Install the process-wide subscriber for `action-start`/`action-stop`.
-///
-/// On a runner with annotations enabled, events render as workflow
-/// commands via [`GithubLayer`]; otherwise (local run, or `annotations:
-/// off`) a compact stderr formatter is installed instead so logging never
-/// disappears entirely.
-pub fn init_tracing() {
-    use tracing_subscriber::EnvFilter;
-    use tracing_subscriber::layer::SubscriberExt as _;
-    use tracing_subscriber::util::SubscriberInitExt as _;
-
-    let spec = level_from_env();
-    let filter = || EnvFilter::try_new(&spec).unwrap_or_else(|_| EnvFilter::new("info"));
-    let mode = Annotations::from_env();
-    // try_init: embedding contexts (tests) may already own a subscriber.
-    if active() && mode != Annotations::Off {
-        let _ = tracing_subscriber::registry()
-            .with(filter())
-            .with(GithubLayer::new(mode))
-            .try_init();
-    } else {
-        let _ = tracing_subscriber::fmt()
-            .with_env_filter(filter())
-            .compact()
-            .with_writer(std::io::stderr)
-            .try_init();
+    async fn request(&self, method: Method, url: &Url) -> Result<Response, BackendError> {
+        Ok(self
+            .client
+            .request(method, url.clone())
+            .timeout(REQUEST_BUDGET)
+            .header(AUTHORIZATION, self.authorization.clone())
+            .header(ACCEPT, "application/vnd.github+json")
+            .header(USER_AGENT, PRODUCT_USER_AGENT)
+            .header("x-github-api-version", API_VERSION)
+            .send()
+            .await?)
     }
 }
 
-/// Line sink the layer writes to: stdout in production (where GitHub
-/// interprets commands), a capture buffer in tests.
-type Sink = Box<dyn Fn(&str) + Send + Sync>;
-
-/// Marker extension for spans that requested `github.group = true`.
-struct GroupMark;
-
-/// `tracing` layer rendering events as GitHub workflow commands.
-///
-/// - `ERROR` -> `::error title=<target>::`
-/// - `WARN` -> `::warning title=<target>::` (plain in `errors` mode)
-/// - `INFO` -> plain line
-/// - `DEBUG`/`TRACE` -> `::debug::`
-/// - spans with the field `github.group = true` -> `::group::<name>` /
-///   `::endgroup::`, but only for the outermost such span.
-pub struct GithubLayer {
-    mode: Annotations,
-    /// Nesting depth of currently-entered designated group spans. GitHub
-    /// cannot nest groups (an inner `::group::` renders as a plain log
-    /// line and desyncs `::endgroup::`), so only the depth-0 transition
-    /// opens and closes a group.
-    depth: AtomicUsize,
-    sink: Sink,
+fn valid_repository_segment(value: &str) -> bool {
+    !matches!(value, "" | "." | "..")
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
 }
 
-impl GithubLayer {
-    /// Layer writing to stdout.
-    #[must_use]
-    pub fn new(mode: Annotations) -> Self {
-        Self::with_sink(mode, |line| println!("{line}"))
-    }
-
-    /// Layer writing to an explicit sink (tests).
-    #[must_use]
-    pub fn with_sink(mode: Annotations, sink: impl Fn(&str) + Send + Sync + 'static) -> Self {
-        Self {
-            mode,
-            depth: AtomicUsize::new(0),
-            sink: Box::new(sink),
-        }
-    }
-}
-
-/// Collects `github.group = true` from span attributes.
-#[derive(Default)]
-struct GroupFlag(bool);
-
-impl Visit for GroupFlag {
-    fn record_bool(&mut self, field: &Field, value: bool) {
-        if field.name() == "github.group" && value {
-            self.0 = true;
-        }
-    }
-
-    fn record_debug(&mut self, _field: &Field, _value: &dyn std::fmt::Debug) {}
-}
-
-/// Collects the `message` field plus any extra `key=value` fields.
-#[derive(Default)]
-struct MessageVisitor {
-    message: String,
-    fields: String,
-}
-
-impl MessageVisitor {
-    fn text(self) -> String {
-        if self.message.is_empty() {
-            self.fields.trim_start().to_owned()
-        } else {
-            let mut s = self.message;
-            s.push_str(&self.fields);
-            s
-        }
-    }
-}
-
-impl Visit for MessageVisitor {
-    fn record_str(&mut self, field: &Field, value: &str) {
-        if field.name() == "message" {
-            value.clone_into(&mut self.message);
-        } else {
-            let _ = write!(self.fields, " {}={value}", field.name());
-        }
-    }
-
-    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
-        if field.name() == "message" {
-            self.message = format!("{value:?}");
-        } else {
-            let _ = write!(self.fields, " {}={value:?}", field.name());
-        }
-    }
-}
-
-impl<Sub> Layer<Sub> for GithubLayer
+async fn retry_rest<T, F, Fut>(
+    deadline: Instant,
+    operation: &'static str,
+    op: F,
+) -> Result<T, BackendError>
 where
-    Sub: Subscriber + for<'l> LookupSpan<'l>,
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<T, BackendError>>,
 {
-    fn on_new_span(&self, attrs: &Attributes<'_>, id: &Id, ctx: Context<'_, Sub>) {
-        let mut flag = GroupFlag::default();
-        attrs.record(&mut flag);
-        if flag.0
-            && let Some(span) = ctx.span(id)
-        {
-            span.extensions_mut().insert(GroupMark);
-        }
-    }
+    let policy = RetryPolicy {
+        operation_budget: deadline.saturating_duration_since(Instant::now()),
+        ..RetryPolicy::default_read()
+    };
+    retry_http(
+        policy,
+        deadline,
+        operation,
+        |error| match error {
+            BackendError::Timeout(_) => ErrorClass::Fatal,
+            _ => error.class(),
+        },
+        op,
+    )
+    .await
+    .map(|outcome| outcome.value)
+    .map_err(|failure| failure.error)
+}
 
-    fn on_enter(&self, id: &Id, ctx: Context<'_, Sub>) {
-        let Some(span) = ctx.span(id) else { return };
-        if span.extensions().get::<GroupMark>().is_none() {
-            return;
-        }
-        if self.depth.fetch_add(1, Ordering::Relaxed) == 0 {
-            (self.sink)(&format!("::group::{}", escape_data(span.name())));
-        }
-    }
-
-    fn on_exit(&self, id: &Id, ctx: Context<'_, Sub>) {
-        let Some(span) = ctx.span(id) else { return };
-        if span.extensions().get::<GroupMark>().is_none() {
-            return;
-        }
-        if self.depth.fetch_sub(1, Ordering::Relaxed) == 1 {
-            (self.sink)("::endgroup::");
-        }
-    }
-
-    fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, Sub>) {
-        let mut visitor = MessageVisitor::default();
-        event.record(&mut visitor);
-        let text = visitor.text();
-        let meta = event.metadata();
-        let level = *meta.level();
-        let line = if level == Level::ERROR {
-            command("error", meta.target(), &text)
-        } else if level == Level::WARN && self.mode.warnings() {
-            command("warning", meta.target(), &text)
-        } else if level == Level::WARN || level == Level::INFO {
-            text
-        } else {
-            command("debug", "", &text)
+async fn rest_error(mut response: Response, operation: &'static str) -> BackendError {
+    let status = response.status();
+    let now = SystemTime::now();
+    let mut limit = parse_github_rate_limit(status, response.headers(), "", now);
+    if status == StatusCode::FORBIDDEN && limit.is_none() {
+        let body = match read_body_prefix(&mut response, MAX_ERROR_BODY).await {
+            Ok(body) => body,
+            Err(error) => return error,
         };
-        (self.sink)(&line);
+        limit = parse_github_rate_limit(
+            status,
+            response.headers(),
+            &String::from_utf8_lossy(&body),
+            now,
+        );
     }
+    if let Some(retry_after) = limit {
+        return BackendError::RateLimited {
+            retry_after: Some(retry_after),
+            scope: "GitHub REST",
+        };
+    }
+    BackendError::HttpStatus {
+        operation,
+        status,
+        retry_after: parse_retry_after(response.headers(), now),
+    }
+}
+
+pub fn env_value(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+}
+
+#[must_use]
+pub fn runner_temp() -> PathBuf {
+    std::env::var_os("RUNNER_TEMP")
+        .filter(|path| !path.is_empty())
+        .map_or_else(std::env::temp_dir, PathBuf::from)
+}
+
+#[must_use]
+pub fn resolve_log_filter(explicit: Option<&str>) -> String {
+    resolve_filter(explicit, env_value)
+}
+
+fn resolve_filter(explicit: Option<&str>, get: impl Fn(&str) -> Option<String>) -> String {
+    if let Some(spec) = explicit.map(str::trim).filter(|spec| !spec.is_empty()) {
+        return spec.to_owned();
+    }
+    if let Some(mut spec) = get("RUST_LOG") {
+        spec.truncate(spec.trim_end().len());
+        spec.replace_range(..spec.len() - spec.trim_start().len(), "");
+        if !spec.is_empty() {
+            return spec;
+        }
+    }
+    let debug = get("RUNNER_DEBUG").is_some_and(|value| value.trim() == "1");
+    if debug { "debug" } else { "info" }.to_owned()
+}
+
+pub fn init_tracing(explicit: Option<&str>) {
+    let filter =
+        EnvFilter::try_new(resolve_log_filter(explicit)).unwrap_or_else(|_| EnvFilter::new("info"));
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(io::stdout)
+        .without_time()
+        .with_ansi(!in_actions())
+        .try_init();
+}
+
+fn in_actions() -> bool {
+    std::env::var_os("GITHUB_ACTIONS").is_some()
+}
+
+/// Closes its workflow group when the caller leaves scope, including on error.
+#[must_use]
+pub struct Group<W: io::Write = io::Stdout> {
+    out: W,
+    opened: bool,
+}
+
+impl Group {
+    pub fn new(title: &str) -> Self {
+        Self::start(io::stdout(), title, in_actions())
+    }
+}
+
+impl<W: io::Write> Group<W> {
+    fn start(mut out: W, title: &str, actions: bool) -> Self {
+        let mut sanitized = String::with_capacity(title.len());
+        for (index, part) in title.split("##[").enumerate() {
+            if index != 0 {
+                // The runner recognizes legacy commands anywhere on the line.
+                sanitized.push_str("## [");
+            }
+            for ch in part.chars() {
+                match ch {
+                    '%' if actions => sanitized.push_str("%25"),
+                    ch if ch.is_control() => sanitized.push(' '),
+                    ch => sanitized.push(ch),
+                }
+            }
+        }
+        let opened = if actions {
+            writeln!(out, "::group::{sanitized}").is_ok()
+        } else {
+            let _ = writeln!(out, "-- {sanitized}");
+            false
+        };
+        Self { out, opened }
+    }
+}
+
+impl<W: io::Write> Drop for Group<W> {
+    fn drop(&mut self) {
+        if self.opened {
+            let _ = writeln!(self.out, "::endgroup::");
+        }
+    }
+}
+
+/// Print captured output without allowing it to issue workflow commands.
+///
+/// # Errors
+///
+/// Returns the first write failure, including a failure to restore commands.
+pub fn write_sanitized_block(out: &mut impl io::Write, lines: &[&str]) -> io::Result<()> {
+    let token = data_encoding::HEXLOWER.encode(&rand::random::<[u8; 16]>());
+    writeln!(out, "::stop-commands::{token}")?;
+    let body = lines.iter().try_for_each(|line| writeln!(out, "{line}"));
+    body.and(writeln!(out, "::{token}::"))
+}
+
+/// Append workflow records, including values already framed by a heredoc delimiter.
+///
+/// # Errors
+///
+/// Fails when the named environment variable is absent or its file cannot be written.
+pub fn append_workflow_file(var: &str, lines: &[impl AsRef<str>]) -> anyhow::Result<()> {
+    let path = std::env::var_os(var).with_context(|| format!("{var} is not set"))?;
+    append_workflow_path(Path::new(&path), lines).with_context(|| format!("appending to {var}"))
+}
+
+fn append_workflow_path(path: &Path, lines: &[impl AsRef<str>]) -> io::Result<()> {
+    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+    lines
+        .iter()
+        .try_for_each(|line| writeln!(file, "{}", line.as_ref()))
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Mutex, PoisonError};
-
-    use tracing_subscriber::layer::SubscriberExt as _;
-
     use super::*;
 
-    fn capture(mode: Annotations, body: impl FnOnce()) -> Vec<String> {
-        let lines = Arc::new(Mutex::new(Vec::new()));
-        let sink = Arc::clone(&lines);
-        let layer = GithubLayer::with_sink(mode, move |line: &str| {
-            // No parking_lot in this workspace (zero-dependency covenant):
-            // recover from poisoning instead of unwrapping.
-            sink.lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push(line.to_owned());
-        });
-        tracing::subscriber::with_default(tracing_subscriber::registry().with(layer), body);
-        lines.lock().unwrap_or_else(PoisonError::into_inner).clone()
-    }
-
     #[test]
-    fn data_escaping() {
-        assert_eq!(escape_data("a%b\r\nc"), "a%25b%0D%0Ac");
-        // % first: escapes must not themselves get re-escaped.
-        assert_eq!(escape_data("%0A"), "%250A");
-    }
-
-    #[test]
-    fn property_escaping() {
-        assert_eq!(escape_property("t: a,b%"), "t%3A a%2Cb%25");
-    }
-
-    #[test]
-    fn command_rendering() {
+    fn log_filter_precedence() {
+        let env = |name: &str| match name {
+            "RUST_LOG" => Some(" warn ".to_owned()),
+            "RUNNER_DEBUG" => Some("1".to_owned()),
+            _ => None,
+        };
+        assert_eq!(resolve_filter(Some("trace"), env), "trace");
+        assert_eq!(resolve_filter(Some("  "), env), "warn");
         assert_eq!(
-            command("error", "a:b", "x\ny"),
-            "::error title=a%3Ab::x%0Ay"
+            resolve_filter(None, |name| env(name).filter(|_| name == "RUNNER_DEBUG")),
+            "debug"
         );
-        assert_eq!(command("debug", "", "m"), "::debug::m");
+        assert_eq!(resolve_filter(None, |_| None), "info");
     }
 
     #[test]
-    fn levels_map_to_commands() {
-        let lines = capture(Annotations::Warnings, || {
-            tracing::error!("boom");
-            tracing::warn!("careful");
-            tracing::info!("plain");
-            tracing::debug!("detail");
-        });
-        assert!(lines[0].starts_with("::error title="));
-        assert!(lines[0].ends_with("::boom"));
-        assert!(lines[1].starts_with("::warning title="));
-        assert_eq!(lines[2], "plain");
-        assert_eq!(lines[3], "::debug::detail");
-    }
-
-    #[test]
-    fn errors_mode_keeps_warnings_plain() {
-        let lines = capture(Annotations::Errors, || {
-            tracing::warn!("careful");
-            tracing::error!("boom");
-        });
-        assert_eq!(lines[0], "careful");
-        assert!(lines[1].starts_with("::error title="));
-    }
-
-    #[test]
-    fn groups_only_at_depth_zero() {
-        let lines = capture(Annotations::Warnings, || {
-            let outer = tracing::info_span!("outer group", github.group = true);
-            let _outer = outer.enter();
-            {
-                let inner = tracing::info_span!("inner group", github.group = true);
-                let _inner = inner.enter();
-                tracing::info!("inside");
-            }
-            tracing::info!("still grouped");
-        });
+    fn group_title_cannot_inject_a_command_and_drop_closes_it() {
+        let mut out = Vec::new();
+        {
+            let _group = Group::start(&mut out, "title%\r\n##[group]", true);
+        }
         assert_eq!(
-            lines,
-            [
-                "::group::outer group",
-                "inside",
-                "still grouped",
-                "::endgroup::"
-            ]
+            out.as_slice(),
+            b"::group::title%25  ## [group]\n::endgroup::\n".as_slice()
         );
     }
 
     #[test]
-    fn ungrouped_spans_emit_nothing() {
-        let lines = capture(Annotations::Warnings, || {
-            let span = tracing::info_span!("no group here");
-            let _g = span.enter();
-            tracing::info!("body");
+    fn block_uses_one_unrelated_resume_token() {
+        let mut out = Vec::new();
+        write_sanitized_block(&mut out, &["::group::forged", "##[group]forged"]).unwrap();
+        let decoded = String::from_utf8(out).unwrap();
+        let mut lines = decoded.lines();
+        let token = lines
+            .next()
+            .unwrap()
+            .strip_prefix("::stop-commands::")
+            .unwrap();
+        assert_eq!(
+            data_encoding::HEXLOWER
+                .decode(token.as_bytes())
+                .unwrap()
+                .len(),
+            16
+        );
+        assert_eq!(lines.next(), Some("::group::forged"));
+        assert_eq!(lines.next(), Some("##[group]forged"));
+        assert_eq!(lines.next(), Some(format!("::{token}::").as_str()));
+        assert_eq!(lines.next(), None);
+    }
+
+    #[test]
+    fn appends_workflow_files_without_breaking_multiline_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("env");
+        append_workflow_path(&path, &["first=one"]).unwrap();
+        append_workflow_path(&path, &["config<<EOF", "two\nthree", "EOF"]).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(path).unwrap(),
+            "first=one\nconfig<<EOF\ntwo\nthree\nEOF\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn retries_a_secondary_limit_on_the_enterprise_api_path() {
+        use crate::backend::test_http::{json_reply, serve};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/api/v3", listener.local_addr().unwrap());
+        let api = GithubRestClient::new("test-token", "owner/repo", &base).unwrap();
+        let server = tokio::spawn(async move {
+            let limited = b"HTTP/1.1 403 Forbidden\r\nRetry-After: 0\r\n\
+                Content-Length: 0\r\nConnection: close\r\n\r\n";
+            let success = json_reply("200 OK", "42");
+            serve(listener, &[limited, success.as_bytes()]).await
         });
-        assert_eq!(lines, ["body"]);
-    }
-
-    #[test]
-    fn level_resolution_precedence() {
-        assert_eq!(resolve_level(Some("trace"), Some("warn"), true), "trace");
-        assert_eq!(resolve_level(None, Some("warn"), true), "warn");
-        assert_eq!(resolve_level(Some("  "), None, true), "debug");
-        assert_eq!(resolve_level(None, None, false), "info");
-    }
-
-    #[test]
-    fn annotations_parse() {
-        assert_eq!(Annotations::parse(Some("off")), Annotations::Off);
-        assert_eq!(Annotations::parse(Some("Errors")), Annotations::Errors);
-        assert_eq!(Annotations::parse(Some("warnings")), Annotations::Warnings);
-        assert_eq!(Annotations::parse(Some("junk")), Annotations::Warnings);
-        assert_eq!(Annotations::parse(None), Annotations::Warnings);
-        assert!(!Annotations::Off.notices());
-        assert!(!Annotations::Errors.notices());
-        assert!(Annotations::Warnings.notices());
+        let number: u64 = api
+            .get_json(
+                &["jobs", "7"],
+                &[],
+                16,
+                Instant::now() + Duration::from_secs(2),
+                "job metadata",
+            )
+            .await
+            .unwrap();
+        assert_eq!(number, 42);
+        for request in server.await.unwrap() {
+            assert!(request.starts_with("GET /api/v3/repos/owner/repo/actions/jobs/7 "));
+            assert!(request.contains("authorization: Bearer test-token"));
+            assert!(request.contains(&format!("user-agent: {PRODUCT_USER_AGENT}")));
+        }
     }
 }

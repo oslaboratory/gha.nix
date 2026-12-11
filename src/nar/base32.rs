@@ -1,42 +1,17 @@
-//! Nix's nonstandard base32 codec.
+//! Nix's nonstandard base32 encoding.
 //!
 //! The alphabet drops `e o t u` from the conventional set, and digits are
 //! emitted from the HIGH end of the bit string: character `i` (counting from
 //! the end of the output) covers bits `[5i, 5i+5)` of the little-endian byte
 //! sequence (`NarHash` rendering).
 
-use std::fmt;
-
 const ALPHABET: &[u8; 32] = b"0123456789abcdfghijklmnpqrsvwxyz";
 
-/// Failure decoding a nix-base32 string.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Base32Error {
-    /// The input length can never be produced by encoding any byte sequence.
-    InvalidLength(usize),
-    /// A character outside the nix-base32 alphabet.
-    InvalidChar(char),
-    /// The trailing padding bits (beyond the decoded byte length) were not
-    /// all zero, so the string is not a canonical encoding.
-    NonZeroPadding,
+/// Tests membership in the Nix base32 alphabet without decoding a digit.
+#[must_use]
+pub fn is_nix_base32_byte(b: u8) -> bool {
+    ALPHABET.contains(&b)
 }
-
-impl fmt::Display for Base32Error {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidLength(len) => {
-                write!(
-                    f,
-                    "invalid nix-base32 length {len}: not ceil(n*8/5) for any byte count n"
-                )
-            }
-            Self::InvalidChar(c) => write!(f, "invalid nix-base32 character {c:?}"),
-            Self::NonZeroPadding => write!(f, "non-zero padding bits in nix-base32 string"),
-        }
-    }
-}
-
-impl std::error::Error for Base32Error {}
 
 /// Encodes bytes in nix-base32 (high-end-first digit order).
 #[must_use]
@@ -59,40 +34,12 @@ pub fn nix_base32_encode(data: &[u8]) -> String {
     out
 }
 
-/// Decodes a nix-base32 string produced by [`nix_base32_encode`].
-///
-/// # Errors
-///
-/// Returns [`Base32Error`] for lengths no encoding can produce, characters
-/// outside the alphabet, and non-canonical (non-zero) padding bits.
-pub fn nix_base32_decode(s: &str) -> Result<Vec<u8>, Base32Error> {
-    let n = s.len() * 5 / 8;
-    if (n * 8).div_ceil(5) != s.len() {
-        return Err(Base32Error::InvalidLength(s.len()));
-    }
-    let mut out = vec![0u8; n];
-    for (pos, ch) in s.chars().enumerate() {
-        let digit = digit_value(ch).ok_or(Base32Error::InvalidChar(ch))?;
-        // The first character of the string is the HIGHEST digit (see encode).
-        let i = s.len() - 1 - pos;
-        let bit = i * 5;
-        let byte = bit / 8;
-        let shift = bit % 8;
-        out[byte] |= digit << shift;
-        if shift > 0 {
-            let carry = digit >> (8 - shift);
-            if byte + 1 < n {
-                out[byte + 1] |= carry;
-            } else if carry != 0 {
-                return Err(Base32Error::NonZeroPadding);
-            }
-        }
-    }
-    Ok(out)
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-fn digit_value(ch: char) -> Option<u8> {
-    let b = u8::try_from(ch).ok()?;
-    let i = ALPHABET.iter().position(|&a| a == b)?;
-    Some(u8::try_from(i).expect("alphabet index fits in u8"))
+    #[test]
+    fn digits_run_from_high_end_to_low_end() {
+        assert_eq!(nix_base32_encode(&[0x34, 0x12]), "04il");
+    }
 }

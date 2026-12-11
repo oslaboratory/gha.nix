@@ -1,12 +1,14 @@
-use gha_nix_cache::nar::{StorePath, StorePathError};
+use gha_nix_cache::nar::{STORE_DIR, StoreHash, StorePath, StorePathError};
 
 const VALID: &str = "/nix/store/7rjj86a3kaxpsjzzbjjmm8l6p9vhwi5w-hello-2.12.2";
+const HASH: &str = "7rjj86a3kaxpsjzzbjjmm8l6p9vhwi5w";
 
 #[test]
 fn parses_valid_path() {
     let path = StorePath::parse(VALID).unwrap();
     assert_eq!(path.as_str(), VALID);
-    assert_eq!(path.hash_part(), "7rjj86a3kaxpsjzzbjjmm8l6p9vhwi5w");
+    assert_eq!(path.hash(), HASH.parse::<StoreHash>().unwrap());
+    assert_eq!(path.hash().to_string(), HASH);
 }
 
 #[test]
@@ -66,4 +68,32 @@ fn rejects_missing_or_invalid_name() {
         StorePath::parse("/nix/store/7rjj86a3kaxpsjzzbjjmm8l6p9vhwi5w-a/b"),
         Err(StorePathError::InvalidName)
     );
+}
+
+#[test]
+fn applies_nix_check_name_rules() {
+    let with_name = |name: &str| StorePath::parse(&format!("{STORE_DIR}/{HASH}-{name}"));
+    let longest = "x".repeat(211);
+    assert_eq!(with_name(&longest).unwrap().name(), longest);
+    assert_eq!(
+        with_name(&"x".repeat(212)),
+        Err(StorePathError::InvalidName)
+    );
+    assert_eq!(with_name(".foo").unwrap().name(), ".foo");
+    for invalid in [".", "..", ".-foo", "..-foo"] {
+        assert_eq!(with_name(invalid), Err(StorePathError::InvalidName));
+    }
+}
+
+#[test]
+fn store_hash_serialization_keeps_the_validated_cache_key() {
+    let hash = StoreHash::parse(HASH).unwrap();
+    let json = serde_json::to_string(&hash).unwrap();
+    assert_eq!(json, format!("\"{HASH}\""));
+    assert_eq!(serde_json::from_str::<StoreHash>(&json).unwrap(), hash);
+    assert_eq!(
+        StoreHash::parse(&HASH[..31]),
+        Err(StorePathError::InvalidHashPart)
+    );
+    assert!(serde_json::from_str::<StoreHash>(&json.replace('7', "e")).is_err());
 }

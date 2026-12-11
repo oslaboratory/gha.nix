@@ -1,37 +1,29 @@
 name: cache-daemon
 description: >-
-  Start the gha-nix-cache daemon (Nix binary-cache bridge over the GitHub Actions
-  cache service) and drain its upload queue in the post step. Must be a node
-  action: only node steps receive ACTIONS_RUNTIME_TOKEN/ACTIONS_RESULTS_URL.
-  index.mjs is a hand-authored trampoline; all logic is in the Rust
-  binary's action-start/action-stop commands.
+  Start the gha-nix-cache daemon and drain its upload queue in the post
+  step. The Node action handler supplies the GitHub Actions cache
+  credentials.
+  Set GITHUB_TOKEN in the step environment for authenticated artifact access
+  or passive cache cleanup.
 
-# The Rust binary parses INPUT_* itself and treats empty as absent
-# (src/github.rs env_value), so every non-empty default below mirrors a
-# compiled-in fallback and must match src/action.rs (state-file:
-# src/daemon/state.rs DEFAULT_PATH). nix-setup forwards
-# these inputs verbatim -- possibly empty -- and relies on those fallbacks.
 inputs:
   daemon-path:
     description: >-
-      Nix store path of the gha-nix-cache package; the daemon binary is
-      <daemon-path>/bin/gha-nix-cache.
-    required: true
+      Nix store path of the gha-nix-cache package. Empty imports the
+      attested daemon closure using the runner's installed Nix.
+    required: false
+    default: ""
+  image:
+    description: Optional GHCR image reference to use when daemon-path is empty.
+    default: ""
+  flake:
+    description: >-
+      Optional flake installable to build when GHCR has no daemon manifest
+      or returns HTTP 403 for that manifest.
+    default: ""
   sign-key:
     description: Optional path to an ed25519 secret key for narinfo signing.
     default: ""
-  startup-budget-ms:
-    description: >-
-      Bring-up budget in milliseconds, measured from the composite
-      wrapper's pre-installer mark (GHA_NIX_CACHE_T_START) to full daemon
-      configuration. Always reported via a workflow notice and a step
-      summary row; only enforced when enforce-budget is true.
-    default: "10000"
-  enforce-budget:
-    description: >-
-      Fail the step when the measured bring-up total exceeds
-      startup-budget-ms. Flake (dogfood build) mode is never enforced.
-    default: "false"
   state-file:
     description: Daemon state file path (port, token, pid).
     default: "/etc/nix/gha-nix-cache/state.json"
@@ -49,16 +41,8 @@ inputs:
   summary:
     description: >-
       Render the drain-time cache metrics table into GITHUB_STEP_SUMMARY
-      (substitutions, uploads, service health). Skipped silently when the
-      daemon predates /api/metrics.
+      (substitutions, uploads, service health).
     default: "true"
-  annotations:
-    description: >-
-      Workflow annotation policy for cache problems and log events:
-      "warnings" (errors and warnings annotate), "errors" (only errors
-      annotate; warnings stay plain log lines), or "off" (plain lines
-      only).
-    default: "warnings"
   log-level:
     description: >-
       Tracing filter for the action lifecycle commands (error, warn, info,
@@ -66,6 +50,29 @@ inputs:
       RUST_LOG if set, debug when the run has debug logging enabled
       (RUNNER_DEBUG=1), info otherwise.
     default: ""
+  otel-endpoint:
+    description: OTLP/HTTP base URL (e.g. https://otel.example.com). Leave empty to disable OTLP.
+    default: ""
+  otel-token:
+    description: Bearer token for the OTLP endpoint.
+    default: ""
+  otel-headers:
+    description: >-
+      Extra OTLP HTTP headers as percent-encoded name=value pairs separated by
+      commas. An Authorization header overrides otel-token.
+    default: ""
+  otel-service-namespace:
+    description: OpenTelemetry service.namespace. Defaults to the GitHub repository owner.
+    default: ""
+  otel-environment:
+    description: OpenTelemetry deployment.environment.name.
+    default: "ci"
+  otel-sample-rate:
+    description: Trace sampling ratio from 0.0 through 1.0.
+    default: "1.0"
+  check-run-id:
+    description: GitHub check run ID for the current job.
+    default: ${{ job.check_run_id }}
 
 runs:
   using: node24
