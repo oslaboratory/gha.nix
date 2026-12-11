@@ -1,6 +1,6 @@
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { CommandError, runCommand } from "./process.mjs";
+import { CommandError, runGh } from "./process.mjs";
 import { retry } from "./retry.mjs";
 import { TransientError } from "./transient-error.mjs";
 
@@ -65,7 +65,7 @@ async function verifyOnce(
   { args, subject, expectedSigner, githubToken, basic, work, env, dockerConfig },
   signal,
 ) {
-  const gh = await runCommand("gh", args, {
+  const gh = await runGh(args, {
     signal,
     // The anonymous path must not reuse ambient Docker or Podman credentials.
     env: {

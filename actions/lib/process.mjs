@@ -46,19 +46,52 @@ function capture(stream, limit) {
   return () => Buffer.concat(chunks, size).toString("utf8");
 }
 
-export async function runCommand(command, args, { signal, env, processGroup = false }) {
-  signal.throwIfAborted();
-  const child = spawn(command, args, {
-    stdio: ["ignore", "pipe", "pipe"],
-    env,
-    detached: processGroup,
-  });
+async function collectProcess(child, label, signal, processGroup) {
   const limit = new AbortController();
   const stdout = capture(child.stdout, limit);
   const stderr = capture(child.stderr, limit);
   const exit = await waitForExit(child, AbortSignal.any([signal, limit.signal]), processGroup);
-  if (limit.signal.aborted) throw new Error(`${command} exceeded its output limit`);
+  if (limit.signal.aborted) throw new Error(`${label} exceeded its output limit`);
   return { ...exit, stdout: stdout(), stderr: stderr() };
+}
+
+function spawnOptions(env, processGroup) {
+  return {
+    stdio: ["ignore", "pipe", "pipe"],
+    env,
+    detached: processGroup,
+    shell: false,
+  };
+}
+
+export function runGh(args, { signal, env, processGroup = false }) {
+  signal.throwIfAborted();
+  return collectProcess(
+    spawn("gh", args, spawnOptions(env, processGroup)),
+    "gh",
+    signal,
+    processGroup,
+  );
+}
+
+export function runNix(args, { signal, env, processGroup = false }) {
+  signal.throwIfAborted();
+  return collectProcess(
+    spawn("nix", args, spawnOptions(env, processGroup)),
+    "nix",
+    signal,
+    processGroup,
+  );
+}
+
+export function runNixStore(args, { signal, env, processGroup = false }) {
+  signal.throwIfAborted();
+  return collectProcess(
+    spawn("nix-store", args, spawnOptions(env, processGroup)),
+    "nix-store",
+    signal,
+    processGroup,
+  );
 }
 
 export function diagnostic(error) {
