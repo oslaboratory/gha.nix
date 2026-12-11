@@ -195,7 +195,6 @@ jobs:
       - name: Publish platform manifest
         id: push
         env:
-          DOCKER_CONFIG: ${{ runner.temp }}/registry
           GITHUB_TOKEN: ${{ github.token }}
           SYSTEM: ${{ matrix.system }}
         run: |
@@ -203,15 +202,12 @@ jobs:
           printf 'image=%s\ndigest=%s\n' "${ref%@*}" "${ref##*@}" >> "$GITHUB_OUTPUT"
           printf '%s\n' "${ref##*@}" > "$RUNNER_TEMP/$SYSTEM.digest"
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-        env: &registry-config
-          DOCKER_CONFIG: ${{ runner.temp }}/registry
         with:
           subject-name: ${{ steps.push.outputs.image }}
           subject-digest: ${{ steps.push.outputs.digest }}
           push-to-registry: true
           create-storage-record: false
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
-        env: *registry-config
         with:
           subject-name: ${{ steps.push.outputs.image }}
           subject-digest: ${{ steps.push.outputs.digest }}
@@ -248,7 +244,6 @@ jobs:
       - name: Assemble index from attested manifests
         id: push
         env:
-          DOCKER_CONFIG: ${{ runner.temp }}/registry
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           shopt -s nullglob
@@ -260,13 +255,11 @@ jobs:
           ref=$(nix run --no-update-lock-file .#publish-index -- "${digests[@]}")
           printf 'image=%s\ndigest=%s\n' "${ref%@*}" "${ref##*@}" >> "$GITHUB_OUTPUT"
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-        env: *registry-config
         with:
           subject-name: ${{ steps.push.outputs.image }}
           subject-digest: ${{ steps.push.outputs.digest }}
           push-to-registry: true
           create-storage-record: false
-
   verify-published:
     needs: publish-index
     runs-on: ubuntu-24.04
@@ -298,10 +291,10 @@ jobs:
       - *publish-nix-setup
       - name: Promote verified index
         env:
-          DOCKER_CONFIG: ${{ runner.temp }}/registry
           GITHUB_TOKEN: ${{ github.token }}
           INDEX_DIGEST: ${{ needs.publish-index.outputs.digest }}
         run: nix run --no-update-lock-file .#promote-index -- "$INDEX_DIGEST"
+
   push-cache:
     if: >-
       (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
