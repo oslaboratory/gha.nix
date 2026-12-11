@@ -20,3 +20,10 @@ jobs:
       - uses: ./actions/retention
         with:
           image: ghcr.io/${{ github.repository }}/cache:latest
+      - name: Emit workflow trace root and job spans
+        if: ${{ always() && vars.OTEL_ENDPOINT != '' && !github.event.repository.fork }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GHA_NIX_CACHE_OTEL_ENDPOINT: ${{ vars.OTEL_ENDPOINT }}
+          GHA_NIX_CACHE_OTEL_TOKEN: ${{ secrets.OTEL_TOKEN }}
+        run: gha-nix-cache trace-run
