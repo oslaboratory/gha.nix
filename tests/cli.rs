@@ -88,18 +88,17 @@ async fn malformed_daemon_secrets_do_not_echo_input_or_fall_back_to_env() {
 
 #[test]
 fn action_boolean_overrides_accept_explicit_values_and_bare_true() {
-    let parsed = Cli::command()
-        .try_get_matches_from([
-            "gha-nix-cache",
-            "action-stop",
-            "--passive-cleanup",
-            "false",
-            "--summary",
-        ])
+    let stop = Cli::command()
+        .try_get_matches_from(["gha-nix-cache", "action-stop", "--passive-cleanup", "false"])
         .unwrap();
-    let post = parsed.subcommand_matches("action-stop").unwrap();
+    let post = stop.subcommand_matches("action-stop").unwrap();
     assert_eq!(post.get_one::<bool>("passive_cleanup"), Some(&false));
-    assert_eq!(post.get_one::<bool>("summary"), Some(&true));
+
+    let start = Cli::command()
+        .try_get_matches_from(["gha-nix-cache", "action-start", "--passive-cleanup"])
+        .unwrap();
+    let main = start.subcommand_matches("action-start").unwrap();
+    assert_eq!(main.get_one::<bool>("passive_cleanup"), Some(&true));
 }
 
 #[test]

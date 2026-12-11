@@ -38,11 +38,6 @@ inputs:
       Set to false to skip post-step deletion of expired passive entries;
       passive capture is unaffected.
     default: "true"
-  summary:
-    description: >-
-      Render the drain-time cache metrics table into GITHUB_STEP_SUMMARY
-      (substitutions, uploads, service health).
-    default: "true"
   log-level:
     description: >-
       Tracing filter for the action lifecycle commands (error, warn, info,

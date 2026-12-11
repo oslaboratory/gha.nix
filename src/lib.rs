@@ -182,9 +182,6 @@ pub struct ActionStartArgs {
     /// Delete expired passive entries in the post step.
     #[arg(long, action = ArgAction::Set, num_args = 0..=1, default_missing_value = "true")]
     passive_cleanup: Option<bool>,
-    /// Render the drain report in the job summary.
-    #[arg(long, action = ArgAction::Set, num_args = 0..=1, default_missing_value = "true")]
-    summary: Option<bool>,
     #[command(flatten)]
     otel: OtelArgs,
 }
@@ -197,9 +194,6 @@ pub struct ActionStopArgs {
     /// Override whether the post step deletes expired passive entries.
     #[arg(long, action = ArgAction::Set, num_args = 0..=1, default_missing_value = "true")]
     passive_cleanup: Option<bool>,
-    /// Override whether to render the job summary.
-    #[arg(long, action = ArgAction::Set, num_args = 0..=1, default_missing_value = "true")]
-    summary: Option<bool>,
 }
 
 #[derive(Debug, Args)]

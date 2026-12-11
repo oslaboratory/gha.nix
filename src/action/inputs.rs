@@ -23,7 +23,6 @@ pub(super) struct StartInputs {
     pub(super) sign_key: Option<PathBuf>,
     pub(super) passive_retention_days: u64,
     pub(super) passive_cleanup: bool,
-    pub(super) summary: bool,
     pub(super) is_determinate: bool,
     pub(super) niks3: Option<Niks3Config>,
     pub(super) otel: Option<StartOtel>,
@@ -74,7 +73,6 @@ impl StartInputs {
                 DEFAULT_PASSIVE_RETENTION_DAYS,
             )?,
             passive_cleanup: setting(args.passive_cleanup, "INPUT_PASSIVE-CLEANUP", true)?,
-            summary: setting(args.summary, "INPUT_SUMMARY", true)?,
             is_determinate: setting(None, "GHA_NIX_CACHE_DETERMINATE", false)?,
             niks3: niks3_config()?,
             otel,
@@ -113,7 +111,6 @@ pub(super) struct StopInputs {
     pub(super) state_digest: Option<String>,
     pub(super) process_identity: Option<String>,
     pub(super) passive_cleanup_days: anyhow::Result<Option<u64>>,
-    pub(super) summary: anyhow::Result<bool>,
     pub(super) niks3: anyhow::Result<Option<DeltaRun>>,
     pub(super) otel: Option<StopOtel>,
 }
@@ -126,7 +123,6 @@ impl StopInputs {
             state_digest: env_value("STATE_state_digest"),
             process_identity: env_value("STATE_process_identity"),
             passive_cleanup_days: cleanup_days(args.passive_cleanup, args.passive_retention_days),
-            summary: setting(args.summary, "STATE_summary", true),
             niks3: DeltaRun::read(),
             otel: StopOtel::read(),
         })
