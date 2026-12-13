@@ -2,8 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::config::CacheMode;
 use super::events::EventSourceKind;
-
 pub(crate) const LATENCY_BUCKETS: usize = 32;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -71,5 +71,9 @@ pub struct DaemonReport {
     pub passive: TierReport,
     pub drained: bool,
     pub event_source: EventSourceKind,
+    #[serde(default)]
+    pub cache_mode: CacheMode,
+    #[serde(default)]
+    pub write_denied: bool,
     pub metrics: MetricsReport,
 }

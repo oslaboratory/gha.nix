@@ -160,3 +160,112 @@ fn zero_retention_passive_cleanup_needs_no_credentials() {
     );
     assert_eq!(output.stdout, b"{\"deleted\":0}\n");
 }
+
+#[test]
+fn action_start_none_mode_without_credentials_or_otel_skips_daemon() {
+    for (env_key, env_val, args) in [
+        ("ACTIONS_CACHE_MODE", "none", vec!["action-start"]),
+        (
+            "INPUT_CACHE-MODE",
+            "none",
+            vec!["action-start", "--cache-mode", "none"],
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        let state_file = dir.path().join("state.json");
+        let gh_state = dir.path().join("github-state");
+        let gh_env = dir.path().join("github-env");
+        let output = Process::new(env!("CARGO_BIN_EXE_gha-nix-cache"))
+            .args(&args)
+            .arg("--state-file")
+            .arg(&state_file)
+            .env_clear()
+            .env("HOME", &home)
+            .env("RUNNER_TEMP", dir.path())
+            .env("GITHUB_STATE", &gh_state)
+            .env("GITHUB_ENV", &gh_env)
+            .env(env_key, env_val)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!state_file.exists());
+        assert!(!home.join(".config/nix/nix.conf").exists());
+        let stop = Process::new(env!("CARGO_BIN_EXE_gha-nix-cache"))
+            .arg("action-stop")
+            .env_clear()
+            .env("HOME", &home)
+            .env("RUNNER_TEMP", dir.path())
+            .output()
+            .unwrap();
+        assert!(
+            stop.status.success(),
+            "{}",
+            String::from_utf8_lossy(&stop.stderr)
+        );
+    }
+}
+
+#[tokio::test]
+async fn action_start_and_stop_none_mode_with_otel_runs_without_cache_credentials() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let state_file = dir.path().join("state.json");
+    let gh_state = dir.path().join("github-state");
+    let gh_env = dir.path().join("github-env");
+    let mut start_cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_gha-nix-cache"));
+    start_cmd
+        .args(["action-start", "--state-file"])
+        .arg(&state_file)
+        .env_clear()
+        .env("HOME", &home)
+        .env("RUNNER_TEMP", dir.path())
+        .env("GITHUB_STATE", &gh_state)
+        .env("GITHUB_ENV", &gh_env)
+        .env("ACTIONS_CACHE_MODE", "none")
+        .env("INPUT_OTEL-ENDPOINT", "http://127.0.0.1:1");
+    if let Some(certs) = std::env::var_os("SSL_CERT_FILE") {
+        start_cmd.env("SSL_CERT_FILE", certs);
+    }
+    let start = start_cmd.output().await.unwrap();
+    assert!(
+        start.status.success(),
+        "{}",
+        String::from_utf8_lossy(&start.stderr)
+    );
+    assert!(state_file.exists());
+    assert!(!home.join(".config/nix/nix.conf").exists());
+    let env_text = fs::read_to_string(&gh_env).unwrap();
+    assert!(
+        env_text.contains("OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:"),
+        "{env_text}"
+    );
+
+    let mut stop_cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_gha-nix-cache"));
+    stop_cmd
+        .arg("action-stop")
+        .env_clear()
+        .env("HOME", &home)
+        .env("RUNNER_TEMP", dir.path());
+    if let Some(certs) = std::env::var_os("SSL_CERT_FILE") {
+        stop_cmd.env("SSL_CERT_FILE", certs);
+    }
+    for line in fs::read_to_string(&gh_state).unwrap().lines() {
+        if let Some((key, value)) = line.split_once('=') {
+            stop_cmd.env(format!("STATE_{key}"), value);
+        }
+    }
+    let stop = stop_cmd.output().await.unwrap();
+    assert!(
+        stop.status.success(),
+        "{}",
+        String::from_utf8_lossy(&stop.stderr)
+    );
+    assert!(!state_file.exists());
+}

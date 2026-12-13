@@ -29,10 +29,16 @@ const SUDO_TIMEOUT: Duration = Duration::from_secs(15);
 // restart nix-daemon.service while Determinate Nix finishes initial startup.
 const RESTART_TIMEOUT: Duration = Duration::from_secs(60);
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Deserialize, Serialize)]
 pub(super) struct Registration {
     user_conf: PathBuf,
     marker: String,
+    #[serde(default = "default_true")]
+    cache_registered: bool,
     hook: Option<HookScope>,
     system_otlp: bool,
 }
@@ -54,13 +60,14 @@ enum ConfigChange<'a> {
 }
 
 impl Registration {
-    pub(super) async fn install(
+    fn plan(
         inputs: &StartInputs,
         binary: &Path,
-        port: u16,
+        port: Option<u16>,
         event_source: EventSourceKind,
-    ) -> anyhow::Result<()> {
-        let gha_hook = event_source == EventSourceKind::Hook;
+        user_conf: PathBuf,
+    ) -> anyhow::Result<Option<(Self, Option<String>)>> {
+        let gha_hook = inputs.cache_mode.allows_write() && event_source == EventSourceKind::Hook;
         let is_determinate =
             inputs.is_determinate || event_source == EventSourceKind::DeterminateSse;
         let built = match &inputs.niks3 {
@@ -73,11 +80,15 @@ impl Registration {
             gha_hook.then_some((binary, inputs.state_file.as_path())),
             built,
         )?;
-        let home = std::env::var_os("HOME").context("HOME is not set")?;
-        let user_conf = std::path::absolute(Path::new(&home).join(".config/nix/nix.conf"))?;
+        let cache_registered = inputs.cache_mode.allows_read() && port.is_some();
+        let system_otlp = is_determinate && inputs.otel.is_some() && port.is_some();
+        if !cache_registered && script.is_none() && !system_otlp {
+            return Ok(None);
+        }
         let registration = Self {
             user_conf,
             marker: data_encoding::HEXLOWER.encode(&rand::random::<[u8; 16]>()),
+            cache_registered,
             hook: script.as_ref().map(|_| {
                 if is_determinate {
                     HookScope::Determinate
@@ -85,24 +96,45 @@ impl Registration {
                     HookScope::Client
                 }
             }),
-            system_otlp: is_determinate && inputs.otel.is_some(),
+            system_otlp,
         };
-        let public_key = inputs
-            .sign_key
-            .as_deref()
-            .map(crate::daemon::signing_public_key)
-            .transpose()?;
+        Ok(Some((registration, script)))
+    }
+
+    pub(super) async fn install(
+        inputs: &StartInputs,
+        binary: &Path,
+        port: Option<u16>,
+        event_source: EventSourceKind,
+    ) -> anyhow::Result<()> {
+        let home = std::env::var_os("HOME").context("HOME is not set")?;
+        let user_conf = std::path::absolute(Path::new(&home).join(".config/nix/nix.conf"))?;
+        let Some((registration, script)) =
+            Self::plan(inputs, binary, port, event_source, user_conf)?
+        else {
+            return Ok(());
+        };
+        let public_key = if registration.cache_registered {
+            inputs
+                .sign_key
+                .as_deref()
+                .map(crate::daemon::signing_public_key)
+                .transpose()?
+        } else {
+            None
+        };
         registration.save()?;
-        registration
-            .register_cache(port, public_key.as_deref())
-            .await?;
+        if let Some(port) = port.filter(|_| registration.cache_registered) {
+            registration
+                .register_cache(port, public_key.as_deref())
+                .await?;
+        }
         if let Some(script) = script {
             registration.register_hook(&script).await?;
         }
         registration.register_system_config(port).await?;
         Ok(())
     }
-
     fn save(&self) -> anyhow::Result<()> {
         append_workflow_file(
             "GITHUB_STATE",
@@ -152,6 +184,9 @@ impl Registration {
     }
 
     async fn unregister_cache(&self) -> anyhow::Result<()> {
+        if !self.cache_registered {
+            return Ok(());
+        }
         self.update_config(ConfigFile::User, ConfigChange::Remove)
             .await?;
         Ok(())
@@ -187,7 +222,7 @@ impl Registration {
         self.system_otlp || matches!(self.hook, Some(HookScope::Determinate))
     }
 
-    async fn register_system_config(&self, port: u16) -> anyhow::Result<()> {
+    async fn register_system_config(&self, port: Option<u16>) -> anyhow::Result<()> {
         if !self.uses_system_config() {
             return Ok(());
         }
@@ -196,6 +231,7 @@ impl Registration {
             writeln!(config, "post-build-hook = {}", self.hook_path())?;
         }
         if self.system_otlp {
+            let port = port.context("system OTLP registration requires a daemon port")?;
             writeln!(
                 config,
                 "otlp = true\notlp-endpoint = http://127.0.0.1:{port}\notlp-compression = gzip"
@@ -500,6 +536,7 @@ mod tests {
         let registration = Registration {
             user_conf: PathBuf::new(),
             marker: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+            cache_registered: true,
             hook: None,
             system_otlp: false,
         };
@@ -533,12 +570,14 @@ mod tests {
         let a = Registration {
             user_conf: user_conf.clone(),
             marker: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+            cache_registered: true,
             hook: None,
             system_otlp: false,
         };
         let b = Registration {
             user_conf: user_conf.clone(),
             marker: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned(),
+            cache_registered: true,
             hook: None,
             system_otlp: false,
         };
@@ -582,5 +621,113 @@ mod tests {
             output.stdout,
             format!("send\n--socket\n{}\n", socket.display()).as_bytes()
         );
+    }
+
+    #[test]
+    fn registration_plan_respects_cache_mode_niks3_and_otlp_coexistence() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let binary = dir.path().join("gha-nix-cache");
+        let state_file = dir.path().join("state.json");
+        let bin_dir = dir.path().join("niks3-bin");
+        let socket = dir.path().join("niks3.sock");
+        let base_inputs = |cache_mode, niks3, has_otel: bool| StartInputs {
+            state_file: state_file.clone(),
+            sign_key: None,
+            cache_mode,
+            passive_retention_days: 0,
+            passive_cleanup: false,
+            is_determinate: true,
+            niks3,
+            otel: has_otel.then(|| super::super::inputs::StartOtel {
+                sample_rate: 1.0,
+                context: crate::otel::TraceContext::random(),
+                check_run_id: None,
+                job_start_ns: 0,
+            }),
+        };
+
+        // Read mode without niks3 built hook or OTLP: registers substituter only, no system config restart.
+        let read_only = base_inputs(crate::daemon::CacheMode::Read, None, false);
+        let (reg, script) = Registration::plan(
+            &read_only,
+            &binary,
+            Some(40001),
+            EventSourceKind::Disabled,
+            dir.path().join("nix.conf"),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(reg.cache_registered);
+        assert!(script.is_none());
+        assert!(!reg.uses_system_config());
+
+        // Read mode with niks3 built hook: registers substituter + niks3-only hook, no GHA hook.
+        let read_with_niks3 = base_inputs(
+            crate::daemon::CacheMode::Read,
+            Some(Niks3Config::Built {
+                bin_dir: bin_dir.clone(),
+                socket: socket.clone(),
+            }),
+            false,
+        );
+        let (reg, script) = Registration::plan(
+            &read_with_niks3,
+            &binary,
+            Some(40002),
+            EventSourceKind::Disabled,
+            dir.path().join("nix.conf"),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(reg.cache_registered);
+        assert!(reg.uses_system_config());
+        let script = script.unwrap();
+        assert!(script.contains("niks3-hook"));
+        assert!(!script.contains(" hook --state-file"));
+
+        // None mode without niks3 built hook or OTLP: no registration at all.
+        let none_bare = base_inputs(crate::daemon::CacheMode::None, None, false);
+        assert!(
+            Registration::plan(
+                &none_bare,
+                &binary,
+                None,
+                EventSourceKind::Disabled,
+                dir.path().join("nix.conf"),
+            )
+            .unwrap()
+            .is_none()
+        );
+
+        // None mode with OTLP: no substituter, no hook, only system OTLP config.
+        let none_otel = base_inputs(crate::daemon::CacheMode::None, None, true);
+        let (reg, script) = Registration::plan(
+            &none_otel,
+            &binary,
+            Some(40003),
+            EventSourceKind::Disabled,
+            dir.path().join("nix.conf"),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(!reg.cache_registered);
+        assert!(script.is_none());
+        assert!(reg.system_otlp);
+        assert!(reg.uses_system_config());
+
+        // Write-only mode with Hook event source: no substituter, GHA hook installed.
+        let write_only = base_inputs(crate::daemon::CacheMode::WriteOnly, None, false);
+        let (reg, script) = Registration::plan(
+            &write_only,
+            &binary,
+            Some(40004),
+            EventSourceKind::Hook,
+            dir.path().join("nix.conf"),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(!reg.cache_registered);
+        assert!(reg.uses_system_config());
+        assert!(script.unwrap().contains(" hook --state-file"));
     }
 }

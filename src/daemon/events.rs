@@ -32,6 +32,7 @@ const FRAME_LIMIT: usize = 64 * 1024;
 pub enum EventSource {
     DeterminateSse(PathBuf),
     Hook,
+    Disabled,
 }
 
 impl EventSource {
@@ -39,6 +40,7 @@ impl EventSource {
         match self {
             Self::DeterminateSse(_) => EventSourceKind::DeterminateSse,
             Self::Hook => EventSourceKind::Hook,
+            Self::Disabled => EventSourceKind::Disabled,
         }
     }
 }
@@ -50,6 +52,8 @@ pub enum EventSourceKind {
     #[default]
     #[serde(rename = "post-build-hook")]
     Hook,
+    #[serde(rename = "disabled")]
+    Disabled,
 }
 
 impl fmt::Display for EventSourceKind {
@@ -57,6 +61,7 @@ impl fmt::Display for EventSourceKind {
         match self {
             Self::DeterminateSse => f.write_str("determinate-nixd-sse"),
             Self::Hook => f.write_str("post-build-hook"),
+            Self::Disabled => f.write_str("disabled"),
         }
     }
 }

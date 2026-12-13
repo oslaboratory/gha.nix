@@ -85,6 +85,13 @@ impl MockCache {
         self.service.state.lock().faults.limit_create = Some(after.as_secs());
     }
 
+    pub fn deny_all_creates_permission_denied(&self) {
+        self.service.state.lock().faults.deny_creates = true;
+    }
+
+    pub fn deny_all_lookups_permission_denied(&self) {
+        self.service.state.lock().faults.deny_lookups = true;
+    }
     pub fn timeout_next_finalize_after_commit(&self) {
         self.service.state.lock().faults.finalize = Some(FinalizeFault::TimeoutAfterCommit);
     }
@@ -157,11 +164,12 @@ struct Reservation {
 #[derive(Default)]
 struct Faults {
     limit_create: Option<u64>,
+    deny_creates: bool,
+    deny_lookups: bool,
     finalize: Option<FinalizeFault>,
     ignore_range: bool,
     interrupt_nar: Option<(usize, oneshot::Receiver<()>)>,
 }
-
 #[derive(Clone, Copy)]
 enum FinalizeFault {
     TimeoutAfterCommit,
@@ -248,6 +256,12 @@ fn handle_rpc(state: &mut State, addr: SocketAddr, rpc: &str, body: &[u8]) -> Re
     let signed_url = |blob: &str, sig: &str| format!("http://{addr}/blob/{blob}?sig={sig}");
     match rpc {
         "CreateCacheEntry" => {
+            if state.faults.deny_creates {
+                return json_reply(
+                    StatusCode::FORBIDDEN,
+                    &json!({"code":"permission_denied","msg":"scope does not permit cache writes"}),
+                );
+            }
             if let Some(seconds) = state.faults.limit_create.take() {
                 let mut reply = json_reply(
                     StatusCode::TOO_MANY_REQUESTS,
@@ -299,6 +313,12 @@ fn handle_rpc(state: &mut State, addr: SocketAddr, rpc: &str, body: &[u8]) -> Re
             }
         }
         "GetCacheEntryDownloadURL" => {
+            if state.faults.deny_lookups {
+                return json_reply(
+                    StatusCode::FORBIDDEN,
+                    &json!({"code":"permission_denied","msg":"scope does not permit cache reads"}),
+                );
+            }
             let reply = state.entries.get(&id).filter(|entry| entry.committed).map_or(
                 json!({ "ok": false }),
                 |entry| {

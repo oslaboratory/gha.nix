@@ -19,6 +19,7 @@ use tokio::time::{Instant, sleep, timeout, timeout_at};
 
 use crate::backend::ENV_RUNTIME_TOKEN;
 use crate::daemon::control::Control;
+use crate::daemon::events::EventSourceKind;
 use crate::daemon::report::DaemonReport;
 use crate::daemon::state::{self, StateFile};
 use crate::github::{self, Group, append_workflow_file, write_sanitized_block};
@@ -74,6 +75,14 @@ pub async fn start(args: ActionStartArgs, log_level: Option<&str>) -> anyhow::Re
         &[format!("binary={}", workflow_path(&binary)?)],
     )?;
     let (mut inputs, secrets) = StartInputs::read(args)?;
+    if !inputs.needs_daemon() {
+        Registration::install(&inputs, &binary, None, EventSourceKind::Disabled).await?;
+        if let Some(Niks3Config::Delta(delta)) = inputs.niks3.take() {
+            niks3::capture(delta).await?;
+        }
+        tracing::info!(cache_mode = %inputs.cache_mode, "cache daemon skipped");
+        return Ok(());
+    }
     let secrets = secrets.encode()?;
     ensure_state_parent(&inputs.state_file).await?;
     match fs::symlink_metadata(&inputs.state_file).await {
@@ -96,12 +105,65 @@ pub async fn start(args: ActionStartArgs, log_level: Option<&str>) -> anyhow::Re
         .context("opening daemon log")?
         .into_std()
         .await;
-    let mut command = Command::new(&binary);
+    // The post step owns the child after setup. During setup this process can
+    // still reap it directly without signaling any PID read from disk.
+    let mut child = daemon_command(&binary, &inputs, log_level, log)?
+        .spawn()
+        .context("spawning gha-nix-cache daemon")?;
+    let pid = child.id().context("daemon exited before readiness")?;
+    let result = async {
+        let mut stdin = child.stdin.take().context("daemon stdin is missing")?;
+        timeout(START_TIMEOUT, stdin.write_all(&secrets))
+            .await
+            .context("sending daemon secrets timed out")?
+            .context("sending daemon secrets")?;
+        drop(stdin);
+        drop(secrets);
+        let (state, report) = tokio::select! {
+            exit = child.wait() => {
+                anyhow::bail!("daemon exited before readiness: {}", exit?);
+            },
+            ready = wait_ready(&inputs.state_file, pid) => ready?,
+        };
+        save_post_state(&inputs, &state).await?;
+        Registration::install(&inputs, &binary, Some(state.port), report.event_source).await?;
+        if let Some(Niks3Config::Delta(delta)) = inputs.niks3.take() {
+            niks3::capture(delta).await?;
+        }
+        export_cache_env(&inputs, state.port)?;
+        tracing::info!(
+            port = state.port,
+            cache_mode = %inputs.cache_mode,
+            event_source = %report.event_source,
+            "cache daemon ready"
+        );
+        Ok(())
+    }
+    .await;
+    if result.is_err() {
+        warn_on_error(
+            abort_startup(&mut child, &inputs.state_file, pid).await,
+            "could not stop daemon after setup failed",
+        );
+        show_log_tail(&log_path).await;
+    }
+    result
+}
+
+fn daemon_command(
+    binary: &Path,
+    inputs: &StartInputs,
+    log_level: Option<&str>,
+    log: std::fs::File,
+) -> anyhow::Result<Command> {
+    let mut command = Command::new(binary);
     command
         .arg("daemon")
         .arg("--secrets-from-stdin")
         .arg("--state-file")
         .arg(&inputs.state_file)
+        .arg("--cache-mode")
+        .arg(inputs.cache_mode.as_str())
         .arg(format!(
             "--passive-cache={}",
             inputs.passive_retention_days != 0
@@ -124,46 +186,7 @@ pub async fn start(args: ActionStartArgs, log_level: Option<&str>) -> anyhow::Re
     if let Some(otel) = &inputs.otel {
         command.env("TRACEPARENT", otel.context.to_traceparent());
     }
-    // The post step owns the child after setup. During setup this process can
-    // still reap it directly without signaling any PID read from disk.
-    let mut child = command.spawn().context("spawning gha-nix-cache daemon")?;
-    let pid = child.id().context("daemon exited before readiness")?;
-    let result = async {
-        let mut stdin = child.stdin.take().context("daemon stdin is missing")?;
-        timeout(START_TIMEOUT, stdin.write_all(&secrets))
-            .await
-            .context("sending daemon secrets timed out")?
-            .context("sending daemon secrets")?;
-        drop(stdin);
-        drop(secrets);
-        let (state, report) = tokio::select! {
-            exit = child.wait() => {
-                anyhow::bail!("daemon exited before readiness: {}", exit?);
-            },
-            ready = wait_ready(&inputs.state_file, pid) => ready?,
-        };
-        save_post_state(&inputs, &state).await?;
-        Registration::install(&inputs, &binary, state.port, report.event_source).await?;
-        if let Some(Niks3Config::Delta(delta)) = inputs.niks3.take() {
-            niks3::capture(delta).await?;
-        }
-        export_cache_env(&inputs, state.port)?;
-        tracing::info!(
-            port = state.port,
-            event_source = %report.event_source,
-            "cache daemon ready"
-        );
-        Ok(())
-    }
-    .await;
-    if result.is_err() {
-        warn_on_error(
-            abort_startup(&mut child, &inputs.state_file, pid).await,
-            "could not stop daemon after setup failed",
-        );
-        show_log_tail(&log_path).await;
-    }
-    result
+    Ok(command)
 }
 
 fn export_cache_env(inputs: &StartInputs, port: u16) -> anyhow::Result<()> {
@@ -329,11 +352,13 @@ pub async fn stop(args: &ActionStopArgs) -> anyhow::Result<()> {
     let Some(inputs) = StopInputs::read(args) else {
         return Ok(());
     };
-    let daemon = OwnedDaemon::read(
-        &inputs.state_file,
-        inputs.state_digest.as_deref(),
-        inputs.process_identity.as_deref(),
-    );
+    let daemon = inputs.state_file.as_deref().and_then(|state_file| {
+        OwnedDaemon::read(
+            state_file,
+            inputs.state_digest.as_deref(),
+            inputs.process_identity.as_deref(),
+        )
+    });
     let otel = inputs.otel.filter(|otel| {
         otel.context.sampled
             && daemon
@@ -342,7 +367,11 @@ pub async fn stop(args: &ActionStopArgs) -> anyhow::Result<()> {
     });
     let parent = otel.as_ref().map(|otel| otel.context);
     let mut spans = Vec::new();
-    let mut failed = drain_before_cleanup(daemon.as_ref(), parent, &mut spans).await;
+    let mut failed = if inputs.state_file.is_some() {
+        drain_before_cleanup(daemon.as_ref(), parent, &mut spans).await
+    } else {
+        false
+    };
     failed |= warn_on_error(
         Registration::undo_saved().await,
         "could not remove Nix registration",
@@ -388,7 +417,7 @@ pub async fn stop(args: &ActionStopArgs) -> anyhow::Result<()> {
         );
         failed |= daemon.shutdown().await;
     }
-    if failed || tracing::enabled!(tracing::Level::DEBUG) {
+    if inputs.state_file.is_some() && (failed || tracing::enabled!(tracing::Level::DEBUG)) {
         show_log_tail(&github::runner_temp().join(LOG_NAME)).await;
     }
     Ok(())

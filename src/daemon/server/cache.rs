@@ -18,7 +18,7 @@ use tokio::sync::mpsc;
 use tokio::time::{Instant, timeout, timeout_at};
 
 use crate::backend::retry::lock_or_recover;
-use crate::backend::{BackendError, CacheClass, MAX_NARINFO_LEN};
+use crate::backend::{BackendError, CacheClass, MAX_NARINFO_LEN, TwirpCode};
 use crate::daemon::metrics::{Metrics, NarinfoOutcome};
 use crate::daemon::path_info::{PathInfo, sha256_base32};
 use crate::daemon::spool::{self, Chunk, NarEncoding, SpoolError, SpoolMap, SpooledNar};
@@ -127,7 +127,11 @@ pub(super) async fn route(daemon: &Daemon, request: Request<Incoming>) -> Respon
     let parent = daemon.otel.request_context(&parts.headers);
     match (parts.method, path) {
         (Method::GET | Method::HEAD, "/nix-cache-info") => {
-            buffered(StatusCode::OK, super::PLAIN_TEXT, daemon.cache_info.clone())
+            if !daemon.config.cache_mode.allows_read() || daemon.backend.is_none() {
+                empty(StatusCode::NOT_FOUND)
+            } else {
+                buffered(StatusCode::OK, super::PLAIN_TEXT, daemon.cache_info.clone())
+            }
         }
         (Method::GET, "/healthz") => text(StatusCode::OK, "ok"),
         (method @ (Method::GET | Method::HEAD), _) => {
@@ -275,6 +279,12 @@ fn narinfo_miss() -> (Response, NarinfoOutcome) {
 }
 
 async fn get_narinfo(daemon: &Daemon, hash: StoreHash) -> (Response, NarinfoOutcome) {
+    if daemon.is_read_denied() {
+        return narinfo_miss();
+    }
+    let Some(backend) = daemon.backend.as_deref() else {
+        return narinfo_miss();
+    };
     {
         let records = lock_or_recover(&daemon.cache.records);
         if let Some(local) = records.local_narinfos.get(&hash) {
@@ -288,7 +298,7 @@ async fn get_narinfo(daemon: &Daemon, hash: StoreHash) -> (Response, NarinfoOutc
             return narinfo_miss();
         }
     }
-    match daemon.backend.lookup(hash).await {
+    match backend.lookup(hash).await {
         Ok(Some(mut hit)) => {
             // The local server owns the download route, including for remote metadata.
             hit.narinfo.url = nar_url(hash);
@@ -312,6 +322,13 @@ async fn get_narinfo(daemon: &Daemon, hash: StoreHash) -> (Response, NarinfoOutc
                 return narinfo_hit(local.clone());
             }
             records.remember_miss(hash, Instant::now());
+            narinfo_miss()
+        }
+        Err(BackendError::Twirp {
+            code: TwirpCode::PermissionDenied,
+            ..
+        }) => {
+            daemon.latch_read_denied();
             narinfo_miss()
         }
         Err(error) => {
@@ -341,6 +358,12 @@ async fn get_nar(
         bytes: None,
         ttfb: None,
     });
+    if daemon.is_read_denied() {
+        return empty(StatusCode::NOT_FOUND);
+    }
+    let Some(backend) = daemon.backend.as_deref() else {
+        return empty(StatusCode::NOT_FOUND);
+    };
     if lock_or_recover(&daemon.cache.records)
         .negative
         .get(&hash)
@@ -349,7 +372,7 @@ async fn get_nar(
         return empty(StatusCode::NOT_FOUND);
     }
     if let ReadMethod::Head = method {
-        return match daemon.backend.lookup(hash).await {
+        return match backend.lookup(hash).await {
             Ok(Some(hit)) => {
                 if let Some(trace) = &mut trace {
                     trace.opened(hit.class, hit.narinfo.file_size);
@@ -363,6 +386,13 @@ async fn get_nar(
                 )
             }
             Ok(None) => nar_not_found(&daemon.cache, hash),
+            Err(BackendError::Twirp {
+                code: TwirpCode::PermissionDenied,
+                ..
+            }) => {
+                daemon.latch_read_denied();
+                empty(StatusCode::NOT_FOUND)
+            }
             Err(error) => {
                 tracing::warn!(%hash, %error, "backend NAR lookup failed");
                 if let Some(trace) = &mut trace {
@@ -372,9 +402,16 @@ async fn get_nar(
             }
         };
     }
-    let stream = match daemon.backend.open_nar(hash).await {
+    let stream = match backend.open_nar(hash).await {
         Ok(Some(stream)) => stream,
         Ok(None) => return nar_not_found(&daemon.cache, hash),
+        Err(BackendError::Twirp {
+            code: TwirpCode::PermissionDenied,
+            ..
+        }) => {
+            daemon.latch_read_denied();
+            return empty(StatusCode::NOT_FOUND);
+        }
         Err(error) => {
             tracing::warn!(%hash, %error, "backend NAR stream could not open");
             if let Some(trace) = &mut trace {
@@ -548,6 +585,9 @@ enum ReceiveError {
 }
 
 async fn put_nar(daemon: &Daemon, name: &str, body: Incoming) -> Response {
+    if daemon.uploads.is_write_denied() || daemon.backend.is_none() {
+        return text(StatusCode::FORBIDDEN, "cache writes disabled\n");
+    }
     let Some(encoding) = put_name(name) else {
         return text(StatusCode::CONFLICT, "use a .nar or .nar.zst upload name\n");
     };
@@ -639,6 +679,9 @@ async fn put_narinfo(
     body: Incoming,
     parent: Option<TraceContext>,
 ) -> Response {
+    if daemon.uploads.is_write_denied() || daemon.backend.is_none() {
+        return text(StatusCode::FORBIDDEN, "cache writes disabled\n");
+    }
     let body = match read_body(body, MAX_NARINFO_LEN as usize).await {
         Ok(body) => body,
         Err(error) => return error.response(),
@@ -721,6 +764,9 @@ async fn put_narinfo(
                 StatusCode::BAD_REQUEST,
                 "narinfo does not match the uploaded NAR\n",
             )
+        }
+        Ok(Err(PutError::Queue(QueueError::ReadOnly))) => {
+            text(StatusCode::FORBIDDEN, "cache writes disabled\n")
         }
         Ok(Err(PutError::Queue(QueueError::Conflict))) => text(
             StatusCode::CONFLICT,

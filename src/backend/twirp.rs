@@ -452,13 +452,20 @@ fn decode_failure(
             };
         }
         if !wire.code.is_empty() {
+            let code = TwirpCode::from_wire(&wire.code);
+            if rpc != Rpc::Lookup && code == TwirpCode::PermissionDenied {
+                return BackendError::WriteDenied;
+            }
             return BackendError::Twirp {
                 operation,
-                code: TwirpCode::from_wire(&wire.code),
+                code,
                 status,
                 retry_after,
             };
         }
+    }
+    if rpc != Rpc::Lookup && status == StatusCode::FORBIDDEN {
+        return BackendError::WriteDenied;
     }
     BackendError::HttpStatus {
         operation,
@@ -539,6 +546,60 @@ mod tests {
             aborted,
             BackendError::Twirp {
                 code: TwirpCode::Aborted,
+                ..
+            }
+        ));
+        assert!(matches!(
+            decode_failure(
+                Rpc::Create,
+                StatusCode::FORBIDDEN,
+                None,
+                br#"{"code":"permission_denied","msg":"forbidden"}"#,
+            ),
+            BackendError::WriteDenied
+        ));
+        assert!(matches!(
+            decode_failure(
+                Rpc::Finalize,
+                StatusCode::FORBIDDEN,
+                None,
+                br#"{"code":"permission_denied","msg":"scope is read-only"}"#,
+            ),
+            BackendError::WriteDenied
+        ));
+        assert!(matches!(
+            decode_failure(Rpc::Create, StatusCode::FORBIDDEN, None, b"Forbidden"),
+            BackendError::WriteDenied
+        ));
+        assert!(matches!(
+            decode_failure(
+                Rpc::Create,
+                StatusCode::UNAUTHORIZED,
+                None,
+                br#"{"code":"unauthenticated","msg":"token expired"}"#,
+            ),
+            BackendError::Twirp {
+                code: TwirpCode::Other,
+                status: StatusCode::UNAUTHORIZED,
+                ..
+            }
+        ));
+        assert!(matches!(
+            decode_failure(Rpc::Create, StatusCode::UNAUTHORIZED, None, b"Unauthorized"),
+            BackendError::HttpStatus {
+                status: StatusCode::UNAUTHORIZED,
+                ..
+            }
+        ));
+        assert!(matches!(
+            decode_failure(
+                Rpc::Lookup,
+                StatusCode::FORBIDDEN,
+                None,
+                br#"{"code":"permission_denied","msg":"forbidden"}"#,
+            ),
+            BackendError::Twirp {
+                code: TwirpCode::PermissionDenied,
                 ..
             }
         ));
