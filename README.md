@@ -25,8 +25,7 @@ Passive capture caches new `/nix/store` outputs that pull requests can read. Kee
 - Set `otel-endpoint` to enable optional OTLP tracing through the localhost proxy.
   Supply `otel-token` or `otel-headers` if your endpoint requires authentication.
   The action sends OTLP credentials to the daemon over stdin and keeps them out of `nix.conf` and `GITHUB_ENV`.
-- Run `gha-nix-cache trace-run` in a final job that depends on all traced jobs.
-  Pass `GITHUB_TOKEN` with `actions: read` and the `GHA_NIX_CACHE_OTEL_*` exporter settings.
+- Run `oslaboratory/gha.nix/actions/trace-run` pinned by commit SHA in a final job that depends on all traced jobs, with `actions: read` and `otel-endpoint` (plus `otel-token` or `otel-headers` when required).
 - Run `gha-nix-cache traceparent --step "<GitHub step name>"` with `GHA_NIX_CACHE_CHECK_RUN_ID` set to propagate the step's trace context.
 
-See the [setup inputs](action.yml) and [retention inputs](actions/retention/action.yml).
+See the [setup inputs](action.yml), [retention inputs](actions/retention/action.yml), and [trace-run inputs](actions/trace-run/action.yml).
