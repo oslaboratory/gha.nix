@@ -360,10 +360,8 @@ jobs:
       packages: read
     steps:
       - *checkout
-      - *nix-setup
-      - name: Emit workflow trace root and job spans
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-          GHA_NIX_CACHE_OTEL_ENDPOINT: ${{ vars.OTEL_ENDPOINT }}
-          GHA_NIX_CACHE_OTEL_TOKEN: ${{ secrets.OTEL_TOKEN }}
-        run: gha-nix-cache trace-run
+      - uses: ./actions/trace-run
+        with:
+          flake: .#gha-nix-cache
+          otel-endpoint: ${{ vars.OTEL_ENDPOINT }}
+          otel-token: ${{ secrets.OTEL_TOKEN }}

@@ -1,0 +1,63 @@
+name: nix-cache-trace-run
+description: >-
+  Export GitHub workflow traces, redacted job logs, and metrics via OTLP without
+  starting the Nix cache daemon. The workflow must grant actions: read permission.
+
+inputs:
+  otel-endpoint:
+    description: OTLP/HTTP base URL (e.g. https://otel.example.com).
+    required: true
+  otel-token:
+    description: Bearer token for the OTLP endpoint.
+    default: ""
+  otel-headers:
+    description: Extra OTLP HTTP headers as percent-encoded name=value pairs separated by commas.
+    default: ""
+  otel-service-namespace:
+    description: OpenTelemetry service.namespace. Defaults to the GitHub repository owner.
+    default: ""
+  otel-environment:
+    description: OpenTelemetry deployment.environment.name.
+    default: "ci"
+  otel-sample-rate:
+    description: Trace sampling ratio from 0.0 through 1.0.
+    default: "1.0"
+  no-logs:
+    description: Set to true to skip downloading and exporting GitHub job logs.
+    default: "false"
+  image:
+    description: >-
+      GHCR reference override whose artifact selection the caller controls;
+      provenance is still required from the action repository's main delivery workflow.
+    default: ""
+  flake:
+    description: >-
+      Optional flake installable to build when GHCR has no daemon manifest
+      or returns HTTP 403 for that manifest.
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - uses: $/actions/nix-setup
+      with:
+        provenance: "false"
+        image: ${{ inputs.image }}
+        flake: ${{ inputs.flake }}
+    - name: Export workflow telemetry
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ github.token }}
+        GHA_NIX_CACHE_OTEL_ENDPOINT: ${{ inputs.otel-endpoint }}
+        GHA_NIX_CACHE_OTEL_TOKEN: ${{ inputs.otel-token }}
+        GHA_NIX_CACHE_OTEL_HEADERS: ${{ inputs.otel-headers }}
+        GHA_NIX_CACHE_OTEL_SERVICE_NAMESPACE: ${{ inputs.otel-service-namespace }}
+        GHA_NIX_CACHE_OTEL_ENVIRONMENT: ${{ inputs.otel-environment }}
+        GHA_NIX_CACHE_OTEL_SAMPLE_RATE: ${{ inputs.otel-sample-rate }}
+        NO_LOGS: ${{ inputs.no-logs }}
+      run: |
+        args=()
+        if [[ "${NO_LOGS}" == "true" ]]; then
+          args+=(--no-logs)
+        fi
+        exec gha-nix-cache trace-run "${args[@]}"

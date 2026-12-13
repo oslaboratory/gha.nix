@@ -25,6 +25,9 @@ const CONFIG_BYTES: u64 = 1024 * 1024;
 const CONFIG_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 const CONFIG_LOCK_RETRY: Duration = Duration::from_millis(25);
 const SUDO_TIMEOUT: Duration = Duration::from_secs(15);
+// Cold runners immediately after nix-installer can take more than 15s to
+// restart nix-daemon.service while Determinate Nix finishes initial startup.
+const RESTART_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Deserialize, Serialize)]
 pub(super) struct Registration {
@@ -418,8 +421,12 @@ fn export_nix_config(config: &str) -> anyhow::Result<()> {
 }
 
 pub(super) async fn sudo(args: &[&str]) -> anyhow::Result<()> {
+    sudo_with_timeout(args, SUDO_TIMEOUT).await
+}
+
+async fn sudo_with_timeout(args: &[&str], deadline: Duration) -> anyhow::Result<()> {
     let status = timeout(
-        SUDO_TIMEOUT,
+        deadline,
         scrub_child_env(&mut Command::new("sudo"))
             .arg("-n")
             .args(args)
@@ -479,7 +486,7 @@ async fn restart_determinate() -> anyhow::Result<()> {
     } else {
         ["systemctl", "restart", "nix-daemon.service"].as_slice()
     };
-    sudo(args)
+    sudo_with_timeout(args, RESTART_TIMEOUT)
         .await
         .context("restarting Determinate Nix after a configuration change")
 }
