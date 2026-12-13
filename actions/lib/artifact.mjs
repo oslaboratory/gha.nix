@@ -90,17 +90,18 @@ function closureDescriptor(manifest, imageOverride) {
   const layers = Array.isArray(manifest.layers)
     ? manifest.layers.filter((layer) => layer?.annotations?.["build.lab.nix-closure"] === "1")
     : [];
-  const layer = layers[0];
+  if (layers.length !== 1) {
+    throw new Error("OCI manifest must contain one valid Nix closure layer");
+  }
+  const { annotations, digest, size } = layers[0];
   if (
-    layers.length !== 1 ||
-    typeof layer.digest !== "string" ||
-    !digestPattern.test(layer.digest) ||
-    !Number.isSafeInteger(layer.size) ||
-    layer.size <= 0
+    typeof digest !== "string" ||
+    !digestPattern.test(digest) ||
+    !Number.isSafeInteger(size) ||
+    size <= 0
   ) {
     throw new Error("OCI manifest must contain one valid Nix closure layer");
   }
-  const { annotations, digest, size } = layer;
   let root = annotations["build.lab.nix-store-path"];
   let narHash = annotations["build.lab.nix-nar-hash"];
   // An explicit image may name a release from before the annotation rename.
