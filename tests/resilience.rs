@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use gha_nix_cache::backend::{CacheClass, UploadOutcome};
-use gha_nix_cache::daemon::DaemonHandle;
 use gha_nix_cache::daemon::events::EventSourceKind;
+use gha_nix_cache::daemon::{CacheMode, DaemonHandle};
 use http_body_util::Full;
 use hyper::body::Incoming;
 use hyper::service::service_fn;
@@ -275,5 +275,270 @@ async fn post_step_does_not_control_a_daemon_it_did_not_start() {
         );
         control(&daemon).health().await.unwrap();
     }
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn read_mode_serves_substitutions_without_enrolling_uploads_or_sse() {
+    let service = MockCache::start().await;
+    let store = TestStore::new();
+    let cached = store.realize(HASH_A, "cached", b"served under cache-mode read");
+    let (_file, upload) = cached.upload(CacheClass::Durable);
+    let backend = service.backend();
+    assert!(matches!(
+        backend.upload(&upload).await.unwrap(),
+        UploadOutcome::Uploaded { .. }
+    ));
+
+    let mut config = store.config("read-mode");
+    config.cache_mode = CacheMode::Read;
+    config.passive_capture = true;
+    // Bind a Determinate SSE socket to confirm read mode does not subscribe to it.
+    let _sse = UnixListener::bind(&config.determinate_socket).unwrap();
+    let daemon = DaemonHandle::spawn(config, backend, store.path_info())
+        .await
+        .unwrap();
+    let control = control(&daemon);
+    let status = control.status().await.unwrap();
+    assert_eq!(status.cache_mode, CacheMode::Read);
+    assert_eq!(status.event_source, EventSourceKind::Disabled);
+    assert!(status.write_denied);
+
+    let http = http();
+    let base = daemon.base_url();
+    assert_eq!(
+        http.get(format!("{base}/nix-cache-info"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        http.get(format!("{base}/{HASH_A}.narinfo"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let nar = http
+        .get(format!("{base}/nar/{HASH_A}.nar.zst"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    assert_eq!(zstd::decode_all(nar.as_ref()).unwrap(), cached.nar);
+
+    let fresh = store.realize(HASH_B, "fresh", b"built locally under read mode");
+    let enqueue = control.enqueue(&[fresh.path.as_str()], None).await.unwrap();
+    assert_eq!(enqueue.queued, 0);
+    let put = http
+        .put(format!("{base}/nar/fresh.nar"))
+        .bearer_auth(daemon.token())
+        .body(fresh.nar.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put.status(), StatusCode::FORBIDDEN);
+
+    let report = control.drain(RPC_TIMEOUT).await.unwrap();
+    assert!(report.drained, "{report:?}");
+    assert_eq!(report.durable.uploaded, 0);
+    assert_eq!(report.durable.failed, 0);
+    assert_eq!(report.durable.skipped, 1);
+    assert_eq!(report.passive.enqueued, 0);
+    assert_eq!(report.passive.failed, 0);
+    // Only the initial pre-population CreateCacheEntry should exist.
+    let creates = service
+        .calls()
+        .into_iter()
+        .filter(|call| matches!(call, Call::Rpc { name, .. } if name == "CreateCacheEntry"))
+        .count();
+    assert_eq!(creates, 1);
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn none_mode_runs_otlp_only_without_backend_or_cache_routes() {
+    let otel_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let otel_addr = otel_listener.local_addr().unwrap();
+    let (seen_traces_tx, seen_traces_rx) = tokio::sync::oneshot::channel();
+    let seen_traces_tx = std::sync::Arc::new(std::sync::Mutex::new(Some(seen_traces_tx)));
+    let collector = tokio::spawn(async move {
+        while let Ok((stream, _)) = otel_listener.accept().await {
+            let seen_traces_tx = std::sync::Arc::clone(&seen_traces_tx);
+            tokio::spawn(async move {
+                let service = service_fn(move |request: Request<Incoming>| {
+                    let seen_traces_tx = std::sync::Arc::clone(&seen_traces_tx);
+                    async move {
+                        if request.uri().path() == "/v1/traces"
+                            && let Some(tx) = seen_traces_tx.lock().unwrap().take()
+                        {
+                            let _ = tx.send(());
+                        }
+                        Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(b"{}"))))
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await;
+            });
+        }
+    });
+
+    let store = TestStore::new();
+    let mut config = store.config("none-otel");
+    config.cache_mode = CacheMode::None;
+    config.passive_capture = true;
+    config.otel = Some(
+        gha_nix_cache::otel::OtelConfig::new(
+            &format!("http://{otel_addr}"),
+            None,
+            None,
+            "test",
+            "ci",
+            1.0,
+        )
+        .unwrap(),
+    );
+    let daemon = DaemonHandle::spawn(config, None, store.path_info())
+        .await
+        .unwrap();
+    let control = control(&daemon);
+    let status = control.status().await.unwrap();
+    assert_eq!(status.cache_mode, CacheMode::None);
+    assert_eq!(status.event_source, EventSourceKind::Disabled);
+    assert!(status.write_denied);
+
+    let http = http();
+    let base = daemon.base_url();
+    assert_eq!(
+        http.get(format!("{base}/nix-cache-info"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        http.get(format!("{base}/{HASH_A}.narinfo"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        http.put(format!("{base}/nar/none.nar"))
+            .bearer_auth(daemon.token())
+            .body(Bytes::from_static(b"data"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let trace_reply = http
+        .post(format!("{base}/v1/traces"))
+        .header("content-type", "application/json")
+        .body(r#"{"resourceSpans":[]}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(trace_reply.status(), StatusCode::OK);
+    timeout(RPC_TIMEOUT, seen_traces_rx).await.unwrap().unwrap();
+    daemon.shutdown().await.unwrap();
+    collector.abort();
+}
+
+#[tokio::test]
+async fn permission_denied_on_create_latches_read_only_and_skips_subsequent_uploads() {
+    let service = MockCache::start().await;
+    service.deny_all_creates_permission_denied();
+    let store = TestStore::new();
+    let a = store.realize(HASH_A, "first-denied", b"first built path");
+    let b = store.realize(HASH_B, "second-skipped", b"second built path");
+    let mut config = store.config("write-denied-latch");
+    config.upload_jobs = 1;
+    config.passive_capture = true;
+    let daemon = DaemonHandle::spawn(config, service.backend(), store.path_info())
+        .await
+        .unwrap();
+    let control = control(&daemon);
+
+    assert_eq!(
+        control
+            .enqueue(&[a.path.as_str()], None)
+            .await
+            .unwrap()
+            .queued,
+        1
+    );
+    let first = control.drain(RPC_TIMEOUT).await.unwrap();
+    assert!(first.drained, "{first:?}");
+    assert!(first.write_denied);
+    assert_eq!(first.durable.skipped, 1);
+    assert_eq!(first.durable.failed, 0);
+    assert_eq!(first.passive.enqueued, 0);
+
+    // Subsequent enqueue is rejected before spooling or contacting CacheService.
+    assert_eq!(
+        control
+            .enqueue(&[b.path.as_str()], None)
+            .await
+            .unwrap()
+            .queued,
+        0
+    );
+    let second = control.drain(RPC_TIMEOUT).await.unwrap();
+    assert!(second.drained, "{second:?}");
+    assert!(second.write_denied);
+    assert_eq!(second.durable.skipped, 2);
+    assert_eq!(second.durable.failed, 0);
+    assert_eq!(second.passive.enqueued, 0);
+    let creates = service
+        .calls()
+        .into_iter()
+        .filter(|call| matches!(call, Call::Rpc { name, .. } if name == "CreateCacheEntry"))
+        .count();
+    assert_eq!(creates, 1);
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn permission_denied_on_lookup_latches_read_denied_as_cache_miss() {
+    let service = MockCache::start().await;
+    service.deny_all_lookups_permission_denied();
+    let store = TestStore::new();
+    let daemon = DaemonHandle::spawn(
+        store.config("read-denied-latch"),
+        service.backend(),
+        store.path_info(),
+    )
+    .await
+    .unwrap();
+    let http = http();
+    let base = daemon.base_url();
+    for hash in [HASH_A, HASH_B] {
+        assert_eq!(
+            http.get(format!("{base}/{hash}.narinfo"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+    let lookups = service
+        .calls()
+        .into_iter()
+        .filter(|call| matches!(call, Call::Rpc { name, .. } if name == "GetCacheEntryDownloadURL"))
+        .count();
+    assert_eq!(lookups, 1);
     daemon.shutdown().await.unwrap();
 }

@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::ops::ControlFlow;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -54,6 +55,7 @@ struct Admission {
     capture: Capture,
     known_present_full: bool,
     closing: bool,
+    write_denied: bool,
 }
 
 impl Admission {
@@ -189,6 +191,8 @@ pub(super) enum Job {
 pub(super) enum QueueError {
     #[error("upload admission has closed")]
     Closed,
+    #[error("cache write access is disabled")]
+    ReadOnly,
     #[error("store hash tracking limit reached")]
     TrackingLimit,
     #[error("a different upload already owns this store path")]
@@ -205,21 +209,27 @@ pub(super) struct UploadQueue {
     capacity: Arc<Semaphore>,
     ledger: Arc<Ledger>,
     capture_requested: Notify,
+    write_denied: AtomicBool,
 }
 
 impl UploadQueue {
-    pub(super) fn new(capacity: usize, passive_capture: bool) -> (Self, mpsc::Receiver<Job>) {
+    pub(super) fn new(
+        capacity: usize,
+        passive_capture: bool,
+        writable: bool,
+    ) -> (Self, mpsc::Receiver<Job>) {
         let (tx, rx) = mpsc::channel(capacity);
         let admission = Admission {
             paths: HashMap::new(),
             counters: Counters::default(),
-            capture: if passive_capture {
+            capture: if passive_capture && writable {
                 Capture::Waiting
             } else {
                 Capture::Disabled
             },
             known_present_full: false,
             closing: false,
+            write_denied: !writable,
         };
         let queue = Self {
             tx,
@@ -229,8 +239,28 @@ impl UploadQueue {
                 changed: Notify::new(),
             }),
             capture_requested: Notify::new(),
+            write_denied: AtomicBool::new(!writable),
         };
         (queue, rx)
+    }
+
+    pub(super) fn is_write_denied(&self) -> bool {
+        self.write_denied.load(Relaxed)
+    }
+
+    /// Latch read-only mode after a cache write denial. Returns `true` only on
+    /// the first transition from writable to read-only.
+    pub(super) fn latch_write_denied(&self) -> bool {
+        let first = !self.write_denied.swap(true, Relaxed);
+        {
+            let mut book = lock_or_recover(&self.ledger.admission);
+            book.write_denied = true;
+            if book.capture == Capture::Waiting {
+                book.capture = Capture::Disabled;
+            }
+        }
+        self.ledger.changed.notify_waiters();
+        first
     }
 
     pub(super) async fn enqueue_paths(
@@ -238,6 +268,14 @@ impl UploadQueue {
         paths: Vec<StorePath>,
         parent: Option<TraceContext>,
     ) -> Result<usize, QueueError> {
+        if self.is_write_denied() {
+            if !paths.is_empty() {
+                lock_or_recover(&self.ledger.admission)
+                    .counters
+                    .record_skipped(CacheClass::Durable, paths.len() as u64);
+            }
+            return Ok(0);
+        }
         let mut queued = 0;
         for path in paths {
             queued += usize::from(self.enqueue_path(path, CacheClass::Durable, parent).await?);
@@ -252,11 +290,26 @@ impl UploadQueue {
         parent: Option<TraceContext>,
     ) -> Result<bool, QueueError> {
         let hash = path.hash();
-        if !lock_or_recover(&self.ledger.admission).check(class, hash, None)? {
-            return Ok(false);
+        {
+            let mut book = lock_or_recover(&self.ledger.admission);
+            if book.write_denied {
+                if class == CacheClass::Durable {
+                    book.counters.record_skipped(class, 1);
+                }
+                return Ok(false);
+            }
+            if !book.check(class, hash, None)? {
+                return Ok(false);
+            }
         }
         let (permit, capacity) = self.reserve().await?;
         let mut book = lock_or_recover(&self.ledger.admission);
+        if book.write_denied {
+            if class == CacheClass::Durable {
+                book.counters.record_skipped(class, 1);
+            }
+            return Ok(false);
+        }
         if !book.check(class, hash, None)? {
             return Ok(false);
         }
@@ -275,14 +328,20 @@ impl UploadQueue {
     ) -> Result<bool, PutError<E>> {
         let class = CacheClass::Durable;
         let replay = Some(replay);
-        if !lock_or_recover(&self.ledger.admission)
-            .check(class, hash, replay)
-            .map_err(PutError::Queue)?
         {
-            return Ok(false);
+            let book = lock_or_recover(&self.ledger.admission);
+            if book.write_denied {
+                return Err(PutError::Queue(QueueError::ReadOnly));
+            }
+            if !book.check(class, hash, replay).map_err(PutError::Queue)? {
+                return Ok(false);
+            }
         }
         let (permit, capacity) = self.reserve().await.map_err(PutError::Queue)?;
         let mut book = lock_or_recover(&self.ledger.admission);
+        if book.write_denied {
+            return Err(PutError::Queue(QueueError::ReadOnly));
+        }
         if !book.check(class, hash, replay).map_err(PutError::Queue)? {
             return Ok(false);
         }
@@ -293,7 +352,6 @@ impl UploadQueue {
         permit.send(Job::Prepared(Box::new(prepared), ticket));
         Ok(true)
     }
-
     async fn reserve(&self) -> Result<(mpsc::Permit<'_, Job>, OwnedSemaphorePermit), QueueError> {
         let permit = self.tx.reserve().await.map_err(|_| QueueError::Closed)?;
         // Channel capacity alone does not bound workers waiting on the write gate.
@@ -380,13 +438,20 @@ impl UploadQueue {
         &self,
         snapshot: Option<StoreSnapshot>,
         root: &std::path::Path,
-        backend: &GhaBackend,
+        backend: Option<&GhaBackend>,
         mut stop: watch::Receiver<bool>,
     ) {
-        let Some(snapshot) = snapshot else { return };
+        let (Some(snapshot), Some(backend)) = (snapshot, backend) else {
+            return;
+        };
         tokio::select! {
             () = stopping(&mut stop) => return,
             () = self.capture_requested.notified() => {}
+        }
+        if self.is_write_denied() {
+            lock_or_recover(&self.ledger.admission).capture = Capture::Finished;
+            self.ledger.changed.notify_waiters();
+            return;
         }
         let root = root.to_owned();
         let result = tokio::task::spawn_blocking(move || snapshot.delta(&root)).await;
@@ -421,6 +486,9 @@ impl UploadQueue {
             .into_iter()
             .filter(|path| path.name().strip_suffix(".drv").is_none())
         {
+            if self.is_write_denied() {
+                return false;
+            }
             let hash = path.hash();
             let admit = async {
                 let eligible = lock_or_recover(&self.ledger.admission).check(
@@ -568,6 +636,12 @@ async fn resolve_batch_path_info(
     tickets: Vec<Ticket>,
     mut stop: watch::Receiver<bool>,
 ) -> Finished {
+    if daemon.uploads.is_write_denied() {
+        for ticket in tickets {
+            ticket.finish(Outcome::Skipped);
+        }
+        return Finished::Upload;
+    }
     let parent = daemon.otel.job_context().map(|job| {
         let first = tickets[0].parent.unwrap_or(job);
         if tickets
@@ -665,6 +739,10 @@ async fn upload_path(
 ) {
     let PathJob { path, info, ticket } = job;
     let mut trace = UploadTrace::start(&daemon.otel, &ticket, path.name());
+    if daemon.uploads.is_write_denied() || ticket.passive_superseded() {
+        settle(ticket, Outcome::Skipped, trace);
+        return;
+    }
     let deadline = ticket.enqueued_at + MAX_DEFER_WINDOW;
     let Some((permit, reservation)) = reserve_encoding(daemon, slots, deadline, &mut stop).await
     else {
@@ -676,7 +754,7 @@ async fn upload_path(
         );
         return;
     };
-    if ticket.passive_superseded() {
+    if daemon.uploads.is_write_denied() || ticket.passive_superseded() {
         settle(ticket, Outcome::Skipped, trace);
         return;
     }
@@ -748,7 +826,8 @@ async fn reserve_encoding(
     deadline: Instant,
     stop: &mut watch::Receiver<bool>,
 ) -> Option<(OwnedSemaphorePermit, SpoolReservation)> {
-    let permit = writable_slot(&daemon.backend, &slots.encode_sem, deadline, stop).await?;
+    let backend = daemon.backend.as_deref()?;
+    let permit = writable_slot(backend, &slots.encode_sem, deadline, stop).await?;
     let reservation = tokio::select! {
         biased;
         () = stopping(stop) => return None,
@@ -775,6 +854,12 @@ async fn upload_prepared(
     queue_wait: QueueWait,
     mut trace: Option<&mut UploadTrace<'_>>,
 ) -> Outcome {
+    let Some(backend) = daemon.backend.as_deref() else {
+        return Outcome::Skipped;
+    };
+    if daemon.uploads.is_write_denied() {
+        return Outcome::Skipped;
+    }
     let hash = ticket.hash;
     let deadline = ticket.enqueued_at + MAX_DEFER_WINDOW;
     if let Some(signer) = &daemon.signer {
@@ -793,8 +878,10 @@ async fn upload_prepared(
     }
     let mut deferrals = 0_u32;
     loop {
-        let Some(slot) =
-            writable_slot(&daemon.backend, &slots.upload_sem, deadline, &mut stop).await
+        if daemon.uploads.is_write_denied() {
+            return Outcome::Skipped;
+        }
+        let Some(slot) = writable_slot(backend, &slots.upload_sem, deadline, &mut stop).await
         else {
             tracing::warn!(%hash, "upload did not obtain a writable slot");
             upload_log(
@@ -804,7 +891,7 @@ async fn upload_prepared(
             );
             return Outcome::Failed;
         };
-        if ticket.passive_superseded() {
+        if daemon.uploads.is_write_denied() || ticket.passive_superseded() {
             return Outcome::Skipped;
         }
         if matches!(queue_wait, QueueWait::UntilUpload) && deferrals == 0 {
@@ -813,7 +900,7 @@ async fn upload_prepared(
         let result = tokio::select! {
             biased;
             () = stopping(&mut stop) => return Outcome::Failed,
-            result = daemon.backend.upload(&request) => result,
+            result = backend.upload(&request) => result,
         };
         drop(slot);
         let outcome = record_attempt(daemon, &request, ticket, &result, trace.as_deref_mut());
@@ -880,7 +967,7 @@ fn record_attempt(
             ControlFlow::Break(Outcome::AlreadyPresent)
         }
         Ok(UploadOutcome::WriteDenied) => {
-            daemon.warn_write_denied();
+            daemon.latch_write_denied();
             upload_log(
                 trace.as_deref(),
                 Severity::Warn,
@@ -1027,7 +1114,7 @@ mod tests {
 
     #[tokio::test]
     async fn canceling_a_full_queue_reservation_never_claims_the_path() {
-        let (queue, mut rx) = UploadQueue::new(1, false);
+        let (queue, mut rx) = UploadQueue::new(1, false, true);
         let first = StorePath::parse("/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-first").unwrap();
         let second =
             StorePath::parse("/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-second").unwrap();
@@ -1065,7 +1152,7 @@ mod tests {
 
     #[tokio::test]
     async fn hook_admission_acknowledges_a_narinfo_put_without_claiming_its_nar() {
-        let (queue, _rx) = UploadQueue::new(2, false);
+        let (queue, _rx) = UploadQueue::new(2, false, true);
         let path = StorePath::parse("/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-hook").unwrap();
         let hash = path.hash();
         assert!(
@@ -1084,7 +1171,7 @@ mod tests {
 
     #[tokio::test]
     async fn served_hash_is_not_admitted_as_passive_delta() {
-        let (queue, _rx) = UploadQueue::new(1, true);
+        let (queue, _rx) = UploadQueue::new(1, true, true);
         let path = StorePath::parse("/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-served").unwrap();
         queue.record_served(path.hash());
         assert!(

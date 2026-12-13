@@ -27,6 +27,13 @@ inputs:
   state-file:
     description: Daemon state file path (port, token, pid).
     default: "/etc/nix/gha-nix-cache/state.json"
+  cache-mode:
+    description: >-
+      GitHub Actions cache access mode: read-write (or write), read,
+      write-only, or none. Empty auto-detects from the runner's
+      ACTIONS_CACHE_MODE environment variable and defaults to read-write.
+      Effective access is capped by ACTIONS_CACHE_MODE when set by the runner.
+    default: ""
   passive-retention-days:
     description: >-
       Delete passive cache entries not accessed within this many days. Zero

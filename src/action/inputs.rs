@@ -8,6 +8,7 @@ use anyhow::Context as _;
 use serde::{Deserialize, Serialize};
 
 use crate::backend::{BackendEnv, ENV_RESULTS_URL, ENV_RUNTIME_TOKEN, parse_http_base_url};
+use crate::daemon::CacheMode;
 use crate::daemon::state::DEFAULT_PATH;
 use crate::github::{append_workflow_file, env_value};
 use crate::otel::TraceContext;
@@ -17,10 +18,12 @@ use crate::passive_cleanup::DEFAULT_PASSIVE_RETENTION_DAYS;
 use crate::{ActionStartArgs, ActionStopArgs, DaemonSecrets};
 
 const DEFAULT_NIKS3_UPLOADS: NonZeroU32 = NonZeroU32::new(30).unwrap();
+const ENV_CACHE_MODE: &str = "ACTIONS_CACHE_MODE";
 
 pub(super) struct StartInputs {
     pub(super) state_file: PathBuf,
     pub(super) sign_key: Option<PathBuf>,
+    pub(super) cache_mode: CacheMode,
     pub(super) passive_retention_days: u64,
     pub(super) passive_cleanup: bool,
     pub(super) is_determinate: bool,
@@ -29,10 +32,19 @@ pub(super) struct StartInputs {
 }
 
 impl StartInputs {
+    pub(super) fn needs_daemon(&self) -> bool {
+        self.cache_mode != CacheMode::None || self.otel.is_some()
+    }
+
     pub(super) fn read(args: ActionStartArgs) -> anyhow::Result<(Self, DaemonSecrets)> {
-        let env = BackendEnv::from_env().with_context(|| {
-            format!("action-start requires {ENV_RUNTIME_TOKEN} and {ENV_RESULTS_URL}")
-        })?;
+        let cache_mode = resolve_cache_mode(args.cache_mode, env_value)?;
+        let backend_env = if cache_mode == CacheMode::None {
+            None
+        } else {
+            Some(BackendEnv::from_env().with_context(|| {
+                format!("action-start requires {ENV_RUNTIME_TOKEN} and {ENV_RESULTS_URL}")
+            })?)
+        };
         let state_file = args
             .state_file
             .or_else(|| env_path("INPUT_STATE-FILE"))
@@ -57,9 +69,27 @@ impl StartInputs {
             }
         });
         let secrets = DaemonSecrets {
-            results_url: env.results_url().to_string(),
-            runtime_token: env.runtime_token().to_owned(),
+            results_url: backend_env
+                .as_ref()
+                .map(|env| env.results_url().to_string()),
+            runtime_token: backend_env
+                .as_ref()
+                .map(|env| env.runtime_token().to_owned()),
             otel: otel.is_some().then_some(settings),
+        };
+        let passive_retention_days = if cache_mode.allows_write() {
+            setting(
+                args.passive_retention_days,
+                "INPUT_PASSIVE-RETENTION-DAYS",
+                DEFAULT_PASSIVE_RETENTION_DAYS,
+            )?
+        } else {
+            0
+        };
+        let passive_cleanup = if cache_mode.allows_write() {
+            setting(args.passive_cleanup, "INPUT_PASSIVE-CLEANUP", true)?
+        } else {
+            false
         };
         let inputs = Self {
             state_file,
@@ -67,18 +97,54 @@ impl StartInputs {
                 .sign_key
                 .or_else(|| env_path("INPUT_SIGN-KEY"))
                 .or_else(|| env_path("GHA_NIX_CACHE_SIGN_KEY")),
-            passive_retention_days: setting(
-                args.passive_retention_days,
-                "INPUT_PASSIVE-RETENTION-DAYS",
-                DEFAULT_PASSIVE_RETENTION_DAYS,
-            )?,
-            passive_cleanup: setting(args.passive_cleanup, "INPUT_PASSIVE-CLEANUP", true)?,
+            cache_mode,
+            passive_retention_days,
+            passive_cleanup,
             is_determinate: setting(None, "GHA_NIX_CACHE_DETERMINATE", false)?,
             niks3: niks3_config()?,
             otel,
         };
         Ok((inputs, secrets))
     }
+}
+
+fn resolve_cache_mode(
+    explicit: Option<CacheMode>,
+    get: impl Fn(&str) -> Option<String>,
+) -> anyhow::Result<CacheMode> {
+    let requested = match explicit {
+        Some(mode) => Some(mode),
+        None => match get("INPUT_CACHE-MODE").or_else(|| get("GHA_NIX_CACHE_MODE")) {
+            Some(raw) => Some(
+                raw.parse()
+                    .map_err(|_| anyhow::anyhow!("invalid cache-mode: {raw}"))?,
+            ),
+            None => None,
+        },
+    };
+    let runner = get(ENV_CACHE_MODE).and_then(|raw| {
+        CacheMode::parse_runner_env(&raw).or_else(|| {
+            tracing::warn!(
+                actions_cache_mode = %raw,
+                "unrecognized ACTIONS_CACHE_MODE; leaving cache access unrestricted"
+            );
+            None
+        })
+    });
+    let effective = requested
+        .unwrap_or(CacheMode::ReadWrite)
+        .intersect(runner.unwrap_or(CacheMode::ReadWrite));
+    if let (Some(requested), Some(runner)) = (requested, runner)
+        && effective != requested
+    {
+        tracing::info!(
+            requested = %requested,
+            actions_cache_mode = %runner,
+            effective = %effective,
+            "runner ACTIONS_CACHE_MODE restricted cache-mode"
+        );
+    }
+    Ok(effective)
 }
 
 pub(super) struct StartOtel {
@@ -107,7 +173,7 @@ impl StopOtel {
 }
 
 pub(super) struct StopInputs {
-    pub(super) state_file: PathBuf,
+    pub(super) state_file: Option<PathBuf>,
     pub(super) state_digest: Option<String>,
     pub(super) process_identity: Option<String>,
     pub(super) passive_cleanup_days: anyhow::Result<Option<u64>>,
@@ -117,12 +183,22 @@ pub(super) struct StopInputs {
 
 impl StopInputs {
     pub(super) fn read(args: &ActionStopArgs) -> Option<Self> {
-        let state_file = env_path("STATE_state_file")?;
+        let state_file = env_path("STATE_state_file");
+        let has_registration = env_value("STATE_nix_registration").is_some();
+        let has_delta = env_value("STATE_niks3_delta").is_some();
+        if state_file.is_none() && !has_registration && !has_delta {
+            return None;
+        }
+        let passive_cleanup_days = if state_file.is_some() {
+            cleanup_days(args.passive_cleanup, args.passive_retention_days)
+        } else {
+            Ok(None)
+        };
         Some(Self {
             state_file,
             state_digest: env_value("STATE_state_digest"),
             process_identity: env_value("STATE_process_identity"),
-            passive_cleanup_days: cleanup_days(args.passive_cleanup, args.passive_retention_days),
+            passive_cleanup_days,
             niks3: DeltaRun::read(),
             otel: StopOtel::read(),
         })
@@ -246,4 +322,74 @@ pub(super) fn workflow_path(path: &Path) -> anyhow::Result<&str> {
         "workflow path must fit on one line"
     );
     Ok(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::{CacheMode, ENV_CACHE_MODE, resolve_cache_mode};
+
+    fn lookup(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let map: HashMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        move |key| map.get(key).cloned()
+    }
+
+    #[test]
+    fn auto_detects_actions_cache_mode_and_caps_explicit_requests() {
+        assert_eq!(
+            resolve_cache_mode(None, lookup(&[])).unwrap(),
+            CacheMode::ReadWrite
+        );
+        assert_eq!(
+            resolve_cache_mode(None, lookup(&[(ENV_CACHE_MODE, "read")])).unwrap(),
+            CacheMode::Read
+        );
+        assert_eq!(
+            resolve_cache_mode(None, lookup(&[(ENV_CACHE_MODE, "none")])).unwrap(),
+            CacheMode::None
+        );
+        assert_eq!(
+            resolve_cache_mode(None, lookup(&[(ENV_CACHE_MODE, "write-only")])).unwrap(),
+            CacheMode::WriteOnly
+        );
+        assert_eq!(
+            resolve_cache_mode(None, lookup(&[(ENV_CACHE_MODE, "write")])).unwrap(),
+            CacheMode::ReadWrite
+        );
+        // Unknown runner value falls back permissively like @actions/cache 6.2.0.
+        assert_eq!(
+            resolve_cache_mode(None, lookup(&[(ENV_CACHE_MODE, "future")])).unwrap(),
+            CacheMode::ReadWrite
+        );
+        // Client can restrict below runner mode, but cannot widen above it.
+        assert_eq!(
+            resolve_cache_mode(
+                None,
+                lookup(&[("INPUT_CACHE-MODE", "read"), (ENV_CACHE_MODE, "write")]),
+            )
+            .unwrap(),
+            CacheMode::Read
+        );
+        assert_eq!(
+            resolve_cache_mode(
+                Some(CacheMode::ReadWrite),
+                lookup(&[(ENV_CACHE_MODE, "read")]),
+            )
+            .unwrap(),
+            CacheMode::Read
+        );
+        assert_eq!(
+            resolve_cache_mode(
+                Some(CacheMode::Read),
+                lookup(&[(ENV_CACHE_MODE, "write-only")]),
+            )
+            .unwrap(),
+            CacheMode::None
+        );
+        assert!(resolve_cache_mode(None, lookup(&[("INPUT_CACHE-MODE", "bogus")])).is_err());
+    }
 }

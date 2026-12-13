@@ -43,6 +43,12 @@ impl Counters {
         }
     }
 
+    pub(super) fn record_skipped(&mut self, class: CacheClass, count: u64) {
+        let tier = self.tier(class);
+        tier.enqueued += count;
+        tier.skipped += count;
+    }
+
     pub(super) fn capture_failed(&mut self) {
         self.passive.failed += 1;
     }

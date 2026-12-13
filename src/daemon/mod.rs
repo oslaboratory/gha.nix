@@ -30,10 +30,11 @@ use tokio::sync::{Semaphore, mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, MissedTickBehavior, interval_at};
 
-use crate::backend::{CacheClass, GhaBackend};
+use crate::backend::{BackendServiceMetrics, CacheClass, GhaBackend};
 use crate::nar::{NarInfo, STORE_DIR, StorePath, StoreSnapshot};
 use crate::otel::OtelHandle;
 
+pub use self::config::CacheMode;
 use self::config::DaemonConfig;
 use self::events::{EventSource, EventSourceKind};
 use self::metrics::Metrics;
@@ -41,7 +42,6 @@ use self::path_info::{PathInfo, PathInfoError, PathInfoSource};
 use self::report::DaemonReport;
 use self::spool::{Reclaimer, SpoolDirectory, SpoolMap};
 use self::upload::{Job, UploadQueue};
-
 const SHUTDOWN_DRAIN: Duration = Duration::from_secs(10);
 const MAX_QUEUE_CAPACITY: usize = 65_536;
 const MAX_PARALLEL_JOBS: usize = 64;
@@ -51,7 +51,7 @@ const OTEL_FLUSH_BUDGET: Duration = Duration::from_secs(3);
 
 struct Daemon {
     config: DaemonConfig,
-    backend: Arc<GhaBackend>,
+    backend: Option<Arc<GhaBackend>>,
     path_info: Arc<dyn PathInfoSource>,
     path_info_slot: Semaphore,
     cache_info: Bytes,
@@ -66,7 +66,7 @@ struct Daemon {
     metrics: Arc<Metrics>,
     otel: OtelHandle,
     shutdown: watch::Sender<bool>,
-    write_denied_warned: AtomicBool,
+    read_denied: AtomicBool,
 }
 
 impl Daemon {
@@ -76,12 +76,23 @@ impl Daemon {
         self.shutdown.send_replace(true);
     }
 
-    fn warn_write_denied(&self) {
-        if !self.write_denied_warned.swap(true, Relaxed) {
-            tracing::warn!("cache service denied write access");
+    fn latch_write_denied(&self) {
+        if self.uploads.latch_write_denied() {
+            tracing::warn!("cache service denied write access; latching read-only mode");
         }
     }
 
+    fn latch_read_denied(&self) {
+        if !self.read_denied.swap(true, Relaxed) {
+            tracing::warn!("cache service denied read access; skipping remaining cache lookups");
+        }
+    }
+
+    fn is_read_denied(&self) -> bool {
+        !self.config.cache_mode.allows_read()
+            || self.backend.is_none()
+            || self.read_denied.load(Relaxed)
+    }
     async fn query_paths(
         &self,
         paths: &[StorePath],
@@ -97,14 +108,18 @@ impl Daemon {
     async fn report(&self) -> io::Result<DaemonReport> {
         let hook_failures = state::count_hook_failures(&self.config.state_file).await?;
         let (durable, passive, drained) = self.uploads.snapshot();
+        let service_metrics = self
+            .backend
+            .as_deref()
+            .map_or_else(BackendServiceMetrics::default, GhaBackend::service_metrics);
         Ok(DaemonReport {
             durable,
             passive,
             drained,
             event_source: self.event_source,
-            metrics: self
-                .metrics
-                .snapshot(self.backend.service_metrics(), hook_failures),
+            cache_mode: self.config.cache_mode,
+            write_denied: self.uploads.is_write_denied(),
+            metrics: self.metrics.snapshot(service_metrics, hook_failures),
         })
     }
 
@@ -197,7 +212,7 @@ pub(crate) fn signing_public_key(path: &Path) -> anyhow::Result<String> {
 /// Returns startup, listener, or shutdown failures. Work item failures go in the report.
 pub async fn run(
     config: DaemonConfig,
-    backend: Arc<GhaBackend>,
+    backend: Option<Arc<GhaBackend>>,
     path_info: Arc<dyn PathInfoSource>,
 ) -> anyhow::Result<()> {
     let mut terminate = signal(SignalKind::terminate()).context("installing SIGTERM handler")?;
@@ -226,12 +241,11 @@ impl DaemonHandle {
     /// Returns configuration, store snapshot, listener, or discovery-state errors.
     pub async fn spawn(
         config: DaemonConfig,
-        backend: Arc<GhaBackend>,
+        backend: impl Into<Option<Arc<GhaBackend>>>,
         path_info: Arc<dyn PathInfoSource>,
     ) -> anyhow::Result<Self> {
-        start(config, backend, path_info).await
+        start(config, backend.into(), path_info).await
     }
-
     #[must_use]
     pub fn port(&self) -> u16 {
         self.port
@@ -264,14 +278,15 @@ impl Drop for DaemonHandle {
     }
 }
 
-async fn start(
-    config: DaemonConfig,
-    backend: Arc<GhaBackend>,
-    path_info: Arc<dyn PathInfoSource>,
-) -> anyhow::Result<DaemonHandle> {
+fn validate_config(config: &DaemonConfig, has_backend: bool) -> anyhow::Result<()> {
     ensure!(
         config.bind_addr.ip() == IpAddr::V4(Ipv4Addr::LOCALHOST),
         "daemon must bind to 127.0.0.1"
+    );
+    ensure!(
+        config.cache_mode == CacheMode::None || has_backend,
+        "cache mode {} requires a cache backend",
+        config.cache_mode
     );
     ensure!(
         (1..=MAX_QUEUE_CAPACITY).contains(&config.queue_capacity),
@@ -285,7 +300,18 @@ async fn start(
         (1..=MAX_PARALLEL_JOBS).contains(&config.upload_jobs),
         "upload jobs is outside the supported range"
     );
+    Ok(())
+}
 
+async fn start(
+    config: DaemonConfig,
+    backend: Option<Arc<GhaBackend>>,
+    path_info: Arc<dyn PathInfoSource>,
+) -> anyhow::Result<DaemonHandle> {
+    validate_config(&config, backend.is_some())?;
+
+    let writable = config.cache_mode.allows_write() && backend.is_some();
+    let passive_capture = config.passive_capture && writable;
     let addr = config.bind_addr;
     let listener = TcpListener::bind(addr)
         .await
@@ -294,9 +320,9 @@ async fn start(
     tokio::fs::create_dir_all(&config.spool_dir)
         .await
         .context("creating spool directory")?;
-    let key_path = config.sign_key_path.clone();
-    let socket = config.determinate_socket.clone();
-    let store = config.passive_capture.then(|| config.store_root.clone());
+    let key_path = writable.then(|| config.sign_key_path.clone()).flatten();
+    let socket = writable.then(|| config.determinate_socket.clone());
+    let store = passive_capture.then(|| config.store_root.clone());
     let (signer, snapshot, source) = tokio::task::spawn_blocking(move || {
         let signer = key_path
             .as_deref()
@@ -308,7 +334,10 @@ async fn start(
             .map(StoreSnapshot::capture)
             .transpose()
             .context("capturing startup store paths")?;
-        Ok::<_, anyhow::Error>((signer, snapshot, events::detect(&socket)))
+        let source = socket
+            .as_deref()
+            .map_or(EventSource::Disabled, events::detect);
+        Ok::<_, anyhow::Error>((signer, snapshot, source))
     })
     .await
     .context("daemon startup task")??;
@@ -334,7 +363,7 @@ async fn start(
         "StoreDir: {STORE_DIR}\nWantMassQuery: 1\nPriority: {}\n",
         config.priority
     ));
-    let (uploads, jobs) = UploadQueue::new(config.queue_capacity, config.passive_capture);
+    let (uploads, jobs) = UploadQueue::new(config.queue_capacity, passive_capture, writable);
     let (spool_dir, reclaimer) = SpoolDirectory::new(
         config.spool_dir.clone(),
         config.queue_capacity + config.encode_jobs + server::MAX_CONNECTIONS,
@@ -357,9 +386,14 @@ async fn start(
         metrics: Arc::new(Metrics::default()),
         otel,
         shutdown: shutdown.clone(),
-        write_denied_warned: AtomicBool::new(false),
+        read_denied: AtomicBool::new(false),
     });
-    tracing::info!(port, event_source = %daemon.event_source, "cache daemon ready");
+    tracing::info!(
+        port,
+        cache_mode = %daemon.config.cache_mode,
+        event_source = %daemon.event_source,
+        "cache daemon ready"
+    );
     let task = tokio::spawn(supervise(
         daemon, listener, jobs, snapshot, source, reclaimer,
     ));
@@ -414,7 +448,7 @@ async fn service(
         daemon.uploads.capture(
             snapshot,
             &daemon.config.store_root,
-            &daemon.backend,
+            daemon.backend.as_deref(),
             stopped,
         ),
         events::run(source, &daemon.uploads, daemon.shutdown.subscribe()),

@@ -20,6 +20,7 @@ use clap::{ArgAction, Args, Parser, Subcommand};
 use serde::{Deserialize, Serialize};
 
 use crate::backend::{BackendEnv, GhaBackend};
+pub use crate::daemon::CacheMode;
 use crate::daemon::config::DaemonConfig;
 use crate::daemon::control::Control;
 use crate::daemon::path_info::NixPathInfo;
@@ -33,8 +34,10 @@ const DAEMON_SECRETS_LIMIT: u64 = 1024 * 1024;
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct DaemonSecrets {
-    results_url: String,
-    runtime_token: String,
+    #[serde(default)]
+    results_url: Option<String>,
+    #[serde(default)]
+    runtime_token: Option<String>,
     otel: Option<OtelArgs>,
 }
 
@@ -124,6 +127,9 @@ pub struct DaemonArgs {
         default_missing_value = "true"
     )]
     passive_cache: Option<bool>,
+    /// Effective GitHub Actions cache access mode.
+    #[arg(long, env = "GHA_NIX_CACHE_MODE")]
+    cache_mode: Option<CacheMode>,
     /// Read one JSON object with cache credentials and OTLP settings, then EOF.
     #[arg(long)]
     secrets_from_stdin: bool,
@@ -133,14 +139,29 @@ pub struct DaemonArgs {
 
 impl DaemonArgs {
     async fn serve(self) -> anyhow::Result<()> {
-        let (env, otel) = if self.secrets_from_stdin {
+        let cache_mode = self.cache_mode.unwrap_or_default();
+        let (backend, otel) = if self.secrets_from_stdin {
             let secrets = tokio::task::spawn_blocking(DaemonSecrets::read_stdin).await??;
-            (
-                BackendEnv::new(&secrets.results_url, secrets.runtime_token)?,
-                secrets.otel.unwrap_or_default().config()?,
-            )
+            let backend = if cache_mode == CacheMode::None {
+                None
+            } else {
+                let results_url = secrets
+                    .results_url
+                    .ok_or_else(|| anyhow::anyhow!("daemon secrets missing results_url"))?;
+                let runtime_token = secrets
+                    .runtime_token
+                    .ok_or_else(|| anyhow::anyhow!("daemon secrets missing runtime_token"))?;
+                let env = BackendEnv::new(&results_url, runtime_token)?;
+                Some(Arc::new(GhaBackend::new(&env)?))
+            };
+            (backend, secrets.otel.unwrap_or_default().config()?)
         } else {
-            (BackendEnv::from_env()?, self.otel.with_env()?.config()?)
+            let backend = if cache_mode == CacheMode::None {
+                None
+            } else {
+                Some(Arc::new(GhaBackend::new(&BackendEnv::from_env()?)?))
+            };
+            (backend, self.otel.with_env()?.config()?)
         };
         let defaults = DaemonConfig::default();
         let config = DaemonConfig {
@@ -153,10 +174,10 @@ impl DaemonArgs {
             sign_key_path: self.sign_key,
             priority: self.priority.unwrap_or(defaults.priority),
             passive_capture: self.passive_cache.unwrap_or(defaults.passive_capture),
+            cache_mode,
             otel,
             ..defaults
         };
-        let backend = Arc::new(GhaBackend::new(&env)?);
         daemon::run(config, backend, Arc::new(NixPathInfo)).await
     }
 }
@@ -182,6 +203,9 @@ pub struct ActionStartArgs {
     /// Delete expired passive entries in the post step.
     #[arg(long, action = ArgAction::Set, num_args = 0..=1, default_missing_value = "true")]
     passive_cleanup: Option<bool>,
+    /// Effective GitHub Actions cache access mode (read-write, write, read, write-only, none).
+    #[arg(long)]
+    cache_mode: Option<CacheMode>,
     #[command(flatten)]
     otel: OtelArgs,
 }

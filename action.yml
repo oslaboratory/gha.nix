@@ -55,10 +55,18 @@ inputs:
   niks3-max-concurrent-uploads:
     description: Maximum concurrent NAR uploads for niks3.
     default: "30"
+  cache-mode:
+    description: >-
+      GitHub Actions cache access mode: read-write (or write), read,
+      write-only, or none. Empty auto-detects from the runner's
+      ACTIONS_CACHE_MODE environment variable and defaults to read-write.
+      Effective access is capped by ACTIONS_CACHE_MODE when set by the runner.
+    default: ""
   passive-retention-days:
     description: >-
       Retention window for passively captured GitHub cache entries; 0 disables
-      capture and cleanup. Forced to 0 for fork pull requests.
+      capture and cleanup. Forced to 0 for fork pull requests and read-only or
+      disabled cache modes.
     default: "2"
   passive-cleanup:
     description: >-
@@ -137,6 +145,7 @@ runs:
         daemon-path: ${{ steps.nix-setup.outputs.daemon-path }}
         sign-key: ${{ inputs.sign-key }}
         state-file: ${{ inputs.state-file }}
+        cache-mode: ${{ inputs.cache-mode }}
         passive-retention-days: >-
           ${{ (github.event_name == 'pull_request' || github.event_name == 'pull_request_target')
           && github.event.pull_request.head.repo.full_name != github.repository
