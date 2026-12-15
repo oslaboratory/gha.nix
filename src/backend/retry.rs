@@ -159,6 +159,19 @@ pub fn classify_reqwest_error(error: &reqwest::Error) -> ErrorClass {
                 .map(|inner| inner as &(dyn std::error::Error + 'static));
             continue;
         }
+        if let Some(error) = source.downcast_ref::<h2::Error>()
+            && error.is_remote()
+            && matches!(
+                error.reason(),
+                Some(
+                    h2::Reason::NO_ERROR
+                        | h2::Reason::REFUSED_STREAM
+                        | h2::Reason::ENHANCE_YOUR_CALM
+                )
+            )
+        {
+            interrupted = true;
+        }
         if let Some(error) = source.downcast_ref::<hyper::Error>() {
             if error.is_user() {
                 return ErrorClass::Fatal;

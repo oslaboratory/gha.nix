@@ -26,7 +26,7 @@ use super::{Daemon, class_name, stopping};
 const MAX_TRACKED_HASHES: usize = 1_000_000;
 const MAX_DEFERRALS: u32 = 32;
 const MAX_DEFER_WINDOW: Duration = Duration::from_mins(15);
-
+const DELTA_LOOKUP_CONCURRENCY: usize = 16;
 type ReplayKey = [u8; 32];
 
 #[derive(Clone, Copy)]
@@ -438,7 +438,7 @@ impl UploadQueue {
         &self,
         snapshot: Option<StoreSnapshot>,
         root: &std::path::Path,
-        backend: Option<&GhaBackend>,
+        backend: Option<&Arc<GhaBackend>>,
         mut stop: watch::Receiver<bool>,
     ) {
         let (Some(snapshot), Some(backend)) = (snapshot, backend) else {
@@ -479,9 +479,10 @@ impl UploadQueue {
     async fn enqueue_delta(
         &self,
         paths: Vec<StorePath>,
-        backend: &GhaBackend,
+        backend: &Arc<GhaBackend>,
         stop: &mut watch::Receiver<bool>,
     ) -> bool {
+        let mut candidates = Vec::new();
         for path in paths
             .into_iter()
             .filter(|path| path.name().strip_suffix(".drv").is_none())
@@ -490,29 +491,81 @@ impl UploadQueue {
                 return false;
             }
             let hash = path.hash();
-            let admit = async {
-                let eligible = lock_or_recover(&self.ledger.admission).check(
-                    CacheClass::Passive,
-                    hash,
-                    None,
-                )?;
-                if eligible && backend.lookup(hash).await?.is_none() {
-                    self.enqueue_path(path, CacheClass::Passive, None).await?;
+            match lock_or_recover(&self.ledger.admission).check(CacheClass::Passive, hash, None) {
+                Ok(true) => candidates.push(path),
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::warn!(%hash, %error, "passive store delta admission stopped");
+                    return true;
                 }
-                Ok::<_, anyhow::Error>(())
-            };
-            let result = tokio::select! {
+            }
+        }
+        let mut iter = candidates.into_iter();
+        let mut checks = JoinSet::new();
+        for path in iter.by_ref().take(DELTA_LOOKUP_CONCURRENCY) {
+            spawn_delta_check(&mut checks, backend, path);
+        }
+        while !checks.is_empty() {
+            let completed = tokio::select! {
                 biased;
-                () = stopping(stop) => return true,
-                result = admit => result,
+                () = stopping(stop) => {
+                    checks.shutdown().await;
+                    return true;
+                }
+                completed = checks.join_next() => completed,
             };
-            if let Err(error) = result {
-                tracing::warn!(%hash, %error, "passive store delta admission stopped");
-                return true;
+            let Some(completed) = completed else { break };
+            let (path, exists) = match completed {
+                Ok(result) => result,
+                Err(error) => {
+                    tracing::warn!(%error, "passive delta lookup task failed");
+                    checks.shutdown().await;
+                    return true;
+                }
+            };
+            if let Some(next) = iter.next() {
+                spawn_delta_check(&mut checks, backend, next);
+            }
+            let hash = path.hash();
+            match exists {
+                Ok(true) => {}
+                Ok(false) => {
+                    let enqueue = tokio::select! {
+                        biased;
+                        () = stopping(stop) => {
+                            checks.shutdown().await;
+                            return true;
+                        }
+                        result = self.enqueue_path(path, CacheClass::Passive, None) => result,
+                    };
+                    if let Err(error) = enqueue {
+                        tracing::warn!(%hash, %error, "passive store delta admission stopped");
+                        checks.shutdown().await;
+                        return true;
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(%hash, %error, "passive store delta admission stopped");
+                    checks.shutdown().await;
+                    return true;
+                }
             }
         }
         false
     }
+}
+
+fn spawn_delta_check(
+    checks: &mut JoinSet<(StorePath, Result<bool, BackendError>)>,
+    backend: &Arc<GhaBackend>,
+    path: StorePath,
+) {
+    let backend = Arc::clone(backend);
+    checks.spawn(async move {
+        let hash = path.hash();
+        let exists = backend.exists(hash).await;
+        (path, exists)
+    });
 }
 
 struct Slots {
@@ -743,8 +796,9 @@ async fn upload_path(
         settle(ticket, Outcome::Skipped, trace);
         return;
     }
-    let deadline = ticket.enqueued_at + MAX_DEFER_WINDOW;
-    let Some((permit, reservation)) = reserve_encoding(daemon, slots, deadline, &mut stop).await
+    let expected_raw_bytes = info.nar_size;
+    let Some((permit, reservation)) =
+        reserve_encoding(daemon, slots, expected_raw_bytes, &mut stop).await
     else {
         tracing::warn!(hash = %ticket.hash, "NAR encoding did not obtain capacity");
         upload_log(
@@ -764,7 +818,13 @@ async fn upload_path(
     let encode_stop = stop.clone();
     let result = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        spool::encode_store_path(reservation, hash.as_str(), &source, &encode_stop)
+        spool::encode_store_path(
+            reservation,
+            hash.as_str(),
+            &source,
+            expected_raw_bytes,
+            &encode_stop,
+        )
     })
     .await;
     let nar = match result {
@@ -823,15 +883,19 @@ async fn upload_path(
 async fn reserve_encoding(
     daemon: &Daemon,
     slots: &Slots,
-    deadline: Instant,
+    expected_raw_bytes: u64,
     stop: &mut watch::Receiver<bool>,
 ) -> Option<(OwnedSemaphorePermit, SpoolReservation)> {
     let backend = daemon.backend.as_deref()?;
-    let permit = writable_slot(backend, &slots.encode_sem, deadline, stop).await?;
+    let mut defer_deadline = None;
+    let permit = writable_slot(backend, &slots.encode_sem, &mut defer_deadline, stop).await?;
+    let deadline = Instant::now() + MAX_DEFER_WINDOW;
     let reservation = tokio::select! {
         biased;
         () = stopping(stop) => return None,
-        result = timeout_at(deadline, daemon.spool_dir.reserve()) => result.ok().flatten()?,
+        result = timeout_at(deadline, daemon.spool_dir.reserve_for_raw(expected_raw_bytes)) => {
+            result.ok().flatten()?
+        }
     };
     Some((permit, reservation))
 }
@@ -861,7 +925,6 @@ async fn upload_prepared(
         return Outcome::Skipped;
     }
     let hash = ticket.hash;
-    let deadline = ticket.enqueued_at + MAX_DEFER_WINDOW;
     if let Some(signer) = &daemon.signer {
         signer.sign(&mut prepared.narinfo);
     }
@@ -870,18 +933,20 @@ async fn upload_prepared(
         hash,
         class: ticket.class,
         zstd_len: prepared.file.byte_len(),
-        file: prepared.file.path().to_owned(),
+        payload: prepared.file.to_upload_payload(),
     };
     if let Some(trace) = trace.as_deref_mut() {
         trace.raw_bytes = request.narinfo.nar_size;
         trace.zstd_bytes = request.zstd_len;
     }
     let mut deferrals = 0_u32;
+    let mut defer_deadline = None;
     loop {
         if daemon.uploads.is_write_denied() {
             return Outcome::Skipped;
         }
-        let Some(slot) = writable_slot(backend, &slots.upload_sem, deadline, &mut stop).await
+        let Some(slot) =
+            writable_slot(backend, &slots.upload_sem, &mut defer_deadline, &mut stop).await
         else {
             tracing::warn!(%hash, "upload did not obtain a writable slot");
             upload_log(
@@ -908,10 +973,12 @@ async fn upload_prepared(
             ControlFlow::Continue(retry_after) => retry_after,
             ControlFlow::Break(outcome) => return outcome,
         };
+        let now = Instant::now();
+        let deadline = *defer_deadline.get_or_insert_with(|| now + MAX_DEFER_WINDOW);
         let floor = retry_after.unwrap_or(DEFAULT_COOLDOWN);
         let backoff = Duration::from_millis(10).saturating_mul(1 << deferrals.min(10));
         let delay = floor.max(backoff);
-        let wake = Instant::now().checked_add(delay).unwrap_or(deadline);
+        let wake = now.checked_add(delay).unwrap_or(deadline);
         if deferrals == MAX_DEFERRALS || wake >= deadline {
             tracing::warn!(%hash, "upload exhausted its rate-limit deferral budget");
             upload_log(
@@ -963,7 +1030,7 @@ fn record_attempt(
             }
             // The backend confirmed the key, not this client's metadata. The next
             // lookup must read the metadata that won the reservation.
-            daemon.cache.invalidate_miss(hash);
+            daemon.cache.invalidate_remote(hash);
             ControlFlow::Break(Outcome::AlreadyPresent)
         }
         Ok(UploadOutcome::WriteDenied) => {
@@ -1080,29 +1147,35 @@ fn settle(ticket: Ticket, outcome: Outcome, mut trace: Option<UploadTrace<'_>>) 
 async fn writable_slot(
     backend: &GhaBackend,
     semaphore: &Arc<Semaphore>,
-    deadline: Instant,
+    defer_deadline: &mut Option<Instant>,
     stop: &mut watch::Receiver<bool>,
 ) -> Option<OwnedSemaphorePermit> {
-    let acquire = async {
-        loop {
-            if let Some(not_before) = backend.write_gate_until().filter(|at| *at > Instant::now()) {
-                sleep_until(not_before).await;
-                continue;
+    loop {
+        let now = Instant::now();
+        if let Some(not_before) = backend.write_gate_until().filter(|at| *at > now) {
+            let deadline = *defer_deadline.get_or_insert_with(|| now + MAX_DEFER_WINDOW);
+            if not_before >= deadline {
+                return None;
             }
-            let permit = Arc::clone(semaphore).acquire_owned().await.ok()?;
-            if backend
-                .write_gate_until()
-                .is_none_or(|at| at <= Instant::now())
-            {
-                return Some(permit);
+            tokio::select! {
+                biased;
+                () = stopping(stop) => return None,
+                () = sleep_until(not_before) => {}
             }
-            drop(permit);
+            continue;
         }
-    };
-    tokio::select! {
-        biased;
-        () = stopping(stop) => None,
-        result = timeout_at(deadline, acquire) => result.ok().flatten(),
+        let permit = tokio::select! {
+            biased;
+            () = stopping(stop) => return None,
+            permit = Arc::clone(semaphore).acquire_owned() => permit.ok()?,
+        };
+        if backend
+            .write_gate_until()
+            .is_none_or(|at| at <= Instant::now())
+        {
+            return Some(permit);
+        }
+        drop(permit);
     }
 }
 
@@ -1181,5 +1254,27 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(queue.snapshot().1.pending, 0);
+    }
+
+    #[tokio::test]
+    async fn writable_slot_waits_for_semaphore_without_tripping_defer_deadline() {
+        use std::sync::Arc;
+        use tokio::sync::{Semaphore, watch};
+
+        let env =
+            crate::backend::BackendEnv::new("http://127.0.0.1:1/", "token".to_owned()).unwrap();
+        let backend = crate::backend::GhaBackend::new(&env).unwrap();
+        let sem = Arc::new(Semaphore::new(1));
+        let held = Arc::clone(&sem).acquire_owned().await.unwrap();
+        let (_tx, mut stop) = watch::channel(false);
+        let mut defer_deadline = Some(Instant::now() - Duration::from_secs(1));
+        let waiter = tokio::spawn(async move {
+            super::writable_slot(&backend, &sem, &mut defer_deadline, &mut stop)
+                .await
+                .is_some()
+        });
+        tokio::task::yield_now().await;
+        drop(held);
+        assert!(waiter.await.unwrap());
     }
 }

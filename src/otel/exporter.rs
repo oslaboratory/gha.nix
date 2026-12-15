@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::process::Command;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit, mpsc, watch};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{MissedTickBehavior, interval, timeout};
 use url::Url;
 
@@ -32,13 +32,14 @@ use crate::github::{PRODUCT_USER_AGENT, env_value};
 
 use super::context::{RunIds, TraceContext, check_run_id, job_name};
 use super::model::{
-    KeyValue, LogRecord, SERVICE_NAME, SpanRecord, enrich_resource_array, enrich_traces_json,
-    github_resource_attrs, metrics_payload, signal_payload, unix_nanos,
+    KeyValue, LogRecord, SERVICE_NAME, SignalEnvelope, SpanRecord, enrich_resource_array,
+    enrich_traces_json, github_resource_attrs, metrics_payload, unix_nanos,
 };
 
 pub(crate) const BODY_LIMIT: usize = 10 * 1024 * 1024;
 const FORWARD_BUFFER_BYTES: usize = 32 * 1024 * 1024;
 const BODY_READERS: usize = 4;
+const FORWARD_CONCURRENCY: usize = 4;
 const QUEUE_CAPACITY: usize = 1024;
 const BATCH_SIZE: usize = 256;
 const FLUSH_INTERVAL: Duration = Duration::from_secs(2);
@@ -608,14 +609,14 @@ impl Sink {
         let ((), (), (), ()) = tokio::join!(
             self.send_records(
                 Signal::Traces,
-                &spans,
+                spans,
                 "resourceSpans",
                 "scopeSpans",
                 "spans"
             ),
             self.send_records(
                 Signal::Logs,
-                &logs,
+                logs,
                 "resourceLogs",
                 "scopeLogs",
                 "logRecords"
@@ -629,29 +630,39 @@ impl Sink {
         );
     }
 
-    async fn send_records<T: serde::Serialize>(
+    async fn send_records<T: Serialize + Send + 'static>(
         &self,
         signal: Signal,
-        records: &[T],
-        root: &str,
-        scope: &str,
-        key: &str,
+        records: Vec<T>,
+        root: &'static str,
+        scope: &'static str,
+        key: &'static str,
     ) {
-        if !records.is_empty() {
-            self.send(
-                signal,
-                signal_payload(root, scope, key, &records, &self.resource),
-            )
-            .await;
+        if records.is_empty() {
+            return;
+        }
+        let resource = Arc::clone(&self.resource);
+        if let Err(error) = self
+            .transport
+            .send_records(signal, records, resource, root, scope, key)
+            .await
+        {
+            self.warn_failure(&error);
         }
     }
 
     async fn send_forwarded(&self, forwarded: Vec<Forwarded>) {
-        for payload in forwarded {
-            let signal = payload.signal;
-            let attrs = Arc::clone(&self.extra);
-            match tokio::task::spawn_blocking(move || enrich(&payload, &attrs)).await {
-                Ok(Ok(value)) => self.send(signal, value).await,
+        let mut iter = forwarded.into_iter();
+        let mut tasks = JoinSet::new();
+        for payload in iter.by_ref().take(FORWARD_CONCURRENCY) {
+            spawn_forward(&mut tasks, &self.transport, &self.extra, payload);
+        }
+        while let Some(completed) = tasks.join_next().await {
+            if let Some(next) = iter.next() {
+                spawn_forward(&mut tasks, &self.transport, &self.extra, next);
+            }
+            match completed {
+                Ok(Ok(())) => {}
                 Ok(Err(error)) => self.warn_failure(&error),
                 Err(error) => self.warn_failure(&ExportError::from(error)),
             }
@@ -671,6 +682,24 @@ impl Sink {
     }
 }
 
+fn spawn_forward(
+    tasks: &mut JoinSet<Result<(), ExportError>>,
+    transport: &Transport,
+    extra: &Arc<[KeyValue]>,
+    payload: Forwarded,
+) {
+    let transport = transport.clone();
+    let attrs = Arc::clone(extra);
+    tasks.spawn(async move {
+        let signal = payload.signal;
+        let body = tokio::task::spawn_blocking(move || {
+            let value = enrich(&payload, &attrs)?;
+            gzip(&value)
+        })
+        .await??;
+        transport.send_encoded(signal, body).await
+    });
+}
 fn enrich(payload: &Forwarded, attrs: &[KeyValue]) -> Result<Value, ExportError> {
     let mut decoded = Vec::new();
     let body = if payload.gzip {
@@ -693,6 +722,7 @@ fn enrich(payload: &Forwarded, attrs: &[KeyValue]) -> Result<Value, ExportError>
     .map_err(|_| ExportError::Decode)
 }
 
+#[derive(Clone)]
 pub(super) struct Transport {
     http: Client,
     endpoint: Url,
@@ -743,6 +773,7 @@ impl Transport {
         let http = Client::builder()
             .default_headers(config.headers.clone())
             .user_agent(PRODUCT_USER_AGENT)
+            .tcp_nodelay(true)
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
             .timeout(REQUEST_TIMEOUT)
@@ -756,6 +787,32 @@ impl Transport {
 
     pub(super) async fn send(&self, signal: Signal, payload: Value) -> Result<(), ExportError> {
         let body = tokio::task::spawn_blocking(move || gzip(&payload)).await??;
+        self.send_encoded(signal, body).await
+    }
+
+    pub(super) async fn send_records<T: Serialize + Send + 'static>(
+        &self,
+        signal: Signal,
+        records: Vec<T>,
+        resource: Arc<[KeyValue]>,
+        root: &'static str,
+        scope: &'static str,
+        key: &'static str,
+    ) -> Result<(), ExportError> {
+        let body = tokio::task::spawn_blocking(move || {
+            gzip(&SignalEnvelope {
+                root,
+                scope,
+                records_key: key,
+                records: &records,
+                resource_attrs: &resource,
+            })
+        })
+        .await??;
+        self.send_encoded(signal, body).await
+    }
+
+    async fn send_encoded(&self, signal: Signal, body: Bytes) -> Result<(), ExportError> {
         let url = format!(
             "{}{}",
             self.endpoint.as_str().trim_end_matches('/'),
@@ -791,7 +848,7 @@ impl Transport {
     }
 }
 
-fn gzip(payload: &Value) -> Result<Bytes, ExportError> {
+fn gzip(payload: &impl Serialize) -> Result<Bytes, ExportError> {
     let mut gzip = GzEncoder::new(Vec::new(), Compression::fast());
     serde_json::to_writer(&mut gzip, payload).map_err(|_| ExportError::Encode)?;
     gzip.finish()
@@ -848,5 +905,34 @@ mod tests {
             exporter.forward_bytes.available_permits(),
             FORWARD_BUFFER_BYTES - QUEUE_CAPACITY * 2
         );
+    }
+
+    #[test]
+    fn streaming_signal_envelope_matches_value_payload_json() {
+        use super::super::model::signal_payload;
+
+        let resource = [KeyValue::text("service.name", SERVICE_NAME)];
+        let records = [LogRecord::new(
+            TraceContext::random(),
+            super::super::model::Severity::Info,
+            "hello",
+            vec![KeyValue::integer("count", 3)],
+        )];
+        let expected = signal_payload(
+            "resourceLogs",
+            "scopeLogs",
+            "logRecords",
+            &records,
+            &resource,
+        );
+        let streamed: Value = serde_json::to_value(SignalEnvelope {
+            root: "resourceLogs",
+            scope: "scopeLogs",
+            records_key: "logRecords",
+            records: &records,
+            resource_attrs: &resource,
+        })
+        .unwrap();
+        assert_eq!(streamed, expected);
     }
 }

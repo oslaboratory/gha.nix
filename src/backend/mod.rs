@@ -15,7 +15,8 @@ use tokio::time::Instant;
 
 pub use entry::{
     CacheClass, GhaBackend, LookupHit, MAGIC, MAX_NARINFO_LEN, NarStream, PackedError,
-    PackedHeader, UploadOutcome, UploadRequest, parse_packed_header, write_packed_header,
+    PackedHeader, UploadOutcome, UploadPayload, UploadRequest, parse_packed_header,
+    write_packed_header,
 };
 pub(crate) use env::parse_http_base_url;
 pub use env::{BackendEnv, ENV_RESULTS_URL, ENV_RUNTIME_TOKEN};
@@ -28,6 +29,25 @@ pub(crate) fn http_client() -> Result<Client, BackendError> {
     Client::builder()
         .connect_timeout(Duration::from_secs(10))
         .read_timeout(Duration::from_secs(30))
+        .tcp_nodelay(true)
+        .pool_max_idle_per_host(32)
+        .http2_adaptive_window(true)
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .build()
+        .map_err(BackendError::from)
+}
+
+/// HTTP/1.1-only client for Azure Blob / proxy transfers so parallel 8 MiB
+/// `PutBlock` uploads use independent TCP streams instead of multiplexing over
+/// one HTTP/2 connection.
+pub(crate) fn blob_http_client() -> Result<Client, BackendError> {
+    Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .read_timeout(Duration::from_secs(30))
+        .tcp_nodelay(true)
+        .pool_max_idle_per_host(32)
+        .http1_only()
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
         .build()

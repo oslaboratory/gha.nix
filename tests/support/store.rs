@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use gha_nix_cache::backend::{CacheClass, UploadRequest};
+use gha_nix_cache::backend::{CacheClass, UploadPayload, UploadRequest};
 use gha_nix_cache::daemon::DaemonHandle;
 use gha_nix_cache::daemon::config::DaemonConfig;
 use gha_nix_cache::daemon::control::Control;
@@ -157,7 +157,7 @@ impl Output {
             hash: self.path.hash(),
             class,
             zstd_len: bytes.len() as u64,
-            file: file.path().to_owned(),
+            payload: UploadPayload::File(file.path().to_owned()),
         };
         (file, request)
     }

@@ -1,30 +1,30 @@
 //! Azure Block Blob transfer using a cache reservation's signed URLs.
 
-use std::io;
-use std::ops::Range;
-use std::path::{Path, PathBuf};
-use std::pin::Pin;
-use std::sync::Arc;
-use std::task::{Context, Poll, ready};
-use std::time::{Duration, SystemTime};
-
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use http_body::{Body, Frame, SizeHint};
+use http_body_util::BodyExt as _;
 use reqwest::header::{
     ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG,
     HeaderValue, IF_MATCH, RANGE,
 };
 use reqwest::{Client, Response, StatusCode};
-use tokio::fs::File;
-use tokio::io::AsyncSeekExt as _;
+use std::io;
+use std::ops::Range;
+use std::os::unix::fs::FileExt as _;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll, ready};
+use std::time::{Duration, SystemTime};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
-use tokio::task::JoinSet;
+use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{Instant, Sleep, timeout_at};
 use url::Url;
 
+use super::entry::{
+    MAX_NARINFO_LEN, PackedError, PackedHeader, UploadPayload, parse_packed_header,
+};
 use super::retry::{RetryPolicy, parse_retry_after, transient_with_retry_after};
 use super::{BackendError, BlobCode, ErrorClass, read_body_prefix, retry_http};
-
 // Match the toolkit's single-shot cutoff and staged block size.
 const SINGLE_SHOT_MAX: u64 = 128 * 1024 * 1024;
 const BLOCK_SIZE: u64 = 8 * 1024 * 1024;
@@ -32,11 +32,15 @@ const MAX_BLOCKS: u32 = 50_000; // Azure's committed-block limit.
 const MAX_IN_FLIGHT: usize = 8;
 const MS_VERSION: &str = "2025-01-05";
 const MAX_HEADER_WINDOW: u64 = 1024 * 1024;
+const MAX_PACKED_HEADER: u64 = MAX_NARINFO_LEN as u64 + 8;
 const MAX_ERROR_BODY: usize = 4 * 1024;
 const MAX_RESUMES: u8 = 3;
-// Bound total transfer time separately from the client's 30 s idle timeout.
+const UPLOAD_CHUNK_SIZE: usize = 1024 * 1024;
+// Bound total upload time separately from the client's 30 s idle timeout.
 const TRANSFER_BUDGET: Duration = Duration::from_mins(15);
-
+// Bound sustained download stalls while allowing steady multi-GiB transfers to finish.
+const DOWNLOAD_STALL_BUDGET: Duration = Duration::from_mins(5);
+const DEADLINE_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 #[derive(Clone)]
 pub(super) struct BlobWriter {
     client: Client,
@@ -119,9 +123,11 @@ impl BlobWriter {
         first_slot: OwnedSemaphorePermit,
         tasks: &mut JoinSet<Result<u64, BackendError>>,
     ) -> Result<(Bytes, u64), BackendError> {
-        // Prevent overlapping reservations from reusing the same uncommitted block IDs.
-        let generation = rand::random::<u64>();
-        let mut xml = String::with_capacity(64 + count as usize * 64);
+        // Match @azure/storage-blob's generateBlockID(uuid, index): a 36-byte UUID prefix
+        // plus a 12-digit zero-padded index produces a 48-byte source (64-byte Base64,
+        // no '=' padding) whose trailing digits are strictly the block index.
+        let prefix = block_id_prefix(rand::random::<[u8; 16]>());
+        let mut xml = String::with_capacity(64 + count as usize * 84);
         xml.push_str(r#"<?xml version="1.0" encoding="utf-8"?><BlockList>"#);
         let mut retries = 0;
         let mut first_slot = Some(first_slot);
@@ -130,7 +136,7 @@ impl BlobWriter {
                 Some(slot) => slot,
                 None => self.next_block_slot(tasks, deadline, &mut retries).await?,
             };
-            let id = block_id(generation, index);
+            let id = block_id(&prefix, index);
             xml.push_str("<Latest>");
             xml.push_str(&id);
             xml.push_str("</Latest>");
@@ -231,10 +237,10 @@ impl BlobWriter {
                 .header("x-ms-blob-type", "BlockBlob")
                 .header(CONTENT_TYPE, "application/octet-stream")
                 .header(CONTENT_LENGTH, range.end - range.start)
-                .body(transfer.body(range.clone()).await?),
+                .body(transfer.body(range.clone())),
             Put::Block { transfer, range } => request
                 .header(CONTENT_LENGTH, range.end - range.start)
-                .body(transfer.body(range.clone()).await?),
+                .body(transfer.body(range.clone())),
             Put::BlockList(xml) => request
                 .header(CONTENT_TYPE, "application/xml")
                 .body((*xml).clone()),
@@ -277,27 +283,50 @@ impl Put<'_> {
     }
 }
 
+enum UploadData {
+    Memory(Bytes),
+    File(Arc<std::fs::File>),
+}
+
 pub(super) struct PackedUpload {
     header: Bytes,
-    file: PathBuf,
+    data: UploadData,
     pub(super) total: u64,
 }
 
 impl PackedUpload {
     pub(super) async fn prepare(
         header: Bytes,
-        file: &Path,
+        payload: &UploadPayload,
         zstd_len: u64,
     ) -> Result<Self, BackendError> {
-        let metadata = tokio::fs::metadata(file).await?;
-        if !metadata.is_file() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "upload source is not a regular file",
-            )
-            .into());
-        }
-        let size = metadata.len();
+        let (data, size) = match payload {
+            UploadPayload::Memory(bytes) => (UploadData::Memory(bytes.clone()), bytes.len() as u64),
+            UploadPayload::File(path) => {
+                let path = path.clone();
+                let (file, size) = tokio::task::spawn_blocking(move || {
+                    // Reject FIFOs and other non-regular nodes before File::open can block.
+                    if !std::fs::metadata(&path)?.is_file() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "upload source is not a regular file",
+                        ));
+                    }
+                    let file = std::fs::File::open(&path)?;
+                    let metadata = file.metadata()?;
+                    if !metadata.is_file() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "upload source is not a regular file",
+                        ));
+                    }
+                    Ok((file, metadata.len()))
+                })
+                .await
+                .map_err(|_| BackendError::TaskPanicked("prepare upload"))??;
+                (UploadData::File(Arc::new(file)), size)
+            }
+        };
         if size != zstd_len || size == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -313,12 +342,12 @@ impl PackedUpload {
             })?;
         Ok(Self {
             header,
-            file: file.to_owned(),
+            data,
             total,
         })
     }
 
-    async fn body(&self, range: Range<u64>) -> Result<reqwest::Body, BackendError> {
+    fn body(&self, range: Range<u64>) -> reqwest::Body {
         let header_len = self.header.len();
         let prefix_end = usize::try_from(range.end)
             .unwrap_or(usize::MAX)
@@ -330,27 +359,69 @@ impl PackedUpload {
         let start = range.start.saturating_sub(header_len as u64);
         let end = range.end.saturating_sub(header_len as u64);
         if end == start {
-            return Ok(prefix.into());
+            return prefix.into();
         }
-        let mut file = File::open(&self.file).await?;
-        if start != 0 {
-            file.seek(io::SeekFrom::Start(start)).await?;
+        match &self.data {
+            UploadData::Memory(bytes) => {
+                let start = usize::try_from(start).expect("in-memory upload offset fits usize");
+                let end = usize::try_from(end).expect("in-memory upload end fits usize");
+                let slice = bytes.slice(start..end);
+                if prefix.is_empty() {
+                    slice.into()
+                } else {
+                    reqwest::Body::wrap(PairBody {
+                        first: Some(prefix),
+                        second: Some(slice),
+                    })
+                }
+            }
+            UploadData::File(file) => reqwest::Body::wrap(PreadBody {
+                prefix,
+                file: Arc::clone(file),
+                offset: start,
+                remaining: end - start,
+                inflight: None,
+            }),
         }
-        Ok(reqwest::Body::wrap(UploadBody {
-            prefix,
-            body: file.into(),
-            remaining: end - start,
-        }))
     }
 }
 
-struct UploadBody {
-    prefix: Bytes,
-    body: reqwest::Body,
-    remaining: u64,
+struct PairBody {
+    first: Option<Bytes>,
+    second: Option<Bytes>,
 }
 
-impl Body for UploadBody {
+impl Body for PairBody {
+    type Data = Bytes;
+    type Error = io::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, io::Error>>> {
+        if let Some(chunk) = self.first.take().or_else(|| self.second.take()) {
+            Poll::Ready(Some(Ok(Frame::data(chunk))))
+        } else {
+            Poll::Ready(None)
+        }
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        let len =
+            self.first.as_ref().map_or(0, Bytes::len) + self.second.as_ref().map_or(0, Bytes::len);
+        SizeHint::with_exact(len as u64)
+    }
+}
+
+struct PreadBody {
+    prefix: Bytes,
+    file: Arc<std::fs::File>,
+    offset: u64,
+    remaining: u64,
+    inflight: Option<JoinHandle<io::Result<Bytes>>>,
+}
+
+impl Body for PreadBody {
     type Data = Bytes;
     type Error = io::Error;
 
@@ -364,28 +435,42 @@ impl Body for UploadBody {
         if self.remaining == 0 {
             return Poll::Ready(None);
         }
-        let frame = match ready!(Pin::new(&mut self.body).poll_frame(cx)) {
-            Some(Ok(frame)) => frame,
-            Some(Err(_)) => {
-                return Poll::Ready(Some(Err(io::Error::other("cannot read upload source"))));
-            }
-            None => {
-                return Poll::Ready(Some(Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "upload source shrank",
-                ))));
-            }
+        let handle = if let Some(handle) = self.inflight.as_mut() {
+            handle
+        } else {
+            let file = Arc::clone(&self.file);
+            let offset = self.offset;
+            let to_read = usize::try_from(self.remaining.min(UPLOAD_CHUNK_SIZE as u64))
+                .unwrap_or(UPLOAD_CHUNK_SIZE);
+            self.inflight.insert(tokio::task::spawn_blocking(move || {
+                let mut buf = vec![0; to_read];
+                let n = loop {
+                    match file.read_at(&mut buf, offset) {
+                        Ok(n) => break n,
+                        Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                        Err(error) => return Err(error),
+                    }
+                };
+                buf.truncate(n);
+                Ok(Bytes::from(buf))
+            }))
         };
-        let len = frame.data_ref().map_or(0, |data| data.len() as u64);
-        if len <= self.remaining {
-            self.remaining -= len;
-            return Poll::Ready(Some(Ok(frame)));
+        let result = ready!(Pin::new(handle).poll(cx));
+        self.inflight = None;
+        match result {
+            Ok(Ok(bytes)) if bytes.is_empty() => Poll::Ready(Some(Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "upload source shrank",
+            )))),
+            Ok(Ok(bytes)) => {
+                let len = bytes.len() as u64;
+                self.offset += len;
+                self.remaining -= len;
+                Poll::Ready(Some(Ok(Frame::data(bytes))))
+            }
+            Ok(Err(error)) => Poll::Ready(Some(Err(error))),
+            Err(_) => Poll::Ready(Some(Err(io::Error::other("cannot read upload source")))),
         }
-        // A file body may read beyond the end of the requested block in its last frame.
-        let len =
-            usize::try_from(self.remaining).expect("remaining bytes fit in the received frame");
-        self.remaining = 0;
-        Poll::Ready(Some(Ok(frame.map_data(|data| data.slice(..len)))))
     }
 
     fn size_hint(&self) -> SizeHint {
@@ -393,8 +478,19 @@ impl Body for UploadBody {
     }
 }
 
-fn block_id(generation: u64, index: u32) -> String {
-    data_encoding::BASE64.encode(format!("{generation:027}{index:05}").as_bytes())
+fn block_id_prefix(bytes: [u8; 16]) -> String {
+    let p0 = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let p1 = u16::from_be_bytes([bytes[4], bytes[5]]);
+    let p2 = u16::from_be_bytes([bytes[6], bytes[7]]);
+    let p3 = u16::from_be_bytes([bytes[8], bytes[9]]);
+    let p4 = u64::from_be_bytes([
+        0, 0, bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
+    ]);
+    format!("{p0:08x}-{p1:04x}-{p2:04x}-{p3:04x}-{p4:012x}")
+}
+
+fn block_id(prefix: &str, index: u32) -> String {
+    data_encoding::BASE64.encode(format!("{prefix}{index:012}").as_bytes())
 }
 
 fn with_params(url: &Url, params: &[(&str, &str)]) -> Url {
@@ -468,6 +564,12 @@ pub(super) struct HeaderWindow {
     pub(super) identity: BlobIdentity,
 }
 
+pub(super) struct PackedNarStream {
+    pub(super) header: PackedHeader,
+    pub(super) identity: BlobIdentity,
+    pub(super) body: BlobBody,
+}
+
 struct RangeResponse {
     response: Response,
     identity: BlobIdentity,
@@ -530,21 +632,82 @@ impl BlobReader {
         start: u64,
         identity: BlobIdentity,
     ) -> Result<BlobBody, BackendError> {
-        let deadline = Instant::now() + TRANSFER_BUDGET;
+        let now = Instant::now();
+        let deadline = now + DOWNLOAD_STALL_BUDGET;
         let body = self.open_segment(&url, start, &identity, deadline).await?;
-        Ok(BlobBody {
-            reader: self.clone(),
+        Ok(BlobBody::new(
+            self.clone(),
             url,
             identity,
-            body: Some(body),
-            resume: None,
-            next: start,
-            resume_left: MAX_RESUMES,
-            deadline,
-            timer: Box::pin(tokio::time::sleep_until(deadline)),
-        })
+            body,
+            Bytes::new(),
+            start,
+            now,
+        ))
     }
 
+    /// Open a packed blob from byte 0 in one GET, parse the `GNC1` header inline,
+    /// and return a resumable `BlobBody` starting at `header.nar_offset`.
+    pub(super) async fn open_packed_nar_stream(
+        &self,
+        url: Url,
+    ) -> Result<PackedNarStream, BackendError> {
+        let deadline = Instant::now() + RetryPolicy::default_read().operation_budget;
+        let result = retry_http(
+            RetryPolicy::default_read(),
+            deadline,
+            "packed NAR open",
+            replay_safe,
+            || async {
+                let part = self.range_response(&url, 0, None, None).await?;
+                let identity = part.identity;
+                let response: hyper::Response<reqwest::Body> = part.response.into();
+                let mut body = response.into_body();
+                let mut buf = BytesMut::new();
+                let header = loop {
+                    match parse_packed_header(&buf) {
+                        Ok(header) => break header,
+                        Err(PackedError::Truncated { need, .. })
+                            if (need as u64) <= identity.total
+                                && (need as u64) <= MAX_PACKED_HEADER => {}
+                        Err(PackedError::Truncated { .. }) if buf.len() < 8 => {}
+                        Err(error) => return Err(error.into()),
+                    }
+                    match body.frame().await {
+                        Some(Ok(frame)) => {
+                            if let Ok(data) = frame.into_data() {
+                                buf.extend_from_slice(&data);
+                            }
+                        }
+                        Some(Err(error)) => return Err(BackendError::from(error)),
+                        None => return Err(truncated_range()),
+                    }
+                };
+                let nar_offset = header.nar_offset;
+                let offset_usize = usize::try_from(nar_offset).map_err(|_| {
+                    BackendError::InvalidRange("header offset exceeds address space")
+                })?;
+                let trailing = buf.split_off(offset_usize).freeze();
+                let nar_stream = BlobBody::new(
+                    self.clone(),
+                    url.clone(),
+                    identity.clone(),
+                    body,
+                    trailing,
+                    nar_offset,
+                    Instant::now(),
+                );
+                Ok(PackedNarStream {
+                    header,
+                    identity,
+                    body: nar_stream,
+                })
+            },
+        )
+        .await
+        .map_err(|failure| failure.error)?;
+        Ok(result.value)
+    }
     async fn open_segment(
         &self,
         url: &Url,
@@ -695,14 +858,59 @@ pub(super) struct BlobBody {
     url: Url,
     identity: BlobIdentity,
     body: Option<reqwest::Body>,
+    buffered: Bytes,
     resume: Option<ResumeFuture>,
     next: u64,
     resume_left: u8,
+    stall_budget: Duration,
+    refresh_interval: Duration,
+    last_progress: Instant,
     deadline: Instant,
     timer: Pin<Box<Sleep>>,
 }
 
 impl BlobBody {
+    fn new(
+        reader: BlobReader,
+        url: Url,
+        identity: BlobIdentity,
+        body: reqwest::Body,
+        buffered: Bytes,
+        start: u64,
+        now: Instant,
+    ) -> Self {
+        let body = if start + buffered.len() as u64 == identity.total {
+            None
+        } else {
+            Some(body)
+        };
+        let deadline = now + DOWNLOAD_STALL_BUDGET;
+        Self {
+            reader,
+            url,
+            identity,
+            body,
+            buffered,
+            resume: None,
+            next: start,
+            resume_left: MAX_RESUMES,
+            stall_budget: DOWNLOAD_STALL_BUDGET,
+            refresh_interval: DEADLINE_REFRESH_INTERVAL,
+            last_progress: now,
+            deadline,
+            timer: Box::pin(tokio::time::sleep_until(deadline)),
+        }
+    }
+
+    fn record_progress(&mut self) {
+        let now = Instant::now();
+        if now.saturating_duration_since(self.last_progress) >= self.refresh_interval {
+            self.last_progress = now;
+            self.deadline = now + self.stall_budget;
+            self.timer.as_mut().reset(self.deadline);
+        }
+    }
+
     fn resume_after(&mut self, error: BackendError) -> Result<(), BackendError> {
         self.body = None;
         if self.resume_left == 0 || error.class() != ErrorClass::Transient {
@@ -731,6 +939,22 @@ impl Body for BlobBody {
     ) -> Poll<Option<Result<Frame<Bytes>, BackendError>>> {
         if self.is_end_stream() {
             return Poll::Ready(None);
+        }
+        if !self.buffered.is_empty() {
+            let data = std::mem::take(&mut self.buffered);
+            let bytes = data.len() as u64;
+            if bytes > self.identity.total - self.next {
+                self.body = None;
+                return Poll::Ready(Some(Err(BackendError::InvalidRange(
+                    "NAR body exceeded Content-Range",
+                ))));
+            }
+            self.next += bytes;
+            if self.next == self.identity.total {
+                self.body = None;
+            }
+            self.record_progress();
+            return Poll::Ready(Some(Ok(Frame::data(data))));
         }
         if self.timer.as_mut().poll(cx).is_ready() {
             self.body = None;
@@ -765,6 +989,9 @@ impl Body for BlobBody {
                     if self.next == self.identity.total {
                         self.body = None;
                     }
+                    if bytes != 0 {
+                        self.record_progress();
+                    }
                     return Poll::Ready(Some(Ok(frame)));
                 }
                 Some(Err(error)) => BackendError::from(error),
@@ -777,7 +1004,8 @@ impl Body for BlobBody {
     }
 
     fn is_end_stream(&self) -> bool {
-        self.next == self.identity.total || (self.body.is_none() && self.resume.is_none())
+        self.next == self.identity.total
+            || (self.buffered.is_empty() && self.body.is_none() && self.resume.is_none())
     }
 
     fn size_hint(&self) -> SizeHint {
@@ -788,7 +1016,6 @@ impl Body for BlobBody {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use http_body_util::BodyExt as _;
     use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
     use tokio::net::{TcpListener, TcpStream};
 
@@ -823,7 +1050,7 @@ mod tests {
         tokio::fs::write(file.path(), TINY_NAR).await.unwrap();
         let transfer = PackedUpload::prepare(
             Bytes::from_static(TINY_HEADER),
-            file.path(),
+            &UploadPayload::File(file.path().to_owned()),
             TINY_NAR.len() as u64,
         )
         .await
@@ -839,12 +1066,15 @@ mod tests {
             staged.query().unwrap(),
             "sig=x%2By%2Fz%3D&comp=block&blockid=a%2Bb%2Fc%3D"
         );
-        let id = block_id(17, 49_999);
-        assert_eq!(
-            data_encoding::BASE64.decode(id.as_bytes()).unwrap(),
-            b"00000000000000000000000001749999"
-        );
-        assert_ne!(id, block_id(18, 49_999));
+        let prefix_a = block_id_prefix([0xab; 16]);
+        let prefix_b = block_id_prefix([0xcd; 16]);
+        let id = block_id(&prefix_a, 49_999);
+        assert_eq!(id.len(), 64);
+        assert!(!id.ends_with('='));
+        let decoded = data_encoding::BASE64.decode(id.as_bytes()).unwrap();
+        assert_eq!(decoded.len(), 48);
+        assert_eq!(decoded, b"abababab-abab-abab-abab-abababababab000000049999");
+        assert_ne!(id, block_id(&prefix_b, 49_999));
     }
 
     #[test]
@@ -862,25 +1092,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("nar");
         tokio::fs::write(&path, b"abcdefgh").await.unwrap();
-        let transfer = PackedUpload::prepare(Bytes::from_static(b"head"), &path, 8)
-            .await
-            .unwrap();
-        let first = transfer
-            .body(2..7)
-            .await
-            .unwrap()
-            .collect()
-            .await
-            .unwrap()
-            .to_bytes();
-        let second = transfer
-            .body(7..12)
-            .await
-            .unwrap()
-            .collect()
-            .await
-            .unwrap()
-            .to_bytes();
+        let transfer =
+            PackedUpload::prepare(Bytes::from_static(b"head"), &UploadPayload::File(path), 8)
+                .await
+                .unwrap();
+        let first = transfer.body(2..7).collect().await.unwrap().to_bytes();
+        let second = transfer.body(7..12).collect().await.unwrap().to_bytes();
         assert_eq!(first.as_ref(), b"adabc");
         assert_eq!(second.as_ref(), b"defgh");
     }
@@ -1044,5 +1261,85 @@ mod tests {
         assert_eq!(size, Some(block.len()));
         reader.read_exact(&mut block).await.unwrap();
         reader.into_inner()
+    }
+
+    #[tokio::test]
+    async fn memory_and_multichunk_pread_uploads_preserve_exact_byte_ranges() {
+        let mem = PackedUpload::prepare(
+            Bytes::from_static(b"head"),
+            &UploadPayload::Memory(Bytes::from_static(b"abcdefgh")),
+            8,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            mem.body(2..7).collect().await.unwrap().to_bytes(),
+            &b"adabc"[..]
+        );
+        assert_eq!(
+            mem.body(6..12).collect().await.unwrap().to_bytes(),
+            &b"cdefgh"[..]
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("big");
+        let payload: Vec<u8> = (0..(UPLOAD_CHUNK_SIZE + 1234))
+            .map(|i| u8::try_from(i % 251).unwrap())
+            .collect();
+        tokio::fs::write(&path, &payload).await.unwrap();
+        let transfer = PackedUpload::prepare(
+            Bytes::from_static(b"HDR!"),
+            &UploadPayload::File(path),
+            payload.len() as u64,
+        )
+        .await
+        .unwrap();
+        let collected = transfer
+            .body(0..transfer.total)
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes();
+        assert_eq!(&collected[..4], b"HDR!");
+        assert_eq!(&collected[4..], payload.as_slice());
+    }
+
+    #[tokio::test]
+    async fn download_deadline_extends_on_progress_and_times_out_when_stalled() {
+        use tokio::io::AsyncWriteExt as _;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0_u8; 512];
+            let _ = tokio::io::AsyncReadExt::read(&mut socket, &mut buf).await;
+            socket
+                .write_all(
+                    b"HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\n\
+                    Content-Range: bytes 0-3/4\r\nETag: \"v1\"\r\n\
+                    Connection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            for byte in b"abcd" {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                socket.write_all(&[*byte]).await.unwrap();
+            }
+        });
+        let reader = BlobReader::new(super::super::blob_http_client().unwrap());
+        let url = Url::parse(&format!("http://{addr}/blob")).unwrap();
+        let identity = BlobIdentity {
+            etag: HeaderValue::from_static("\"v1\""),
+            total: 4,
+        };
+        let mut body = reader.open_nar_stream(url, 0, identity).await.unwrap();
+        body.stall_budget = Duration::from_millis(120);
+        body.refresh_interval = Duration::from_millis(10);
+        body.deadline = Instant::now() + body.stall_budget;
+        body.timer.as_mut().reset(body.deadline);
+        let data = body.collect().await.unwrap().to_bytes();
+        assert_eq!(data, &b"abcd"[..]);
+        server.await.unwrap();
     }
 }

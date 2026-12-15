@@ -113,6 +113,7 @@ fn retry_accept(error: &io::Error) -> bool {
 }
 
 async fn connection(daemon: Arc<Daemon>, stream: TcpStream, port: u16) {
+    let _ = stream.set_nodelay(true);
     let mut shutdown = daemon.shutdown.subscribe();
     let service = service_fn(move |req| {
         let daemon = Arc::clone(&daemon);

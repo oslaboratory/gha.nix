@@ -118,11 +118,8 @@ pub(crate) async fn trace_run(otel: OtelArgs, no_logs: bool) -> anyhow::Result<(
     for span in &mut spans {
         span.redact(&redactor);
     }
-    for batch in spans.chunks(WORKFLOW_SPAN_BATCH) {
-        let body = signal_payload("resourceSpans", "scopeSpans", "spans", &batch, &resources);
-        transport.send(Signal::Traces, body).await?;
-    }
-    drop(spans);
+    let resources_arc: std::sync::Arc<[KeyValue]> = std::sync::Arc::from(resources.as_slice());
+    export_span_batches(&transport, &resources_arc, spans).await?;
     let mut job_metrics = Vec::with_capacity(jobs.len());
     let mut batch = Vec::new();
     for job in &jobs {
@@ -130,7 +127,12 @@ pub(crate) async fn trace_run(otel: OtelArgs, no_logs: bool) -> anyhow::Result<(
         let counts = if let Some(raw) = logs.remove(&job.job.id) {
             Some(
                 export_job_logs(
-                    &transport, &resources, &context, &raw, &redactor, &mut batch,
+                    &transport,
+                    &resources_arc,
+                    &context,
+                    &raw,
+                    &redactor,
+                    &mut batch,
                 )
                 .await?,
             )
@@ -140,7 +142,7 @@ pub(crate) async fn trace_run(otel: OtelArgs, no_logs: bool) -> anyhow::Result<(
         job_metrics.push(job.metrics(counts));
     }
     if !batch.is_empty() {
-        export_log_batch(&transport, &resources, &batch).await?;
+        export_log_batch(&transport, &resources_arc, &mut batch).await?;
     }
     let name = redactor.redact(workflow.name());
     let trigger = workflow
@@ -216,7 +218,7 @@ async fn workflow_log_bodies(
 
 async fn export_job_logs(
     transport: &Transport,
-    resources: &[KeyValue],
+    resources: &std::sync::Arc<[KeyValue]>,
     context: &JobLogContext<'_>,
     raw: &[u8],
     redactor: &SecretRedactor,
@@ -231,17 +233,46 @@ async fn export_job_logs(
             return Ok(counts);
         }
         export_log_batch(transport, resources, batch).await?;
-        batch.clear();
     }
+}
+
+async fn export_span_batches(
+    transport: &Transport,
+    resources: &std::sync::Arc<[KeyValue]>,
+    mut spans: Vec<SpanRecord>,
+) -> anyhow::Result<()> {
+    while !spans.is_empty() {
+        let take = spans.len().min(WORKFLOW_SPAN_BATCH);
+        let chunk: Vec<_> = spans.drain(..take).collect();
+        transport
+            .send_records(
+                Signal::Traces,
+                chunk,
+                std::sync::Arc::clone(resources),
+                "resourceSpans",
+                "scopeSpans",
+                "spans",
+            )
+            .await?;
+    }
+    Ok(())
 }
 
 async fn export_log_batch(
     transport: &Transport,
-    resources: &[KeyValue],
-    batch: &[LogRecord],
+    resources: &std::sync::Arc<[KeyValue]>,
+    batch: &mut Vec<LogRecord>,
 ) -> anyhow::Result<()> {
-    let body = signal_payload("resourceLogs", "scopeLogs", "logRecords", &batch, resources);
-    transport.send(Signal::Logs, body).await?;
+    transport
+        .send_records(
+            Signal::Logs,
+            std::mem::take(batch),
+            std::sync::Arc::clone(resources),
+            "resourceLogs",
+            "scopeLogs",
+            "logRecords",
+        )
+        .await?;
     Ok(())
 }
 

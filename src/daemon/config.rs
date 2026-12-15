@@ -113,6 +113,14 @@ pub struct DaemonConfig {
     pub otel: Option<OtelConfig>,
 }
 
+fn default_encode_jobs() -> usize {
+    std::thread::available_parallelism().map_or(4, |cores| cores.get().clamp(2, 16))
+}
+
+fn default_upload_jobs() -> usize {
+    std::thread::available_parallelism().map_or(8, |cores| (cores.get() * 2).clamp(8, 32))
+}
+
 impl Default for DaemonConfig {
     fn default() -> Self {
         Self {
@@ -122,8 +130,8 @@ impl Default for DaemonConfig {
             spool_dir: runner_temp().join("gha-nix-cache-spool"),
             sign_key_path: None,
             priority: 30,
-            upload_jobs: 8,
-            encode_jobs: 4,
+            upload_jobs: default_upload_jobs(),
+            encode_jobs: default_encode_jobs(),
             queue_capacity: 2048,
             passive_capture: true,
             cache_mode: CacheMode::ReadWrite,
