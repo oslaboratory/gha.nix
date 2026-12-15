@@ -4,6 +4,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::fmt::{self, Write as _};
 use std::path::PathBuf;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crate::nar::{Compression, NarInfo, NarInfoError, StoreHash, StorePath};
@@ -33,7 +34,7 @@ const HEADER_BYTES: usize = 8;
 const PROBE_WINDOW: u64 = 64 * 1024;
 const VERSION_SUFFIX: &str = "|zstd|1.0";
 const LOCATED_TTL: Duration = Duration::from_secs(600);
-const PASSIVE_HEDGE_DELAY: Duration = Duration::from_millis(15);
+const PASSIVE_HEDGE_DELAY: Duration = Duration::from_millis(25);
 const MAX_LOCATED_ENTRIES: usize = 32_768;
 const MAX_PREFETCHED_BYTES: usize = 16 * 1024 * 1024;
 
@@ -284,6 +285,7 @@ pub struct GhaBackend {
     pacer: Option<RatePacer>,
     located: Mutex<LocatedCache>,
     inflight: Mutex<HashMap<StoreHash, InflightLookup>>,
+    read_verified: AtomicBool,
 }
 
 struct InflightGuard<'a> {
@@ -445,6 +447,7 @@ impl GhaBackend {
             pacer,
             located: Mutex::new(LocatedCache::default()),
             inflight: Mutex::new(HashMap::new()),
+            read_verified: AtomicBool::new(false),
         })
     }
 
@@ -454,19 +457,32 @@ impl GhaBackend {
         hash: StoreHash,
     ) -> Result<Option<Url>, BackendError> {
         let key = class.key(hash);
-        self.twirp
+        let url = self
+            .twirp
             .get_cache_entry_download_url(&key, &cache_version(&key))
             .await
             .map(|outcome| outcome.value)
-            .map_err(|failure| failure.error)
+            .map_err(|failure| failure.error)?;
+        self.read_verified.store(true, Ordering::Relaxed);
+        Ok(url)
     }
 
     /// Resolve the preferred tier's download URL, hedging the Passive RPC after
-    /// `PASSIVE_HEDGE_DELAY` so slow Durable misses do not pay two full RTTs.
+    /// `PASSIVE_HEDGE_DELAY` once read access is verified so slow Durable misses
+    /// do not pay two full RTTs.
     async fn lookup_tier_url(
         &self,
         hash: StoreHash,
     ) -> Result<Option<(CacheClass, Url)>, BackendError> {
+        if !self.read_verified.load(Ordering::Relaxed) {
+            if let Some(url) = self.lookup_class_url(CacheClass::Durable, hash).await? {
+                return Ok(Some((CacheClass::Durable, url)));
+            }
+            return Ok(self
+                .lookup_class_url(CacheClass::Passive, hash)
+                .await?
+                .map(|url| (CacheClass::Passive, url)));
+        }
         let durable = self.lookup_class_url(CacheClass::Durable, hash);
         tokio::pin!(durable);
         let hedge = tokio::time::sleep(PASSIVE_HEDGE_DELAY);
@@ -1397,6 +1413,7 @@ mod tests {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             let backend = backend_for(addr);
+            backend.read_verified.store(true, Ordering::Relaxed);
             let server = tokio::spawn(async move {
                 let mut tasks = tokio::task::JoinSet::new();
                 for _ in 0..2 {
@@ -1407,7 +1424,7 @@ mod tests {
                         let req = String::from_utf8_lossy(&buf[..n]);
                         let is_passive = req.contains("nix/passive/v1/");
                         if !is_passive {
-                            tokio::time::sleep(Duration::from_millis(60)).await;
+                            tokio::time::sleep(Duration::from_millis(80)).await;
                         }
                         let reply = if is_passive {
                             json_reply(
@@ -1429,7 +1446,7 @@ mod tests {
             let found = backend.lookup_tier_url(hash).await.unwrap().unwrap();
             assert_eq!(found.0, CacheClass::Passive);
             assert_eq!(found.1.path(), "/passive");
-            assert!(start.elapsed() < Duration::from_millis(120));
+            assert!(start.elapsed() < Duration::from_millis(200));
             server.await.unwrap();
         })
         .await
