@@ -33,9 +33,12 @@ use super::{Response, buffered, empty, full, read_body, response, text};
 const NARINFO_TYPE: &str = "text/x-nix-narinfo";
 const NAR_TYPE: &str = "application/octet-stream";
 const NEGATIVE_TTL: Duration = Duration::from_secs(30);
+const REMOTE_NARINFO_TTL: Duration = Duration::from_secs(600);
 const MAX_NEGATIVE_ENTRIES: usize = 65_536;
-const MAX_LOCAL_ENTRIES: usize = 4096;
+const MAX_LOCAL_ENTRIES: usize = 32_768;
 const MAX_LOCAL_BYTES: usize = 32 * 1024 * 1024;
+const MAX_REMOTE_ENTRIES: usize = 32_768;
+const MAX_REMOTE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_PUT_NAME_LEN: usize = 200;
 const PUT_BUDGET: Duration = Duration::from_mins(15);
 const PUT_ADMISSION_BUDGET: Duration = Duration::from_secs(5);
@@ -46,10 +49,91 @@ struct LocalNarinfo {
     class: CacheClass,
 }
 
+struct CachedNarinfo {
+    seq: u64,
+    entry: LocalNarinfo,
+    expires_at: Option<Instant>,
+}
+
+#[derive(Default)]
+struct BoundedNarinfos {
+    entries: HashMap<StoreHash, CachedNarinfo>,
+    order: BTreeSet<(u64, StoreHash)>,
+    next_seq: u64,
+    bytes: usize,
+}
+
+impl BoundedNarinfos {
+    fn contains_key(&self, hash: &StoreHash) -> bool {
+        self.entries.contains_key(hash)
+    }
+
+    fn get(&mut self, hash: StoreHash, now: Instant) -> Option<LocalNarinfo> {
+        if self
+            .entries
+            .get(&hash)
+            .is_some_and(|cached| cached.expires_at.is_some_and(|exp| exp <= now))
+        {
+            self.remove(hash);
+            return None;
+        }
+        self.entries.get(&hash).map(|cached| cached.entry.clone())
+    }
+    fn remove(&mut self, hash: StoreHash) {
+        if let Some(old) = self.entries.remove(&hash) {
+            self.order.remove(&(old.seq, hash));
+            self.bytes -= old.entry.body.len();
+        }
+    }
+
+    fn insert(
+        &mut self,
+        hash: StoreHash,
+        class: CacheClass,
+        body: Bytes,
+        expires_at: Option<Instant>,
+        max_entries: usize,
+        max_bytes: usize,
+    ) {
+        if class == CacheClass::Passive
+            && self
+                .entries
+                .get(&hash)
+                .is_some_and(|old| old.entry.class == CacheClass::Durable)
+        {
+            return;
+        }
+        if body.len() > max_bytes {
+            return;
+        }
+        self.remove(hash);
+        while self.entries.len() >= max_entries || self.bytes + body.len() > max_bytes {
+            let Some((_, oldest)) = self.order.pop_first() else {
+                break;
+            };
+            if let Some(old) = self.entries.remove(&oldest) {
+                self.bytes -= old.entry.body.len();
+            }
+        }
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.bytes += body.len();
+        self.entries.insert(
+            hash,
+            CachedNarinfo {
+                seq,
+                entry: LocalNarinfo { body, class },
+                expires_at,
+            },
+        );
+        self.order.insert((seq, hash));
+    }
+}
+
 #[derive(Default)]
 struct Records {
-    local_narinfos: HashMap<StoreHash, LocalNarinfo>,
-    local_bytes: usize,
+    local_narinfos: BoundedNarinfos,
+    remote_narinfos: BoundedNarinfos,
     negative: HashMap<StoreHash, Instant>,
     expiry: BTreeSet<(Instant, StoreHash)>,
 }
@@ -73,10 +157,32 @@ impl Records {
         self.expiry.insert((expires, hash));
     }
 
-    fn forget_local(&mut self, hash: StoreHash) {
-        if let Some(old) = self.local_narinfos.remove(&hash) {
-            self.local_bytes -= old.body.len();
+    fn lookup(&mut self, hash: StoreHash, now: Instant) -> Option<LocalNarinfo> {
+        self.local_narinfos
+            .get(hash, now)
+            .or_else(|| self.remote_narinfos.get(hash, now))
+    }
+
+    fn remember_local(&mut self, hash: StoreHash, class: CacheClass, body: Bytes) {
+        self.forget_miss(hash);
+        self.remote_narinfos.remove(hash);
+        self.local_narinfos
+            .insert(hash, class, body, None, MAX_LOCAL_ENTRIES, MAX_LOCAL_BYTES);
+    }
+
+    fn remember_remote(&mut self, hash: StoreHash, class: CacheClass, body: Bytes, now: Instant) {
+        self.forget_miss(hash);
+        if self.local_narinfos.entries.contains_key(&hash) {
+            return;
         }
+        self.remote_narinfos.insert(
+            hash,
+            class,
+            body,
+            Some(now + REMOTE_NARINFO_TTL),
+            MAX_REMOTE_ENTRIES,
+            MAX_REMOTE_BYTES,
+        );
     }
 }
 
@@ -89,29 +195,35 @@ impl Cache {
     pub(in crate::daemon) fn publish(&self, hash: StoreHash, class: CacheClass, info: &NarInfo) {
         let body = render(info);
         let mut records = lock_or_recover(&self.records);
-        records.forget_miss(hash);
-        if class == CacheClass::Passive
-            && records
-                .local_narinfos
-                .get(&hash)
-                .is_some_and(|old| old.class == CacheClass::Durable)
-        {
-            return;
-        }
-        records.forget_local(hash);
-        if let Ok(body) = body
-            && records.local_narinfos.len() < MAX_LOCAL_ENTRIES
-            && records.local_bytes + body.len() <= MAX_LOCAL_BYTES
-        {
-            records.local_bytes += body.len();
-            records
-                .local_narinfos
-                .insert(hash, LocalNarinfo { body, class });
+        if let Ok(body) = body {
+            records.remember_local(hash, class, body);
+        } else {
+            records.forget_miss(hash);
         }
     }
 
-    pub(in crate::daemon) fn invalidate_miss(&self, hash: StoreHash) {
-        lock_or_recover(&self.records).forget_miss(hash);
+    fn remember_remote(&self, hash: StoreHash, class: CacheClass, body: Bytes) {
+        lock_or_recover(&self.records).remember_remote(hash, class, body, Instant::now());
+    }
+
+    pub(in crate::daemon) fn invalidate_remote(&self, hash: StoreHash) {
+        let mut records = lock_or_recover(&self.records);
+        records.forget_miss(hash);
+        records.remote_narinfos.remove(hash);
+    }
+
+    fn sync_remote_class(&self, hash: StoreHash, class: CacheClass, relocated: bool) {
+        let mut records = lock_or_recover(&self.records);
+        records.forget_miss(hash);
+        if relocated
+            || records
+                .remote_narinfos
+                .entries
+                .get(&hash)
+                .is_some_and(|cached| cached.entry.class != class)
+        {
+            records.remote_narinfos.remove(hash);
+        }
     }
 }
 
@@ -286,14 +398,15 @@ async fn get_narinfo(daemon: &Daemon, hash: StoreHash) -> (Response, NarinfoOutc
         return narinfo_miss();
     };
     {
-        let records = lock_or_recover(&daemon.cache.records);
-        if let Some(local) = records.local_narinfos.get(&hash) {
-            return narinfo_hit(local.clone());
+        let now = Instant::now();
+        let mut records = lock_or_recover(&daemon.cache.records);
+        if let Some(hit) = records.lookup(hash, now) {
+            return narinfo_hit(hit);
         }
         if records
             .negative
             .get(&hash)
-            .is_some_and(|expires| *expires > Instant::now())
+            .is_some_and(|expires| *expires > now)
         {
             return narinfo_miss();
         }
@@ -303,10 +416,13 @@ async fn get_narinfo(daemon: &Daemon, hash: StoreHash) -> (Response, NarinfoOutc
             // The local server owns the download route, including for remote metadata.
             hit.narinfo.url = nar_url(hash);
             match render(&hit.narinfo) {
-                Ok(body) => narinfo_hit(LocalNarinfo {
-                    body,
-                    class: hit.class,
-                }),
+                Ok(body) => {
+                    daemon.cache.remember_remote(hash, hit.class, body.clone());
+                    narinfo_hit(LocalNarinfo {
+                        body,
+                        class: hit.class,
+                    })
+                }
                 Err(error) => {
                     tracing::warn!(%hash, %error, "cannot render backend narinfo");
                     (
@@ -318,8 +434,8 @@ async fn get_narinfo(daemon: &Daemon, hash: StoreHash) -> (Response, NarinfoOutc
         }
         Ok(None) => {
             let mut records = lock_or_recover(&daemon.cache.records);
-            if let Some(local) = records.local_narinfos.get(&hash) {
-                return narinfo_hit(local.clone());
+            if let Some(local) = records.local_narinfos.get(hash, Instant::now()) {
+                return narinfo_hit(local);
             }
             records.remember_miss(hash, Instant::now());
             narinfo_miss()
@@ -372,35 +488,7 @@ async fn get_nar(
         return empty(StatusCode::NOT_FOUND);
     }
     if let ReadMethod::Head = method {
-        return match backend.lookup(hash).await {
-            Ok(Some(hit)) => {
-                if let Some(trace) = &mut trace {
-                    trace.opened(hit.class, hit.narinfo.file_size);
-                    trace.ttfb = Some(start.elapsed());
-                }
-                response(
-                    StatusCode::OK,
-                    NAR_TYPE,
-                    hit.narinfo.file_size,
-                    full(Bytes::new()),
-                )
-            }
-            Ok(None) => nar_not_found(&daemon.cache, hash),
-            Err(BackendError::Twirp {
-                code: TwirpCode::PermissionDenied,
-                ..
-            }) => {
-                daemon.latch_read_denied();
-                empty(StatusCode::NOT_FOUND)
-            }
-            Err(error) => {
-                tracing::warn!(%hash, %error, "backend NAR lookup failed");
-                if let Some(trace) = &mut trace {
-                    trace.outcome = StatusCode::BAD_GATEWAY.into();
-                }
-                text(StatusCode::BAD_GATEWAY, "backend lookup failed\n")
-            }
-        };
+        return head_nar(daemon, backend, hash, start, &mut trace).await;
     }
     let stream = match backend.open_nar(hash).await {
         Ok(Some(stream)) => stream,
@@ -427,7 +515,9 @@ async fn get_nar(
         trace.opened(stream.class, Some(stream.zstd_len));
         trace.outcome = ServerOutcome::NarStreamError("nar_stream_cancelled");
     }
-    daemon.cache.invalidate_miss(hash);
+    daemon
+        .cache
+        .sync_remote_class(hash, stream.class, stream.relocated());
     daemon.uploads.record_served(hash);
     daemon.metrics.opened_nar();
     let body = NarBody {
@@ -438,6 +528,51 @@ async fn get_nar(
     }
     .boxed_unsync();
     response(StatusCode::OK, NAR_TYPE, Some(stream.zstd_len), body)
+}
+
+async fn head_nar(
+    daemon: &Daemon,
+    backend: &crate::backend::GhaBackend,
+    hash: StoreHash,
+    start: Instant,
+    trace: &mut Option<NarTrace>,
+) -> Response {
+    if let Some((class, len)) = backend.cached_nar_info(hash) {
+        if let Some(trace) = trace {
+            trace.opened(class, Some(len));
+            trace.ttfb = Some(start.elapsed());
+        }
+        return response(StatusCode::OK, NAR_TYPE, Some(len), full(Bytes::new()));
+    }
+    match backend.lookup(hash).await {
+        Ok(Some(hit)) => {
+            if let Some(trace) = trace {
+                trace.opened(hit.class, hit.narinfo.file_size);
+                trace.ttfb = Some(start.elapsed());
+            }
+            response(
+                StatusCode::OK,
+                NAR_TYPE,
+                hit.narinfo.file_size,
+                full(Bytes::new()),
+            )
+        }
+        Ok(None) => nar_not_found(&daemon.cache, hash),
+        Err(BackendError::Twirp {
+            code: TwirpCode::PermissionDenied,
+            ..
+        }) => {
+            daemon.latch_read_denied();
+            empty(StatusCode::NOT_FOUND)
+        }
+        Err(error) => {
+            tracing::warn!(%hash, %error, "backend NAR lookup failed");
+            if let Some(trace) = trace {
+                trace.outcome = StatusCode::BAD_GATEWAY.into();
+            }
+            text(StatusCode::BAD_GATEWAY, "backend lookup failed\n")
+        }
+    }
 }
 
 struct NarBody {
@@ -550,6 +685,7 @@ impl Drop for NarTrace {
 
 fn nar_not_found(cache: &Cache, hash: StoreHash) -> Response {
     let mut records = lock_or_recover(&cache.records);
+    records.remote_narinfos.remove(hash);
     if !records.local_narinfos.contains_key(&hash) {
         records.remember_miss(hash, Instant::now());
     }
@@ -970,5 +1106,42 @@ mod tests {
         ));
         narinfo.file_hash = Some(file_hash);
         assert!(pair(&spools, hash, narinfo).is_ok());
+    }
+
+    #[test]
+    fn local_narinfo_cache_evicts_oldest_and_keeps_durable_over_passive() {
+        use super::{MAX_LOCAL_ENTRIES, MAX_REMOTE_ENTRIES};
+        use crate::backend::CacheClass;
+
+        let mut records = Records::default();
+        let now = Instant::now();
+        let first = StoreHash::parse(&"0".repeat(32)).unwrap();
+        records.remember_local(first, CacheClass::Durable, Bytes::from_static(b"durable"));
+        records.remember_local(first, CacheClass::Passive, Bytes::from_static(b"passive"));
+        assert_eq!(
+            records.lookup(first, now).unwrap().body,
+            Bytes::from_static(b"durable")
+        );
+        // Remote hits live in a separate map and never evict local publications.
+        for n in 1..=MAX_REMOTE_ENTRIES + 8 {
+            let hash = StoreHash::parse(&format!("{n:032b}")).unwrap();
+            records.remember_remote(hash, CacheClass::Durable, Bytes::from_static(b"r"), now);
+        }
+        assert_eq!(records.remote_narinfos.entries.len(), MAX_REMOTE_ENTRIES);
+        assert_eq!(
+            records.remote_narinfos.order.len(),
+            records.remote_narinfos.entries.len()
+        );
+        assert!(records.local_narinfos.entries.contains_key(&first));
+        for n in 1..=MAX_LOCAL_ENTRIES {
+            let hash = StoreHash::parse(&format!("{n:032b}")).unwrap();
+            records.remember_local(hash, CacheClass::Durable, Bytes::from_static(b"x"));
+        }
+        assert_eq!(records.local_narinfos.entries.len(), MAX_LOCAL_ENTRIES);
+        assert_eq!(
+            records.local_narinfos.order.len(),
+            records.local_narinfos.entries.len()
+        );
+        assert!(!records.local_narinfos.entries.contains_key(&first));
     }
 }

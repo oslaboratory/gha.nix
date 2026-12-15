@@ -6,6 +6,7 @@ use std::fmt;
 use std::ops::Range;
 use std::time::{Duration, SystemTime};
 
+use serde::ser::SerializeMap as _;
 use serde::{Serialize, Serializer};
 use serde_json::{Value, json};
 use tokio::time::Instant;
@@ -503,6 +504,83 @@ fn enrich_span(span: &mut Value, nix_service: bool) {
         if let Some(build_name) = build_name {
             span.insert("name".to_owned(), Value::String(build_name));
         }
+    }
+}
+
+/// Typed zero-DOM OTLP signal envelope that streams directly into a JSON writer.
+pub(super) struct SignalEnvelope<'a, T> {
+    pub(super) root: &'static str,
+    pub(super) scope: &'static str,
+    pub(super) records_key: &'static str,
+    pub(super) records: &'a [T],
+    pub(super) resource_attrs: &'a [KeyValue],
+}
+
+impl<T: Serialize> Serialize for SignalEnvelope<'_, T> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Resource<'a> {
+            attributes: &'a [KeyValue],
+        }
+        #[derive(Serialize)]
+        struct Scope {
+            name: &'static str,
+            version: &'static str,
+        }
+        struct ScopeEntry<'a, T> {
+            records_key: &'static str,
+            records: &'a [T],
+        }
+        impl<T: Serialize> Serialize for ScopeEntry<'_, T> {
+            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                let mut map = serializer.serialize_map(Some(2))?;
+                map.serialize_entry(
+                    "scope",
+                    &Scope {
+                        name: SERVICE_NAME,
+                        version: VERSION,
+                    },
+                )?;
+                map.serialize_entry(self.records_key, self.records)?;
+                map.end()
+            }
+        }
+        struct ResourceEntry<'a, T> {
+            scope: &'static str,
+            records_key: &'static str,
+            records: &'a [T],
+            resource_attrs: &'a [KeyValue],
+        }
+        impl<T: Serialize> Serialize for ResourceEntry<'_, T> {
+            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                let mut map = serializer.serialize_map(Some(2))?;
+                map.serialize_entry(
+                    "resource",
+                    &Resource {
+                        attributes: self.resource_attrs,
+                    },
+                )?;
+                map.serialize_entry(
+                    self.scope,
+                    &[ScopeEntry {
+                        records_key: self.records_key,
+                        records: self.records,
+                    }],
+                )?;
+                map.end()
+            }
+        }
+        let mut map = serializer.serialize_map(Some(1))?;
+        map.serialize_entry(
+            self.root,
+            &[ResourceEntry {
+                scope: self.scope,
+                records_key: self.records_key,
+                records: self.records,
+                resource_attrs: self.resource_attrs,
+            }],
+        )?;
+        map.end()
     }
 }
 

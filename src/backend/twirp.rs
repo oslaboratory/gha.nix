@@ -23,7 +23,7 @@ use super::{BackendEnv, BackendError, ErrorClass, TwirpCode, read_body_prefix, r
 const SERVICE: &str = "github.actions.results.api.v1.CacheService";
 const MAX_RPC_BODY: usize = 64 * 1024;
 pub(super) const PACER_SCOPE: &str = "cache upload pacer";
-const PACER_WAIT: Duration = Duration::from_secs(3);
+const PACER_WAIT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Rpc {
@@ -169,13 +169,13 @@ impl TwirpClient {
         &self,
         key: &str,
         version: &str,
-        pacer: &RatePacer,
+        pacer: Option<&RatePacer>,
     ) -> Result<RetryOutcome<CreateResult>, RetryFailure<BackendError>> {
         match self
             .call(
                 Rpc::Create,
                 &KeyVersionRequest { key, version },
-                Some(pacer),
+                pacer,
                 decode_create,
             )
             .await

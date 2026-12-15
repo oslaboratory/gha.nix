@@ -374,7 +374,7 @@ async fn start(
         config,
         backend,
         path_info,
-        path_info_slot: Semaphore::new(1),
+        path_info_slot: Semaphore::new(2),
         cache_info,
         cache: server::Cache::default(),
         uploads,
@@ -448,7 +448,7 @@ async fn service(
         daemon.uploads.capture(
             snapshot,
             &daemon.config.store_root,
-            daemon.backend.as_deref(),
+            daemon.backend.as_ref(),
             stopped,
         ),
         events::run(source, &daemon.uploads, daemon.shutdown.subscribe()),

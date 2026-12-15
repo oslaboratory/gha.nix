@@ -16,6 +16,7 @@ ed25519-dalek = "3.0.0"
 flate2 = { version = "1.1.11", default-features = false, features = [
   "rust_backend",
 ] }
+h2 = "0.4.21"
 http-body = "1.1.0"
 http-body-util = "0.1.5"
 httpdate = "1.0.3"
@@ -23,11 +24,12 @@ hyper = { version = "1.13.1", features = ["http1", "server", "client"] }
 hyper-util = { version = "0.1.22", features = ["tokio"] }
 jiff = { version = "1.1.1", default-features = false, features = ["std"] }
 rand = "0.10.5"
-# rustls-only TLS; the default-features cut drops native-tls and HTTP/2,
-# neither needed by the Azure Blob endpoints. Trust roots come from the
+# rustls-only TLS; HTTP/2 ALPN multiplexes GitHub Twirp RPCs while Azure Blob
+# and cleartext runner proxies stay on HTTP/1.1. Trust roots come from the
 # runner system store; the nix build sandbox supplies them via SSL_CERT_FILE
 # from cacert (see nix/rust/checks.nix).
 reqwest = { version = "0.13.5", default-features = false, features = [
+  "http2",
   "rustls",
   "stream",
 ] }
@@ -50,7 +52,7 @@ tokio = { version = "1.54.1", features = [
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 url = "2.5.9"
-zstd = "0.14.5"
+zstd = { version = "0.14.5", features = ["zstdmt"] }
 
 [dev-dependencies]
 # Test-only: poison-free locks for the in-process mock cache service.

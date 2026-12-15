@@ -1,29 +1,42 @@
 //! The `GNC1` packed header and the cache backend's lookup and upload contract.
 
+use std::collections::{BTreeSet, HashMap};
 use std::fmt::{self, Write as _};
 use std::path::PathBuf;
-
-use bytes::Bytes;
-use http_body::Body;
-use http_body_util::{BodyExt as _, combinators::UnsyncBoxBody};
-use sha2::{Digest, Sha256};
-use tokio::time::Instant;
-use url::Url;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use crate::nar::{Compression, NarInfo, NarInfoError, StoreHash, StorePath};
+use bytes::Bytes;
+use http_body::Body;
+use http_body_util::{BodyExt as _, Full, combinators::UnsyncBoxBody};
+use reqwest::StatusCode;
+use sha2::{Digest, Sha256};
+use tokio::sync::watch;
+use tokio::time::Instant;
+use url::{Host, Url};
 
 use super::blob::{BlobIdentity, BlobReader, BlobWriter, PackedUpload};
 use super::retry::{
     GatePermitResult, RatePacer, RetryFailure, RetryOutcome, RetryPolicy, WriteGate,
+    lock_or_recover,
 };
 use super::twirp::{CreateResult, FinalizeResult, PACER_SCOPE, TwirpClient};
-use super::{BackendEnv, BackendError, BackendServiceMetrics, ErrorClass, TwirpCode, http_client};
+use super::{
+    BackendEnv, BackendError, BackendServiceMetrics, ErrorClass, TwirpCode, blob_http_client,
+    http_client,
+};
 
 pub const MAGIC: [u8; 4] = *b"GNC1";
 pub const MAX_NARINFO_LEN: u32 = 1024 * 1024;
 const HEADER_BYTES: usize = 8;
 const PROBE_WINDOW: u64 = 64 * 1024;
 const VERSION_SUFFIX: &str = "|zstd|1.0";
+const LOCATED_TTL: Duration = Duration::from_secs(600);
+const PASSIVE_HEDGE_DELAY: Duration = Duration::from_millis(25);
+const MAX_LOCATED_ENTRIES: usize = 32_768;
+const MAX_PREFETCHED_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CacheClass {
@@ -180,6 +193,7 @@ pub struct NarStream {
     pub zstd_len: u64,
     pub class: CacheClass,
     pub body: UnsyncBoxBody<Bytes, BackendError>,
+    relocated: bool,
 }
 
 impl NarStream {
@@ -193,7 +207,19 @@ impl NarStream {
             zstd_len,
             class,
             body: body.boxed_unsync(),
+            relocated: false,
         }
+    }
+
+    /// True when opening the stream replaced or switched the previously cached blob identity.
+    #[must_use]
+    pub const fn relocated(&self) -> bool {
+        self.relocated
+    }
+
+    fn with_relocated(mut self) -> Self {
+        self.relocated = true;
+        self
     }
 }
 
@@ -205,16 +231,22 @@ impl fmt::Debug for NarStream {
     }
 }
 
+/// Compressed NAR payload backed either by a spool file or bounded memory.
+#[derive(Clone, Debug)]
+pub enum UploadPayload {
+    File(PathBuf),
+    Memory(Bytes),
+}
+
 /// Metadata and a caller-owned compressed NAR.
 pub struct UploadRequest {
     pub narinfo: NarInfo,
     pub hash: StoreHash,
     pub class: CacheClass,
     pub zstd_len: u64,
-    /// Keep the spool file and its contents in place until the upload returns.
-    pub file: PathBuf,
+    /// Keep any file-backed payload in place until the upload returns.
+    pub payload: UploadPayload,
 }
-
 impl fmt::Debug for UploadRequest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("UploadRequest")
@@ -243,12 +275,28 @@ pub enum UploadOutcome {
     },
 }
 
+type InflightLookup = watch::Receiver<Option<Result<Option<LookupHit>, ()>>>;
+
 pub struct GhaBackend {
     twirp: TwirpClient,
     writer: BlobWriter,
     reader: BlobReader,
     gate: WriteGate,
-    pacer: RatePacer,
+    pacer: Option<RatePacer>,
+    located: Mutex<LocatedCache>,
+    inflight: Mutex<HashMap<StoreHash, InflightLookup>>,
+    read_verified: AtomicBool,
+}
+
+struct InflightGuard<'a> {
+    map: &'a Mutex<HashMap<StoreHash, InflightLookup>>,
+    hash: StoreHash,
+}
+
+impl Drop for InflightGuard<'_> {
+    fn drop(&mut self) {
+        lock_or_recover(self.map).remove(&self.hash);
+    }
 }
 
 impl fmt::Debug for GhaBackend {
@@ -264,57 +312,260 @@ struct LocatedEntry {
     header: PackedHeader,
     url: Url,
     identity: BlobIdentity,
+    prefetched_nar: Option<Bytes>,
 }
 
+#[derive(Clone)]
+struct CachedLocation {
+    seq: u64,
+    class: CacheClass,
+    nar_offset: u64,
+    url: Url,
+    identity: BlobIdentity,
+    prefetched_nar: Option<Bytes>,
+    expires_at: Instant,
+}
+
+#[derive(Default)]
+struct LocatedCache {
+    entries: HashMap<StoreHash, CachedLocation>,
+    order: BTreeSet<(u64, StoreHash)>,
+    next_seq: u64,
+    prefetched_bytes: usize,
+}
+
+impl LocatedCache {
+    fn get(&mut self, hash: StoreHash, now: Instant) -> Option<CachedLocation> {
+        let (entry, fresh) = self.get_with_freshness(hash, now)?;
+        fresh.then_some(entry)
+    }
+
+    fn get_with_freshness(&self, hash: StoreHash, now: Instant) -> Option<(CachedLocation, bool)> {
+        let entry = self.entries.get(&hash)?;
+        Some((entry.clone(), entry.expires_at > now))
+    }
+
+    fn remove(&mut self, hash: StoreHash) {
+        if let Some(old) = self.entries.remove(&hash) {
+            self.order.remove(&(old.seq, hash));
+            if let Some(bytes) = old.prefetched_nar {
+                self.prefetched_bytes -= bytes.len();
+            }
+        }
+    }
+
+    fn remove_if_seq(&mut self, hash: StoreHash, seq: u64) {
+        if self
+            .entries
+            .get(&hash)
+            .is_some_and(|entry| entry.seq == seq)
+        {
+            self.remove(hash);
+        }
+    }
+
+    fn evict_oldest(&mut self) -> bool {
+        if let Some((_, oldest)) = self.order.pop_first() {
+            if let Some(old) = self.entries.remove(&oldest)
+                && let Some(bytes) = old.prefetched_nar
+            {
+                self.prefetched_bytes -= bytes.len();
+            }
+            return true;
+        }
+        false
+    }
+
+    fn insert(&mut self, hash: StoreHash, hit: &LocatedEntry, now: Instant) {
+        self.remove(hash);
+        let mut prefetched_nar = hit.prefetched_nar.clone();
+        if prefetched_nar
+            .as_ref()
+            .is_some_and(|bytes| bytes.len() > MAX_PREFETCHED_BYTES)
+        {
+            prefetched_nar = None;
+        }
+        let added_bytes = prefetched_nar.as_ref().map_or(0, Bytes::len);
+        while self.entries.len() >= MAX_LOCATED_ENTRIES
+            || self.prefetched_bytes + added_bytes > MAX_PREFETCHED_BYTES
+        {
+            if !self.evict_oldest() {
+                break;
+            }
+        }
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.prefetched_bytes += added_bytes;
+        self.entries.insert(
+            hash,
+            CachedLocation {
+                seq,
+                class: hit.class,
+                nar_offset: hit.header.nar_offset,
+                url: hit.url.clone(),
+                identity: hit.identity.clone(),
+                prefetched_nar,
+                expires_at: now + LOCATED_TTL,
+            },
+        );
+        self.order.insert((seq, hash));
+    }
+}
+
+// Only GitHub-hosted cache endpoints enforce the 200-uploads/min repository quota;
+// runner-local proxies (such as Depot's bridge cache) handle their own write admission
+// and still trip WriteGate on HTTP 429.
+fn is_github_hosted_cache(url: &Url) -> bool {
+    if url.scheme() != "https" {
+        return false;
+    }
+    let Some(Host::Domain(host)) = url.host() else {
+        return false;
+    };
+    ["githubusercontent.com", "github.com", "ghe.com"]
+        .iter()
+        .any(|suffix| {
+            host.eq_ignore_ascii_case(suffix)
+                || (host.len() > suffix.len()
+                    && host.as_bytes()[host.len() - suffix.len() - 1] == b'.'
+                    && host[host.len() - suffix.len()..].eq_ignore_ascii_case(suffix))
+        })
+}
 impl GhaBackend {
     /// # Errors
     ///
     /// Fails when the HTTP client cannot be initialized.
     pub fn new(env: &BackendEnv) -> Result<Self, BackendError> {
-        let client = http_client()?;
+        let twirp_client = http_client()?;
+        let blob_client = blob_http_client()?;
+        let pacer = is_github_hosted_cache(env.results_url()).then(RatePacer::default);
         Ok(Self {
-            twirp: TwirpClient::new(env, client.clone()),
-            writer: BlobWriter::new(client.clone()),
-            reader: BlobReader::new(client),
+            twirp: TwirpClient::new(env, twirp_client),
+            writer: BlobWriter::new(blob_client.clone()),
+            reader: BlobReader::new(blob_client),
             gate: WriteGate::default(),
-            pacer: RatePacer::default(),
+            pacer,
+            located: Mutex::new(LocatedCache::default()),
+            inflight: Mutex::new(HashMap::new()),
+            read_verified: AtomicBool::new(false),
         })
     }
 
-    async fn locate(&self, hash: StoreHash) -> Result<Option<LocatedEntry>, BackendError> {
-        for class in [CacheClass::Durable, CacheClass::Passive] {
-            let key = class.key(hash);
-            let lookup = self
-                .twirp
-                .get_cache_entry_download_url(&key, &cache_version(&key))
-                .await
-                .map_err(|failure| failure.error)?;
-            let Some(url) = lookup.value else { continue };
-            let (header, identity) = self.read_header(&url).await?;
-            let len = identity
-                .total
-                .checked_sub(header.nar_offset)
-                .filter(|len| *len != 0)
-                .ok_or(BackendError::InvalidRange("packed entry has no NAR bytes"))?;
-            validate_metadata(&header.narinfo, hash, len)?;
-            return Ok(Some(LocatedEntry {
-                class,
-                header,
-                url,
-                identity,
-            }));
-        }
-        Ok(None)
+    async fn lookup_class_url(
+        &self,
+        class: CacheClass,
+        hash: StoreHash,
+    ) -> Result<Option<Url>, BackendError> {
+        let key = class.key(hash);
+        let url = self
+            .twirp
+            .get_cache_entry_download_url(&key, &cache_version(&key))
+            .await
+            .map(|outcome| outcome.value)
+            .map_err(|failure| failure.error)?;
+        self.read_verified.store(true, Ordering::Relaxed);
+        Ok(url)
     }
 
-    async fn read_header(&self, url: &Url) -> Result<(PackedHeader, BlobIdentity), BackendError> {
+    /// Resolve the preferred tier's download URL, hedging the Passive RPC after
+    /// `PASSIVE_HEDGE_DELAY` once read access is verified so slow Durable misses
+    /// do not pay two full RTTs.
+    async fn lookup_tier_url(
+        &self,
+        hash: StoreHash,
+    ) -> Result<Option<(CacheClass, Url)>, BackendError> {
+        if !self.read_verified.load(Ordering::Relaxed) {
+            if let Some(url) = self.lookup_class_url(CacheClass::Durable, hash).await? {
+                return Ok(Some((CacheClass::Durable, url)));
+            }
+            return Ok(self
+                .lookup_class_url(CacheClass::Passive, hash)
+                .await?
+                .map(|url| (CacheClass::Passive, url)));
+        }
+        let durable = self.lookup_class_url(CacheClass::Durable, hash);
+        tokio::pin!(durable);
+        let hedge = tokio::time::sleep(PASSIVE_HEDGE_DELAY);
+        tokio::pin!(hedge);
+        tokio::select! {
+            biased;
+            result = &mut durable => match result? {
+                Some(url) => Ok(Some((CacheClass::Durable, url))),
+                None => Ok(self
+                    .lookup_class_url(CacheClass::Passive, hash)
+                    .await?
+                    .map(|url| (CacheClass::Passive, url))),
+            },
+            () = &mut hedge => {
+                let passive = self.lookup_class_url(CacheClass::Passive, hash);
+                tokio::pin!(passive);
+                let mut passive_result: Option<Result<Option<Url>, BackendError>> = None;
+                loop {
+                    tokio::select! {
+                        biased;
+                        result = &mut durable => {
+                            if let Some(url) = result? {
+                                return Ok(Some((CacheClass::Durable, url)));
+                            }
+                            let url = match passive_result {
+                                Some(result) => result?,
+                                None => passive.await?,
+                            };
+                            return Ok(url.map(|url| (CacheClass::Passive, url)));
+                        }
+                        result = &mut passive, if passive_result.is_none() => {
+                            passive_result = Some(result);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    async fn locate(&self, hash: StoreHash) -> Result<Option<LocatedEntry>, BackendError> {
+        let Some((class, url)) = self.lookup_tier_url(hash).await? else {
+            return Ok(None);
+        };
+        let (header, identity, prefetched_nar) = self.read_header(&url).await?;
+        let len = identity
+            .total
+            .checked_sub(header.nar_offset)
+            .filter(|len| *len != 0)
+            .ok_or(BackendError::InvalidRange("packed entry has no NAR bytes"))?;
+        validate_metadata(&header.narinfo, hash, len)?;
+        Ok(Some(LocatedEntry {
+            class,
+            header,
+            url,
+            identity,
+            prefetched_nar,
+        }))
+    }
+
+    async fn read_header(
+        &self,
+        url: &Url,
+    ) -> Result<(PackedHeader, BlobIdentity, Option<Bytes>), BackendError> {
         let deadline = Instant::now() + RetryPolicy::default_read().operation_budget;
         let first = self
             .reader
             .read_header_window(url, 0..PROBE_WINDOW, None, deadline)
             .await?;
-        let header = match parse_packed_header(&first.bytes) {
-            Ok(header) => header,
+        let (header, prefetched_nar) = match parse_packed_header(&first.bytes) {
+            Ok(header) => {
+                let prefetched = if first.bytes.len() as u64 == first.identity.total
+                    && header.nar_offset < first.identity.total
+                {
+                    // Copy into a right-sized buffer so the cache does not pin the whole
+                    // 64 KiB probe allocation behind a tiny NAR suffix.
+                    usize::try_from(header.nar_offset)
+                        .ok()
+                        .map(|offset| Bytes::copy_from_slice(&first.bytes[offset..]))
+                } else {
+                    None
+                };
+                (header, prefetched)
+            }
             Err(PackedError::Truncated { have, need }) if (need as u64) <= first.identity.total => {
                 let remainder = self
                     .reader
@@ -328,11 +579,11 @@ impl GhaBackend {
                 let mut bytes = Vec::with_capacity(need);
                 bytes.extend_from_slice(&first.bytes);
                 bytes.extend_from_slice(&remainder.bytes);
-                parse_packed_header(&bytes)?
+                (parse_packed_header(&bytes)?, None)
             }
             Err(error) => return Err(error.into()),
         };
-        Ok((header, first.identity))
+        Ok((header, first.identity, prefetched_nar))
     }
 
     /// Reserve and publish the immutable entry, or report why it was not written.
@@ -355,9 +606,11 @@ impl GhaBackend {
                 if matches!(
                     outcome,
                     UploadOutcome::Uploaded { .. } | UploadOutcome::AlreadyPresent { .. }
-                ) && let Some(probe) = probe
-                {
-                    probe.record_success();
+                ) {
+                    lock_or_recover(&self.located).remove(req.hash);
+                    if let Some(probe) = probe {
+                        probe.record_success();
+                    }
                 }
                 Ok(outcome)
             }
@@ -384,14 +637,14 @@ impl GhaBackend {
         let zstd_len = req.zstd_len;
         validate_metadata(&req.narinfo, req.hash, zstd_len)?;
         let header = write_packed_header(&req.narinfo)?;
-        let transfer = PackedUpload::prepare(Bytes::from(header), &req.file, zstd_len).await?;
+        let transfer = PackedUpload::prepare(Bytes::from(header), &req.payload, zstd_len).await?;
         let total = transfer.total;
         let key = req.class.key(req.hash);
         let version = cache_version(&key);
         let mut stats = UploadStats::default();
         let create = stats.record(
             self.twirp
-                .create_cache_entry(&key, &version, &self.pacer)
+                .create_cache_entry(&key, &version, self.pacer.as_ref())
                 .await,
         );
         let url = match create {
@@ -466,16 +719,93 @@ impl GhaBackend {
         Ok(stats.already_present())
     }
 
-    /// Look up the preferred cache tier and validate its metadata.
+    /// Check whether either cache tier holds an entry without downloading its header.
+    ///
+    /// # Errors
+    ///
+    /// Propagates cache service RPC errors.
+    pub async fn exists(&self, hash: StoreHash) -> Result<bool, BackendError> {
+        if lock_or_recover(&self.located)
+            .get(hash, Instant::now())
+            .is_some()
+        {
+            return Ok(true);
+        }
+        Ok(self.lookup_tier_url(hash).await?.is_some())
+    }
+
+    /// Return cached `(class, zstd_len)` when a live location is already known.
+    #[must_use]
+    pub fn cached_nar_info(&self, hash: StoreHash) -> Option<(CacheClass, u64)> {
+        lock_or_recover(&self.located)
+            .get(hash, Instant::now())
+            .map(|entry| (entry.class, entry.identity.total - entry.nar_offset))
+    }
+
+    async fn locate_and_cache(&self, hash: StoreHash) -> Result<Option<LookupHit>, BackendError> {
+        let Some(hit) = self.locate(hash).await? else {
+            return Ok(None);
+        };
+        lock_or_recover(&self.located).insert(hash, &hit, Instant::now());
+        Ok(Some(LookupHit {
+            narinfo: hit.header.narinfo,
+            class: hit.class,
+        }))
+    }
+
+    /// Look up the preferred cache tier for `hash`, coalescing concurrent callers.
     ///
     /// # Errors
     ///
     /// Propagates cache service, transfer or packed metadata errors.
     pub async fn lookup(&self, hash: StoreHash) -> Result<Option<LookupHit>, BackendError> {
-        Ok(self.locate(hash).await?.map(|hit| LookupHit {
-            narinfo: hit.header.narinfo,
-            class: hit.class,
-        }))
+        loop {
+            let wait = {
+                let mut inflight = lock_or_recover(&self.inflight);
+                if let Some(rx) = inflight.get(&hash) {
+                    Err(rx.clone())
+                } else {
+                    let (tx, rx) = watch::channel(None);
+                    inflight.insert(hash, rx);
+                    Ok(tx)
+                }
+            };
+            match wait {
+                Err(mut rx) => loop {
+                    let outcome = rx.borrow().clone();
+                    if let Some(outcome) = outcome {
+                        if let Ok(hit) = outcome {
+                            return Ok(hit);
+                        }
+                        // Leader failed: probe directly instead of serializing retries behind peers.
+                        return self.locate_and_cache(hash).await;
+                    }
+                    if rx.changed().await.is_err() {
+                        // Leader was cancelled before publishing; re-enter to elect a new leader.
+                        break;
+                    }
+                },
+                Ok(tx) => {
+                    let guard = InflightGuard {
+                        map: &self.inflight,
+                        hash,
+                    };
+                    let outcome = self.locate_and_cache(hash).await;
+                    // Remove the inflight entry before waking followers so they never observe
+                    // a stale completed receiver in the map.
+                    drop(guard);
+                    match &outcome {
+                        Ok(hit) => {
+                            let _ = tx.send(Some(Ok(hit.clone())));
+                        }
+                        Err(_) => {
+                            let _ = tx.send(Some(Err(())));
+                        }
+                    }
+                    return outcome;
+                }
+            }
+        }
     }
 
     /// Open a ranged stream for the compressed NAR in the preferred cache tier.
@@ -484,18 +814,85 @@ impl GhaBackend {
     ///
     /// Propagates cache service, metadata or stream initialization errors.
     pub async fn open_nar(&self, hash: StoreHash) -> Result<Option<NarStream>, BackendError> {
-        let Some(hit) = self.locate(hash).await? else {
+        let now = Instant::now();
+        let cached = lock_or_recover(&self.located).get_with_freshness(hash, now);
+        if let Some((cached, fresh)) = cached {
+            if fresh && let Some(bytes) = cached.prefetched_nar {
+                let len = bytes.len() as u64;
+                let body = Full::new(bytes).map_err(|never| match never {});
+                return Ok(Some(NarStream::new(len, cached.class, body)));
+            }
+            let len = cached.identity.total - cached.nar_offset;
+            if fresh {
+                match self
+                    .reader
+                    .open_nar_stream(cached.url, cached.nar_offset, cached.identity.clone())
+                    .await
+                {
+                    Ok(body) => return Ok(Some(NarStream::new(len, cached.class, body))),
+                    Err(error) if is_stale_location(&error) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            // Reuse known nar_offset and ETag on URL refresh so we skip re-reading the header.
+            if let Some((class, fresh_url)) = self.lookup_tier_url(hash).await? {
+                if class == cached.class {
+                    match self
+                        .reader
+                        .open_nar_stream(
+                            fresh_url.clone(),
+                            cached.nar_offset,
+                            cached.identity.clone(),
+                        )
+                        .await
+                    {
+                        Ok(body) => {
+                            let mut located = lock_or_recover(&self.located);
+                            if let Some(entry) = located.entries.get_mut(&hash)
+                                && entry.seq == cached.seq
+                            {
+                                entry.url = fresh_url;
+                                entry.expires_at = Instant::now() + LOCATED_TTL;
+                            }
+                            return Ok(Some(NarStream::new(len, class, body)));
+                        }
+                        Err(error) if is_stale_location(&error) => {
+                            lock_or_recover(&self.located).remove_if_seq(hash, cached.seq);
+                        }
+                        Err(error) => return Err(error),
+                    }
+                } else {
+                    lock_or_recover(&self.located).remove_if_seq(hash, cached.seq);
+                }
+            } else {
+                lock_or_recover(&self.located).remove_if_seq(hash, cached.seq);
+                return Ok(None);
+            }
+        }
+        let Some((class, url)) = self.lookup_tier_url(hash).await? else {
             return Ok(None);
         };
-        let len = hit.identity.total - hit.header.nar_offset;
-        let body = self
-            .reader
-            .open_nar_stream(hit.url, hit.header.nar_offset, hit.identity)
-            .await?;
-        Ok(Some(NarStream::new(len, hit.class, body)))
+        let packed = self.reader.open_packed_nar_stream(url.clone()).await?;
+        let len = packed
+            .identity
+            .total
+            .checked_sub(packed.header.nar_offset)
+            .filter(|len| *len != 0)
+            .ok_or(BackendError::InvalidRange("packed entry has no NAR bytes"))?;
+        validate_metadata(&packed.header.narinfo, hash, len)?;
+        let entry = LocatedEntry {
+            class,
+            header: packed.header,
+            url,
+            identity: packed.identity,
+            prefetched_nar: None,
+        };
+        lock_or_recover(&self.located).insert(hash, &entry, Instant::now());
+        Ok(Some(
+            NarStream::new(len, class, packed.body).with_relocated(),
+        ))
     }
 
-    #[must_use]
     pub fn write_gate_until(&self) -> Option<Instant> {
         self.gate.closed_until()
     }
@@ -560,6 +957,20 @@ fn validate_metadata(info: &NarInfo, hash: StoreHash, zstd_len: u64) -> Result<(
     Ok(())
 }
 
+fn is_stale_location(error: &BackendError) -> bool {
+    matches!(
+        error,
+        BackendError::BlobService {
+            status: StatusCode::FORBIDDEN | StatusCode::NOT_FOUND,
+            ..
+        } | BackendError::HttpStatus {
+            status: StatusCode::FORBIDDEN | StatusCode::NOT_FOUND,
+            ..
+        } | BackendError::InvalidHeader("ETag")
+            | BackendError::InvalidRange(_)
+    )
+}
+
 impl From<PackedError> for BackendError {
     fn from(error: PackedError) -> Self {
         match error {
@@ -616,7 +1027,7 @@ mod tests {
             hash: StoreHash::parse(HASH).unwrap(),
             class: CacheClass::Durable,
             zstd_len: 3,
-            file: file.path().to_owned(),
+            payload: UploadPayload::File(file.path().to_owned()),
         };
         (file, request)
     }
@@ -790,5 +1201,255 @@ mod tests {
             );
             assert_eq!(server.await.unwrap().len(), 3);
         }).await.unwrap();
+    }
+
+    #[test]
+    fn github_hosted_cache_detection_scopes_pacer_to_github_https() {
+        for url in [
+            "https://results-receiver.actions.githubusercontent.com/",
+            "https://api.github.com/",
+            "https://results.tenant.ghe.com/",
+        ] {
+            assert!(is_github_hosted_cache(&Url::parse(url).unwrap()), "{url}");
+        }
+        for url in [
+            "http://192.168.127.1:8080/",
+            "http://127.0.0.1:8080/",
+            "http://results-receiver.actions.githubusercontent.com/",
+            "https://cache.depot.dev/",
+            "https://notgithub.com/",
+        ] {
+            assert!(!is_github_hosted_cache(&Url::parse(url).unwrap()), "{url}");
+        }
+    }
+
+    #[tokio::test]
+    async fn lookup_prefetches_small_nar_without_second_round_trip() {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let backend = backend_for(addr);
+            let mut packed = write_packed_header(&sample_narinfo()).unwrap();
+            packed.extend_from_slice(b"nar");
+            let total = packed.len();
+            let server = tokio::spawn(async move {
+                let lookup = json_reply(
+                    "200 OK",
+                    &format!(
+                        r#"{{"ok":true,"matched_key":"nix/v1/{HASH}","signed_download_url":"http://{addr}/blob"}}"#
+                    ),
+                );
+                let mut blob = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Length: {total}\r\n\
+                    Content-Range: bytes 0-{}/{total}\r\nETag: \"v1\"\r\n\
+                    Connection: close\r\n\r\n",
+                    total - 1
+                )
+                .into_bytes();
+                blob.extend_from_slice(&packed);
+                serve(listener, &[lookup.as_bytes(), &blob]).await
+            });
+            let hash = StoreHash::parse(HASH).unwrap();
+            let hit = backend.lookup(hash).await.unwrap().unwrap();
+            assert_eq!(hit.class, CacheClass::Durable);
+            let stream = backend.open_nar(hash).await.unwrap().unwrap();
+            assert_eq!(stream.zstd_len, 3);
+            assert_eq!(stream.body.collect().await.unwrap().to_bytes(), &b"nar"[..]);
+            let requests = server.await.unwrap();
+            assert_eq!(requests.len(), 2);
+            assert!(requests[0].contains("/GetCacheEntryDownloadURL "));
+            assert!(requests[1].starts_with("GET /blob "));
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn open_nar_re_locates_when_cached_signed_url_expires() {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let backend = backend_for(addr);
+            let probe_len = usize::try_from(PROBE_WINDOW).unwrap();
+            let payload = vec![b'z'; probe_len + 16];
+            let mut narinfo = sample_narinfo();
+            narinfo.file_size = Some(payload.len() as u64);
+            let header = write_packed_header(&narinfo).unwrap();
+            let header_len = header.len();
+            let mut packed = header;
+            packed.extend_from_slice(&payload);
+            let total = packed.len();
+            let first_chunk = packed[..probe_len].to_vec();
+            let nar_bytes = payload.clone();
+            let server = tokio::spawn(async move {
+                let stale_lookup = json_reply(
+                    "200 OK",
+                    &format!(
+                        r#"{{"ok":true,"matched_key":"nix/v1/{HASH}","signed_download_url":"http://{addr}/blob?v=1"}}"#
+                    ),
+                );
+                let fresh_lookup = json_reply(
+                    "200 OK",
+                    &format!(
+                        r#"{{"ok":true,"matched_key":"nix/v1/{HASH}","signed_download_url":"http://{addr}/blob?v=2"}}"#
+                    ),
+                );
+                let mut probe = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\n\
+                    Content-Range: bytes 0-{}/{total}\r\nETag: \"v1\"\r\n\
+                    Connection: close\r\n\r\n",
+                    first_chunk.len(),
+                    first_chunk.len() - 1
+                )
+                .into_bytes();
+                probe.extend_from_slice(&first_chunk);
+                let expired = b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let mut nar_reply = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\n\
+                    Content-Range: bytes {header_len}-{}/{total}\r\nETag: \"v1\"\r\n\
+                    Connection: close\r\n\r\n",
+                    nar_bytes.len(),
+                    total - 1
+                )
+                .into_bytes();
+                nar_reply.extend_from_slice(&nar_bytes);
+                serve(
+                    listener,
+                    &[
+                        stale_lookup.as_bytes(),
+                        &probe,
+                        expired,
+                        fresh_lookup.as_bytes(),
+                        &nar_reply,
+                    ],
+                )
+                .await
+            });
+            let hash = StoreHash::parse(HASH).unwrap();
+            assert!(backend.lookup(hash).await.unwrap().is_some());
+            let stream = backend.open_nar(hash).await.unwrap().unwrap();
+            assert_eq!(stream.body.collect().await.unwrap().to_bytes(), payload);
+            let requests = server.await.unwrap();
+            assert_eq!(requests.len(), 5);
+            assert!(requests[2].starts_with("GET /blob?v=1 "));
+            assert!(requests[4].starts_with("GET /blob?v=2 "));
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn exists_checks_twirp_without_downloading_blob_header() {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let backend = backend_for(addr);
+            let server = tokio::spawn(async move {
+                let found = json_reply(
+                    "200 OK",
+                    &format!(
+                        r#"{{"ok":true,"matched_key":"nix/v1/{HASH}","signed_download_url":"http://{addr}/blob"}}"#
+                    ),
+                );
+                serve(listener, &[found.as_bytes()]).await
+            });
+            let hash = StoreHash::parse(HASH).unwrap();
+            assert!(backend.exists(hash).await.unwrap());
+            let requests = server.await.unwrap();
+            assert_eq!(requests.len(), 1);
+            assert!(requests[0].contains("/GetCacheEntryDownloadURL "));
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn concurrent_lookups_coalesce_into_one_remote_fetch() {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let backend = std::sync::Arc::new(backend_for(addr));
+            let mut packed = write_packed_header(&sample_narinfo()).unwrap();
+            packed.extend_from_slice(b"nar");
+            let total = packed.len();
+            let server = tokio::spawn(async move {
+                let lookup = json_reply(
+                    "200 OK",
+                    &format!(
+                        r#"{{"ok":true,"matched_key":"nix/v1/{HASH}","signed_download_url":"http://{addr}/blob"}}"#
+                    ),
+                );
+                let mut blob = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Length: {total}\r\n\
+                    Content-Range: bytes 0-{}/{total}\r\nETag: \"v1\"\r\n\
+                    Connection: close\r\n\r\n",
+                    total - 1
+                )
+                .into_bytes();
+                blob.extend_from_slice(&packed);
+                serve(listener, &[lookup.as_bytes(), &blob]).await
+            });
+            let hash = StoreHash::parse(HASH).unwrap();
+            let (a, b, c) = tokio::join!(
+                backend.lookup(hash),
+                backend.lookup(hash),
+                backend.lookup(hash),
+            );
+            assert_eq!(a.unwrap().unwrap().class, CacheClass::Durable);
+            assert_eq!(b.unwrap().unwrap().class, CacheClass::Durable);
+            assert_eq!(c.unwrap().unwrap().class, CacheClass::Durable);
+            let requests = server.await.unwrap();
+            assert_eq!(requests.len(), 2);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn hedged_lookup_starts_passive_while_durable_is_slow_and_prefers_durable() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let backend = backend_for(addr);
+            backend.read_verified.store(true, Ordering::Relaxed);
+            let server = tokio::spawn(async move {
+                let mut tasks = tokio::task::JoinSet::new();
+                for _ in 0..2 {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    tasks.spawn(async move {
+                        let mut buf = vec![0_u8; 2048];
+                        let n = socket.read(&mut buf).await.unwrap();
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let is_passive = req.contains("nix/passive/v1/");
+                        if !is_passive {
+                            tokio::time::sleep(Duration::from_millis(80)).await;
+                        }
+                        let reply = if is_passive {
+                            json_reply(
+                                "200 OK",
+                                &format!(
+                                    r#"{{"ok":true,"matched_key":"nix/passive/v1/{HASH}","signed_download_url":"http://{addr}/passive"}}"#
+                                ),
+                            )
+                        } else {
+                            json_reply("200 OK", r#"{"ok":false}"#)
+                        };
+                        socket.write_all(reply.as_bytes()).await.unwrap();
+                    });
+                }
+                while tasks.join_next().await.is_some() {}
+            });
+            let start = Instant::now();
+            let hash = StoreHash::parse(HASH).unwrap();
+            let found = backend.lookup_tier_url(hash).await.unwrap().unwrap();
+            assert_eq!(found.0, CacheClass::Passive);
+            assert_eq!(found.1.path(), "/passive");
+            assert!(start.elapsed() < Duration::from_millis(200));
+            server.await.unwrap();
+        })
+        .await
+        .unwrap();
     }
 }

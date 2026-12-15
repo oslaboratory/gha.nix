@@ -16,9 +16,9 @@ use crate::backend::ENV_RUNTIME_TOKEN;
 use crate::nar::{STORE_DIR, StorePath, is_nix_base32_byte, nix_base32_encode};
 use crate::otel::clear_export_env;
 
-pub(super) const PATH_INFO_BATCH: usize = 32;
+pub(super) const PATH_INFO_BATCH: usize = 128;
 const QUERY_BUDGET: Duration = Duration::from_secs(30);
-const STDOUT_LIMIT: u64 = PATH_INFO_BATCH as u64 * 1024 * 1024;
+const STDOUT_LIMIT: u64 = 64 * 1024 * 1024;
 const STDERR_LIMIT: u64 = 64 * 1024;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -88,26 +88,48 @@ impl PathInfoSource for NixPathInfo {
 async fn query_resilient(
     paths: &[StorePath],
 ) -> Result<HashMap<StorePath, PathInfo>, PathInfoError> {
-    let result = match query(paths).await {
-        Err(PathInfoError::DaemonInterrupted(_)) => query(paths).await,
-        result => result,
-    };
-    match result {
-        Err(PathInfoError::MissingPath(_)) if paths.len() == 1 => return Ok(HashMap::new()),
-        Err(PathInfoError::MissingPath(_) | PathInfoError::DaemonInterrupted(_))
-            if paths.len() > 1 => {}
-        result => return result,
-    }
-
+    resolve_with_bisection(paths, query).await
+}
+async fn resolve_with_bisection<'a, F, Fut>(
+    paths: &'a [StorePath],
+    mut run: F,
+) -> Result<HashMap<StorePath, PathInfo>, PathInfoError>
+where
+    F: FnMut(&'a [StorePath]) -> Fut,
+    Fut: Future<Output = Result<HashMap<StorePath, PathInfo>, PathInfoError>>,
+{
     let mut recovered = HashMap::with_capacity(paths.len());
-    for path in paths {
-        match query(std::slice::from_ref(path)).await {
+    let mut pending = vec![paths];
+    let mut retried_root = false;
+    while let Some(slice) = pending.pop() {
+        let result = match run(slice).await {
+            Err(PathInfoError::DaemonInterrupted(_))
+                if slice.len() == paths.len() && !retried_root =>
+            {
+                retried_root = true;
+                run(slice).await
+            }
+            result => result,
+        };
+        match result {
             Ok(records) => recovered.extend(records),
-            Err(PathInfoError::MissingPath(_)) => {}
-            // A service-wide failure on an individual request cannot be isolated further.
+            Err(PathInfoError::MissingPath(_)) if slice.len() == 1 => {}
+            Err(
+                PathInfoError::MissingPath(_)
+                | PathInfoError::DaemonInterrupted(_)
+                | PathInfoError::Exit(_)
+                | PathInfoError::Json(_)
+                | PathInfoError::Field(_)
+                | PathInfoError::OutputLimit,
+            ) if slice.len() > 1 => {
+                let mid = slice.len() / 2;
+                pending.push(&slice[mid..]);
+                pending.push(&slice[..mid]);
+            }
+            // A service-wide failure on a single path cannot be isolated further.
             Err(error) if recovered.is_empty() => return Err(error),
             Err(error) => {
-                tracing::warn!(%error, "stopping individual nix path-info queries");
+                tracing::warn!(%error, "stopping bisected nix path-info queries");
                 break;
             }
         }
@@ -327,5 +349,50 @@ mod tests {
             classify_exit(status, "error: Connection reset by peer"),
             PathInfoError::DaemonInterrupted(_)
         ));
+    }
+
+    #[tokio::test]
+    async fn bisection_isolates_missing_path_in_logarithmic_calls() {
+        use std::collections::HashMap;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use super::{PathInfo, resolve_with_bisection};
+
+        let paths: Vec<StorePath> = (0_u8..16)
+            .map(|i| StorePath::parse(&format!("/nix/store/{i:032}-pkg{i}")).unwrap())
+            .collect();
+        let missing = paths[11].clone();
+        let calls = AtomicUsize::new(0);
+        let records = resolve_with_bisection(&paths, |slice| {
+            let calls = &calls;
+            let missing = &missing;
+            async move {
+                calls.fetch_add(1, Ordering::Relaxed);
+                if slice.iter().any(|path| path == missing) {
+                    return Err(PathInfoError::MissingPath(ExitStatus::from_raw(256)));
+                }
+                let mut map = HashMap::with_capacity(slice.len());
+                for path in slice {
+                    map.insert(
+                        path.clone(),
+                        PathInfo {
+                            nar_hash: format!("sha256:{}", nix_base32_encode(&[1; 32])),
+                            nar_size: 10,
+                            references: Vec::new(),
+                            deriver: None,
+                            signatures: Vec::new(),
+                            ca: None,
+                            provenance: None,
+                        },
+                    );
+                }
+                Ok(map)
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(records.len(), 15);
+        assert!(!records.contains_key(&missing));
+        assert_eq!(calls.load(Ordering::Relaxed), 9);
     }
 }

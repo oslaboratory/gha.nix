@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use sha2::{Digest, Sha256};
 
 use super::nix_base32_encode;
+const COPY_BUF_LEN: usize = 128 * 1024;
 
 /// A filesystem node or destination could not be serialized as a NAR.
 #[derive(Debug, thiserror::Error)]
@@ -45,7 +46,16 @@ pub enum NarEncodeError {
 /// that shrink during encoding produce their own error variants.
 pub fn encode_path(root: &Path, sink: &mut dyn Write) -> Result<(), NarEncodeError> {
     write_str(sink, b"nix-archive-1")?;
-    encode_node(sink, root)
+    let mut state = EncodeState {
+        path: root.to_path_buf(),
+        buf: vec![0; COPY_BUF_LEN],
+    };
+    encode_node(sink, &mut state, None)
+}
+
+struct EncodeState {
+    path: PathBuf,
+    buf: Vec<u8>,
 }
 
 /// Hashes and counts the bytes accepted by a writer.
@@ -89,59 +99,100 @@ impl<W: Write> Write for NarHasher<W> {
     }
 }
 
-fn encode_node(w: &mut dyn Write, path: &Path) -> Result<(), NarEncodeError> {
-    let meta = fs::symlink_metadata(path)?;
-    let file_type = meta.file_type();
+fn encode_node(
+    w: &mut dyn Write,
+    state: &mut EncodeState,
+    hint: Option<fs::FileType>,
+) -> Result<(), NarEncodeError> {
     write_str(w, b"(")?;
     write_str(w, b"type")?;
-    if file_type.is_file() {
-        write_str(w, b"regular")?;
-        if meta.permissions().mode() & 0o100 != 0 {
-            write_str(w, b"executable")?;
-            write_str(w, b"")?;
-        }
-        write_str(w, b"contents")?;
-        write_file_contents(w, path, meta.len())?;
-    } else if file_type.is_symlink() {
-        write_str(w, b"symlink")?;
-        write_str(w, b"target")?;
-        let target = fs::read_link(path)?;
-        write_str(w, target.as_os_str().as_bytes())?;
-    } else if file_type.is_dir() {
-        write_str(w, b"directory")?;
-        let mut entries = fs::read_dir(path)?
-            .map(|entry| entry.map(|e| e.file_name()))
-            .collect::<io::Result<Vec<_>>>()?;
-        // NAR mandates a canonical order: sort by raw name bytes.
-        entries.sort_unstable_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
-        for name in entries {
-            write_str(w, b"entry")?;
-            write_str(w, b"(")?;
-            write_str(w, b"name")?;
-            write_str(w, name.as_bytes())?;
-            write_str(w, b"node")?;
-            encode_node(w, &path.join(&name))?;
-            write_str(w, b")")?;
-        }
+    if hint.is_some_and(|ft| ft.is_dir()) {
+        encode_dir(w, state)?;
+    } else if hint.is_some_and(|ft| ft.is_symlink()) {
+        encode_symlink(w, &state.path)?;
     } else {
-        return Err(NarEncodeError::UnsupportedNode(path.to_owned()));
+        let meta = fs::symlink_metadata(&state.path)?;
+        let file_type = meta.file_type();
+        if file_type.is_file() {
+            write_str(w, b"regular")?;
+            if meta.permissions().mode() & 0o100 != 0 {
+                write_str(w, b"executable")?;
+                write_str(w, b"")?;
+            }
+            write_str(w, b"contents")?;
+            write_file_contents(w, &state.path, meta.len(), &mut state.buf)?;
+        } else if file_type.is_symlink() {
+            encode_symlink(w, &state.path)?;
+        } else if file_type.is_dir() {
+            encode_dir(w, state)?;
+        } else {
+            return Err(NarEncodeError::UnsupportedNode(state.path.clone()));
+        }
     }
     write_str(w, b")")?;
     Ok(())
 }
 
+fn encode_symlink(w: &mut dyn Write, path: &Path) -> Result<(), NarEncodeError> {
+    write_str(w, b"symlink")?;
+    write_str(w, b"target")?;
+    let target = fs::read_link(path)?;
+    write_str(w, target.as_os_str().as_bytes())?;
+    Ok(())
+}
+
+fn encode_dir(w: &mut dyn Write, state: &mut EncodeState) -> Result<(), NarEncodeError> {
+    write_str(w, b"directory")?;
+    let mut entries = fs::read_dir(&state.path)?
+        .map(|entry| {
+            let entry = entry?;
+            Ok((entry.file_name(), entry.file_type().ok()))
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    // NAR mandates a canonical order: sort by raw name bytes.
+    entries.sort_unstable_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+    for (name, file_type) in entries {
+        write_str(w, b"entry")?;
+        write_str(w, b"(")?;
+        write_str(w, b"name")?;
+        write_str(w, name.as_bytes())?;
+        write_str(w, b"node")?;
+        state.path.push(&name);
+        let result = encode_node(w, state, file_type);
+        state.path.pop();
+        result?;
+        write_str(w, b")")?;
+    }
+    Ok(())
+}
+
 /// Streams a regular file's contents as one framed string without buffering
 /// the whole file: header from the stat size, then exactly that many bytes.
-fn write_file_contents(w: &mut dyn Write, path: &Path, len: u64) -> Result<(), NarEncodeError> {
+fn write_file_contents(
+    w: &mut dyn Write,
+    path: &Path,
+    len: u64,
+    buf: &mut [u8],
+) -> Result<(), NarEncodeError> {
     w.write_all(&len.to_le_bytes())?;
-    let file = fs::File::open(path)?;
-    let copied = io::copy(&mut file.take(len), w)?;
-    if copied != len {
-        return Err(NarEncodeError::ShortFile {
-            path: path.to_owned(),
-            expected: len,
-            actual: copied,
-        });
+    let mut file = fs::File::open(path)?;
+    let mut remaining = len;
+    while remaining != 0 {
+        let limit = usize::try_from(remaining.min(buf.len() as u64)).unwrap_or(buf.len());
+        let read = match file.read(&mut buf[..limit]) {
+            Ok(read) => read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error.into()),
+        };
+        if read == 0 {
+            return Err(NarEncodeError::ShortFile {
+                path: path.to_owned(),
+                expected: len,
+                actual: len - remaining,
+            });
+        }
+        w.write_all(&buf[..read])?;
+        remaining -= read as u64;
     }
     write_padding(w, len)?;
     Ok(())

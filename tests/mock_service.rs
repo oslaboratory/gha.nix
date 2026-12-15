@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use gha_nix_cache::backend::{
-    BackendError, CacheClass, UploadOutcome, UploadRequest, write_packed_header,
+    BackendError, CacheClass, UploadOutcome, UploadPayload, UploadRequest, write_packed_header,
 };
 use gha_nix_cache::nar::{Compression, NarInfo, STORE_DIR, StoreHash};
 use http_body_util::BodyExt as _;
@@ -34,7 +34,7 @@ fn request(hash: &str, class: CacheClass, bytes: &[u8]) -> (NamedTempFile, Uploa
         hash: StoreHash::parse(hash).unwrap(),
         class,
         zstd_len,
-        file: file.path().to_owned(),
+        payload: UploadPayload::File(file.path().to_owned()),
     };
     (file, request)
 }
@@ -191,7 +191,7 @@ async fn interrupted_nar_resumes_at_the_first_unread_byte_with_the_same_etag() {
         backend.upload(&request).await.unwrap();
 
         let prefix_len = 12;
-        let disconnect = service.interrupt_next_nar(prefix_len);
+        let disconnect = service.interrupt_next_nar(header_len + prefix_len);
         let mut stream = backend.open_nar(request.hash).await.unwrap().unwrap().body;
         let mut received = Vec::new();
         while received.len() < prefix_len {
@@ -204,20 +204,20 @@ async fn interrupted_nar_resumes_at_the_first_unread_byte_with_the_same_etag() {
         assert_eq!(received.as_slice(), bytes.as_ref());
 
         let calls = service.calls();
-        let ranges: Vec<_> = calls
+        let gets: Vec<_> = calls
             .iter()
             .filter_map(|call| match call {
-                Call::GetBlob {
-                    range: Some(range),
-                    if_match: Some(tag),
-                } => Some((range.as_str(), tag.as_str())),
+                Call::GetBlob { range, if_match } => Some((range.as_deref(), if_match.as_deref())),
                 _ => None,
             })
             .collect();
-        assert_eq!(ranges.len(), 2);
-        assert_eq!(ranges[0].0, format!("bytes={header_len}-"));
-        assert_eq!(ranges[1].0, format!("bytes={}-", header_len + prefix_len));
-        assert_eq!(ranges[0].1, ranges[1].1);
+        assert_eq!(gets.len(), 2);
+        assert_eq!(gets[0], (Some("bytes=0-"), None));
+        assert_eq!(
+            gets[1].0,
+            Some(format!("bytes={}-", header_len + prefix_len).as_str())
+        );
+        assert!(gets[1].1.is_some());
     })
     .await
     .unwrap();
